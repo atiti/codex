@@ -325,8 +325,11 @@ async fn run_remote_compaction_request_v2(
             // Replay the routing token without letting this request change foreground routing.
             let turn_state = Arc::new(turn_state.clone().map(OnceLock::from).unwrap_or_default());
             let http_executor = ResponsesHttpExecutor::new(&sess.services.model_client);
+            let foreign_provider_state_ids = std::collections::HashSet::new();
             let send = http_executor.stream_responses_http(
                 &turn_state,
+                &foreign_provider_state_ids,
+                /*strip_unattributed_provider_state*/ false,
                 auth_owner.clone(),
                 /*event_sender*/ None,
                 prompt,
@@ -358,7 +361,11 @@ async fn run_remote_compaction_request_v2(
         }
         CompactionRequestTransport::Foreground(client_session, phase) => (client_session, *phase),
     };
-    let settings = &turn_context.initial_settings;
+    // A prompt hook can retarget the active step (model and ChatGPT account)
+    // while the frozen initial turn model stays on the session. Compaction is
+    // itself a model request, so it has to use the routed step. Sending the
+    // initial model to the failover account returns model_not_found.
+    let settings = &step_context.settings;
     let mut retry_state = ResponsesStreamRetryState::default();
     let cancellation = &step_context.turn_cancellation;
     let interrupt_request = cancellation.child_token();

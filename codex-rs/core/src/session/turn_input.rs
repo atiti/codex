@@ -163,6 +163,7 @@ impl PreparedTurnInputSettings {
             client_turn_id,
             inferred_workspace_kind,
             turn_trigger,
+            goal_routing,
             final_output_json_schema,
             direct_only_tool_namespaces,
             service_tier,
@@ -232,6 +233,9 @@ impl PreparedTurnInputSettings {
             turn_context
                 .turn_metadata_state
                 .set_inferred_workspace_kind(kind);
+        }
+        if let Some(goal_routing) = goal_routing {
+            turn_context.extension_data.insert(goal_routing);
         }
         if let Some(turn_trigger) = turn_trigger {
             turn_context

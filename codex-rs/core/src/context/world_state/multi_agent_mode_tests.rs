@@ -108,6 +108,7 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
         config_tools_enabled: false,
         wait_agent_enabled: false,
         expose_model_overrides: false,
+        tool_namespace: None,
     };
     let previous_hint = MultiAgentUsageHintState::new(catalog_role("Previous role."));
     let previous_mode =

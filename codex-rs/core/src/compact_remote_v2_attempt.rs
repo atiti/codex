@@ -1,6 +1,9 @@
 //! Builds and sends foreground and speculative remote V2 compaction attempts.
 //! Only known legacy compaction models omit final-answer schemas.
 
+#[path = "compact_remote_v2_staged_recovery.rs"]
+mod staged_recovery;
+
 use crate::context::UserGoalUpdate;
 use codex_login::AuthOwner;
 use codex_protocol::ResponseItemId;
@@ -30,6 +33,7 @@ use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_history::CodexHarnessMetadata;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ResponseItem;
@@ -95,7 +99,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         captured_window,
     ) = match input {
         RemoteCompactV2AttemptInput::Foreground(client_session) => {
-            let model_info = turn_context.model_info();
+            let model_info = &step_context.settings.model_info;
             let mut history = sess.clone_history().await;
             let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
             let tools_in_history = step_context.incremental_tools_feature().is_some()
@@ -112,7 +116,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 trim_function_call_history_to_fit_context_window(
                     &mut history,
                     turn_context,
-                    turn_context.model_context_window(),
+                    step_context.settings.model_info.usable_context_window(),
                     &base_instructions,
                 );
             if rewritten_outputs > 0 {
@@ -134,6 +138,22 @@ pub(super) async fn run_remote_compact_v2_attempt(
             let trace_input_history = compaction_trace
                 .is_enabled()
                 .then(|| history.raw_items().cloned().collect());
+            let client_session = client_session.unwrap_or_else(|| {
+                owned_client_session.insert(
+                    sess.services
+                        .model_client
+                        .new_session_for_foreign_provider_history(
+                            &turn_context.model_provider_id(),
+                            turn_context.model_provider(),
+                            history.annotated_items(),
+                        )
+                        .unwrap_or_else(|| {
+                            sess.services
+                                .model_client
+                                .new_session_for_provider(turn_context.model_provider())
+                        }),
+                )
+            });
             let (mut input, metadata): (Vec<_>, Vec<_>) = history
                 .for_prompt_annotated(
                     &model_info.input_modalities,
@@ -146,9 +166,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
             sess.services
                 .executed_tool_calls
                 .attach_to_compaction_prompt(&mut input);
-            let client_session = client_session.unwrap_or_else(|| {
-                owned_client_session.insert(sess.services.model_client.new_session())
-            });
+
             (
                 model_info,
                 input_goal_ids,
@@ -241,6 +259,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         ),
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
+        model_provider_id: Some(turn_context.model_provider_id()),
     });
 
     let mut responses_metadata = match captured_window {
@@ -297,6 +316,23 @@ pub(super) async fn run_remote_compact_v2_attempt(
             submitted_audio.as_ref(),
         )
         .await;
+        let compaction_output_result = match (compaction_output_result, &mut transport) {
+            (Err(error), CompactionRequestTransport::Foreground(client))
+                if matches!(error.details(), CodexErrorDetails::ContextWindowExceeded) =>
+            {
+                staged_recovery::recover_oversized_history(
+                    request,
+                    sess,
+                    step_context,
+                    &prompt,
+                    &responses_metadata,
+                    client,
+                    error,
+                )
+                .await
+            }
+            (result, _) => result,
+        };
         trace_attempt.record_result(
             compaction_output_result
                 .as_ref()

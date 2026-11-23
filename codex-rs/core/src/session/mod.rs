@@ -920,7 +920,7 @@ impl Session {
             Arc::clone(&auth_manager),
             &installation_id,
         );
-        let (model, model_info) = Self::resolve_startup_model(
+        let (model, mut model_info) = Self::resolve_startup_model(
             models_manager.as_ref(),
             &config,
             &session_source,
@@ -983,6 +983,17 @@ impl Session {
             );
         }
 
+        if let Some(compatibility) = config.model_provider.tool_compatibility {
+            model_info.model = Arc::new(step_activation::model_info_for_provider_compatibility(
+                &model_info,
+                &model_info,
+                Some(compatibility),
+            ));
+        }
+        step_activation::apply_provider_context_window(
+            Arc::make_mut(&mut model_info.model),
+            &config.model_provider,
+        );
         let auth = auth_manager.auth_cached();
         // Forked subagents keep their parent's activation with the copied history.
         // Fresh children restore configured preferences before applying startup defaults.
@@ -4379,6 +4390,11 @@ impl Session {
         let policy: codex_utils_output_truncation::TruncationPolicy =
             model_info.truncation_policy.into();
         for envelope in &mut items {
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .model_provider_id
+                .get_or_insert_with(|| turn_context.model_provider_id());
             if matches!(
                 envelope.item,
                 ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
@@ -5101,6 +5117,14 @@ impl Session {
             .await;
         let mut response_item = prepared.remove(0);
         let items = [response_item.item.clone()];
+        // The routed sender's provider owns encrypted agent-message content. Do
+        // not infer ownership from the recipient: it may use another backend.
+        if let Some(provider) = communication.routing_inherited_model_provider.as_ref() {
+            response_item
+                .metadata
+                .get_or_insert_default()
+                .model_provider_id = Some(provider.clone());
+        }
         // A send confirmed after the pending snapshot must not reach the rollout
         // before this boundary; older readers assign deliveries by physical order.
         let boundary = self
@@ -5264,6 +5288,44 @@ impl Session {
             // Audio compaction retains existing encrypted summaries and their producer hashes.
             CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
+        crate::model_search::SearchOwner::checkpoint(
+            &self.services.thread_extension_data,
+            &mut items,
+        );
+        let provider_id = match &installation {
+            CompactedHistoryInstallation::Complete(metadata, _) => {
+                metadata.model_provider_id.clone()
+            }
+            CompactedHistoryInstallation::AudioBudget { turn_context, .. } => {
+                turn_context.model_provider_id()
+            }
+            CompactedHistoryInstallation::Prefix(_) => self
+                .state
+                .lock()
+                .await
+                .session_configuration
+                .original_config_do_not_use
+                .model_provider_id
+                .clone(),
+        };
+        for envelope in &mut items {
+            self.assign_missing_response_item_id(&mut envelope.item);
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .model_provider_id
+                .get_or_insert_with(|| provider_id.clone());
+        }
+        let mcp_revision = self
+            .services
+            .executed_tool_calls
+            .mcp_attribution_checkpoint(/*force*/ true)
+            .and_then(|(attribution, revision)| {
+                items.last_mut().map(|envelope| {
+                    envelope.metadata.get_or_insert_default().mcp_attribution = Some(attribution);
+                    revision
+                })
+            });
         if let Some(compaction_model_hash) = compaction_model_hash
             && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
                 matches!(
@@ -5972,6 +6034,7 @@ impl Session {
                     compaction_response_id: None,
                     compaction_model_hash: None,
                     reviewer_compaction_hash: None,
+                    model_provider_id: turn_context.model_provider_id(),
                 },
                 Some((trace, &history)),
             ),
@@ -6298,7 +6361,7 @@ impl Session {
                     } => {
                         state.update_token_info_from_usage(
                             token_usage,
-                            turn_context.model_context_window(),
+                            settings.model_info.usable_context_window(),
                             includes_reasoning,
                             input_item_count,
                         );
@@ -6315,7 +6378,7 @@ impl Session {
                             total_token_usage: TokenUsage::default(),
                             last_usage_includes_reasoning: None,
                             last_token_usage: TokenUsage::default(),
-                            model_context_window: turn_context.model_context_window(),
+                            model_context_window: settings.model_info.usable_context_window(),
                         });
                         info.total_token_usage.add_assign(token_usage);
                         state.set_token_info(Some(info.clone()));
@@ -6422,6 +6485,16 @@ impl Session {
             let mut state = self.state.lock().await;
             state.set_rate_limits(new_rate_limits);
         }
+    }
+
+    pub(crate) async fn record_ordinary_usage_allowed(&self, allowed: Option<bool>) {
+        let mut state = self.state.lock().await;
+        state.set_ordinary_usage_allowed(allowed);
+    }
+
+    pub(crate) async fn capacity_snapshot(&self) -> (Option<RateLimitSnapshot>, Option<bool>) {
+        let state = self.state.lock().await;
+        state.capacity_snapshot()
     }
 
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {

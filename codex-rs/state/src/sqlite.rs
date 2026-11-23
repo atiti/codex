@@ -11,6 +11,7 @@
 )]
 
 use crate::DbTelemetry;
+use crate::migrations::repair_upstream_165_migration_versions;
 use crate::migrations::run_migrations;
 use crate::runtime::recovery::RuntimeDbInitError;
 use crate::telemetry;
@@ -431,6 +432,11 @@ impl SqliteConfig {
         // one transaction, retrying from a fresh snapshot after a concurrent migration.
         // A current schema needs only a read lock, including when opened on NFS.
         let migrate_result = retry_on_busy(|| async {
+            // Fork-only: databases written by official 0.165-0.171 number guardian and
+            // thread-state migrations 60-64 where the fork shipped 62-66. Reconcile first.
+            if matches!(spec.kind, DbKind::State) {
+                repair_upstream_165_migration_versions(&pool, migrator).await?;
+            }
             let mut transaction = pool.begin().await?;
             if let Err(error) = run_migrations(&mut transaction, migrator, spec.kind).await {
                 transaction.rollback().await?;

@@ -79,6 +79,7 @@ use codex_login::CodexAuth;
 use codex_login::auth::AgentIdentityAuthPolicy;
 use codex_model_provider::create_model_provider;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::ToolCompatibility;
 use codex_model_provider_info::built_in_model_providers;
 use codex_models_manager::model_info;
 use codex_models_manager::test_support::construct_model_info_offline_for_tests;
@@ -101,6 +102,7 @@ use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::SandboxEnforcement;
+use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::ModelServiceTier;
 use codex_protocol::openai_models::ToolMode;
 use codex_protocol::permissions::FileSystemAccessMode;
@@ -1510,6 +1512,50 @@ async fn danger_full_access_turns_do_not_expose_managed_network_proxy() -> anyho
             .network_for(&turn_context.permission_profile())
             .is_none()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_turn_reapplies_provider_tool_compatibility_after_model_resolution()
+-> anyhow::Result<()> {
+    let session = make_session_with_config(|config| {
+        config.features.enable(Feature::CodeMode).unwrap();
+        config.model_provider.tool_compatibility = Some(ToolCompatibility::FunctionsAndApplyPatch);
+    })
+    .await?;
+
+    let turn_context = session.new_default_turn().await;
+    let model_info = turn_context.model_info();
+
+    assert_eq!(model_info.tool_mode, Some(ToolMode::Direct));
+    assert_eq!(
+        model_info.apply_patch_tool_type,
+        Some(ApplyPatchToolType::Freeform)
+    );
+    assert_eq!(
+        crate::tools::effective_tool_mode(&turn_context, model_info),
+        ToolMode::Direct
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_turn_without_provider_tool_compatibility_preserves_fallback_metadata()
+-> anyhow::Result<()> {
+    let session = make_session_with_config(|config| {
+        config.model = Some("unknown-provider-model".to_string());
+        config.model_provider.tool_compatibility = None;
+    })
+    .await?;
+
+    let turn_context = session.new_default_turn().await;
+
+    assert_eq!(
+        turn_context.model_info().origin,
+        codex_protocol::openai_models::ModelOrigin::Synthetic
+    );
+
     Ok(())
 }
 
@@ -6009,6 +6055,7 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
                 compaction_response_id: None,
                 compaction_model_hash: None,
                 reviewer_compaction_hash: None,
+                model_provider_id: turn_context.model_provider_id(),
             },
         ),
     ));
@@ -6072,6 +6119,106 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
             (Some(session.thread_id), restored),
         ]
     );
+}
+
+#[tokio::test]
+async fn mcp_attribution_checkpoints_cover_batch_prefixes_compaction_and_restore() {
+    let (mut session, turn_context) = make_session_and_context().await;
+    session.services.executed_tool_calls =
+        crate::state::ExecutedToolCalls::new(&turn_context.config.features, &InitialHistory::New);
+    let rollout_path = attach_thread_persistence(&mut session).await;
+    let source = McpAttributionSource {
+        connector_id: None,
+        plugin_id: None,
+        server_name: "example".to_string(),
+        tool_name: "search".to_string(),
+        first_turn_id: "turn_1".to_string(),
+    };
+    session
+        .services
+        .executed_tool_calls
+        .record_mcp_source(source.clone());
+    let expected = McpAttribution {
+        status: McpAttributionStatus::Complete,
+        error_reason: None,
+        sources: vec![source],
+    };
+    session
+        .record_annotated_conversation_items(
+            &turn_context,
+            turn_context.model_info(),
+            vec![
+                ResponseItemEnvelope::new(ResponseItem::FunctionCallOutput {
+                    id: None,
+                    call_id: Some("call_1".to_string()),
+                    name: None,
+                    namespace: None,
+                    output: FunctionCallOutputPayload::from_text("result".to_string()),
+                    internal_chat_message_metadata_passthrough: None,
+                }),
+                ResponseItemEnvelope::new(user_message("next turn")),
+            ],
+        )
+        .await;
+    let checkpoints = session
+        .clone_history()
+        .await
+        .annotated_items()
+        .iter()
+        .map(|envelope| {
+            envelope
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_attribution.clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        checkpoints,
+        vec![Some(expected.clone()), Some(expected.clone())]
+    );
+
+    let (window_number, window_ids) = session.advance_auto_compact_window().await;
+    session
+        .replace_compacted_history(
+            vec![ResponseItemEnvelope::new(user_message("compacted history"))],
+            turn_context.to_turn_context_item(),
+            WorldStateSnapshot::default(),
+            /*rejected_audio_file_ids*/ Default::default(),
+            CompactedHistoryMetadata {
+                input_goal_ids: Default::default(),
+                message: "summary".to_string(),
+                model_provider_id: turn_context.model_provider_id(),
+                window_number,
+                window_ids,
+                compaction_response_id: None,
+                compaction_model_hash: None,
+                reviewer_compaction_hash: None,
+            },
+        )
+        .await;
+    session
+        .flush_rollout()
+        .await
+        .expect("flush compacted history");
+
+    let (items, _, _) = RolloutRecorder::load_rollout_items(&rollout_path)
+        .await
+        .expect("read compacted history");
+    let checkpoint = items.iter().rev().find_map(|item| match item {
+        RolloutItem::Compacted(compacted) => compacted
+            .replacement_history
+            .as_ref()?
+            .iter()
+            .rev()
+            .find_map(|envelope| envelope.metadata.as_ref()?.mcp_attribution.as_ref()),
+        _ => None,
+    });
+    assert_eq!(checkpoint, Some(&expected));
+    let restored = crate::state::ExecutedToolCalls::new(
+        &turn_context.config.features,
+        &InitialHistory::Forked(items),
+    );
+    assert_eq!(restored.mcp_attribution_snapshot(), expected);
 }
 
 #[test_case(None; "idle")]
@@ -6276,6 +6423,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
                     compaction_response_id: None,
                     compaction_model_hash: None,
                     reviewer_compaction_hash: None,
+                    model_provider_id: turn_context.model_provider_id(),
                 },
                 Some((&trace, &input)),
             ),
@@ -6355,6 +6503,15 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
     assert_ne!(
         session.clone_history().await.annotated_items(),
         live_history
+    );
+    assert_eq!(
+        compacted
+            .replacement_history
+            .as_ref()
+            .and_then(|items| items.first())
+            .and_then(|item| item.metadata.as_ref())
+            .and_then(|metadata| metadata.model_provider_id.as_deref()),
+        Some(turn_context.model_provider_id().as_str())
     );
     assert_eq!(compacted.replacement_history, Some(live_history));
     assert_eq!(compacted.resume_metadata.as_ref(), Some(&expected));

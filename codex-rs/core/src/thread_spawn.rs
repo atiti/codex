@@ -57,7 +57,8 @@ impl ThreadSpawnRequest {
         self,
     ) -> Result<(ThreadCreateRequest, AgentMessage), ThreadSpawnError> {
         let message_text = match &self.message {
-            AgentMessage::Plaintext(text) | AgentMessage::Encrypted(text) => text,
+            AgentMessage::Plaintext(text) | AgentMessage::Encrypted(text) => text.as_str(),
+            AgentMessage::Routed { routing_prompt, .. } => routing_prompt.as_deref().unwrap_or(""),
         };
         if message_text.trim().is_empty() {
             return Err(ThreadSpawnError::Preparation(
@@ -82,6 +83,7 @@ pub(crate) struct ChildSpawnSettings {
     pub(crate) config: Config,
     pub(crate) source: SessionSource,
     pub(crate) options: SpawnAgentOptions,
+    pub(crate) requested_backend: Option<String>,
 }
 
 /// Child runtime and its effective configuration.
@@ -108,6 +110,11 @@ pub(crate) async fn spawn(
     environment_ids: Option<Vec<String>>,
 ) -> Result<ThreadSpawnResult, ThreadSpawnError> {
     let (request, message) = request.into_parts()?;
+    let model_explicit = request.model.is_some();
+    let routing_prompt = match &message {
+        AgentMessage::Plaintext(text) | AgentMessage::Encrypted(text) => Some(text.clone()),
+        AgentMessage::Routed { routing_prompt, .. } => routing_prompt.clone(),
+    };
     let (mut settings, task_name) = prepare(session, step_context, call_id, request).await?;
     if let Some(ids) = environment_ids {
         let selected = step_context
@@ -117,6 +124,13 @@ pub(crate) async fn spawn(
         settings.options.environments = Some(selected);
         settings.config.spawn_environment_ids = Some(ids);
     }
+    let message = AgentMessage::Routed {
+        message: Box::new(message),
+        routing_prompt,
+        inherited_model_provider: Some(step_context.turn.model_provider_id()),
+        requested_backend: settings.requested_backend.clone(),
+        model_explicit,
+    };
     let request = SpawnRequest {
         caller: session.thread_id,
         config: settings.config,
@@ -182,6 +196,7 @@ pub(crate) async fn prepare(
     )
     .await
     .map_err(ThreadSpawnError::Preparation)?;
+    let requested_backend = prepared.requested_backend.clone();
     let config = prepared.config;
     let task_name = turn
         .session_source
@@ -222,12 +237,18 @@ pub(crate) async fn prepare(
                 .local_agent_runtime
                 .subagent_limit_override(),
             config.features.enabled(Feature::ConfigTools),
+            codex_model_provider::create_model_provider(
+                config.model_provider.clone(),
+                Some(session.services.auth_manager.clone()),
+            )
+            .capabilities(),
         ))
     } else {
         None
     };
     Ok((
         ChildSpawnSettings {
+            requested_backend,
             config,
             source: spawn_source,
             options: SpawnAgentOptions {

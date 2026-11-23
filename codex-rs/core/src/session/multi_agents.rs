@@ -3,6 +3,7 @@ use crate::config::MultiAgentV2Config;
 use crate::context::MultiAgentRoleInstructions;
 use crate::session::step_context::StepContext;
 use codex_features::Feature;
+use codex_model_provider::ProviderCapabilities;
 use codex_prompts::ResolvedMessage;
 use codex_prompts::ResolvedModelMessages;
 use codex_prompts::ResolvedMultiAgentMessages;
@@ -32,6 +33,7 @@ pub(super) fn usage_hint_text(
         !turn_context.config.update_plan_enabled && turn_context.config.model_catalog.is_none(),
         subagent_limit,
         turn_context.config.features.enabled(Feature::ConfigTools),
+        turn_context.model_provider().capabilities(),
     );
     match &turn_context.session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => snapshot.subagent,
@@ -51,12 +53,17 @@ pub(crate) fn resolve_usage_hints(
     omit_update_plan_instructions: bool,
     subagent_limit: Option<usize>,
     config_tools_enabled: bool,
+    provider_capabilities: ProviderCapabilities,
 ) -> ResolvedMultiAgentV2UsageHints {
     // The role describes all slots, including the root.
     let max_concurrency = subagent_limit
         .map_or(config.max_concurrent_threads_per_session, |limit| {
             limit.saturating_add(1)
         });
+    let tool_namespace = provider_capabilities
+        .namespace_tools
+        .then_some(config.tool_namespace.as_deref())
+        .flatten();
     let resolve_role = |configured: Option<&str>, message: ResolvedMessage<'_>| {
         // Configured roles take precedence; empty configured or catalog roles suppress fallback.
         if let Some(configured) = configured {
@@ -82,6 +89,7 @@ pub(crate) fn resolve_usage_hints(
             config_tools_enabled,
             wait_agent_enabled: config.wait_agent_enabled,
             expose_model_overrides: config.expose_spawn_agent_model_overrides,
+            tool_namespace: tool_namespace.map(str::to_owned),
         })
     };
 

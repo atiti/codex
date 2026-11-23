@@ -433,6 +433,8 @@ pub(super) async fn prepare_forked_history(
                 !parent_config.update_plan_enabled,
                 /*subagent_limit*/ None,
                 parent_config.features.enabled(Feature::ConfigTools),
+                codex_model_provider::create_model_provider(parent_config.model_provider.clone(), None)
+                    .capabilities(),
             );
             [parent_usage_hints.root, parent_usage_hints.subagent]
                 .into_iter()
@@ -585,6 +587,11 @@ pub(super) async fn prepare_forked_history(
                         .local_agent_runtime
                         .subagent_limit_override(),
                     config.features.enabled(Feature::ConfigTools),
+                    codex_model_provider::create_model_provider(
+                        config.model_provider.clone(),
+                        None,
+                    )
+                    .capabilities(),
                 )
                 .subagent
             })

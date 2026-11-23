@@ -108,6 +108,17 @@ impl LaunchOverrides {
         }
     }
 
+    /// An explicit compact prompt must reach the running thread, not only the launching client.
+    pub(super) fn with_compact_prompt(mut self, prompt: Option<&str>) -> Self {
+        if let Some(prompt) = prompt.map(str::trim).filter(|prompt| !prompt.is_empty()) {
+            self.overrides.insert(
+                "compact_prompt".to_string(),
+                serde_json::Value::String(prompt.to_string()),
+            );
+        }
+        self
+    }
+
     pub(super) fn into_request(mut self) -> Option<HashMap<String, serde_json::Value>> {
         if let Some(effort) = self.effort {
             self.overrides
@@ -151,7 +162,7 @@ impl LaunchOverrides {
             .model_reasoning_effort
             .as_ref()
             .map(|effort| serde_json::json!(effort));
-        launch
+        launch.with_compact_prompt(config.compact_prompt.as_deref())
     }
 }
 

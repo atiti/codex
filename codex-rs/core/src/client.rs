@@ -416,6 +416,7 @@ pub struct ModelClientSession {
     turn_state: Arc<OnceLock<String>>,
     foreign_provider_state_ids: HashSet<ResponseItemId>,
     strip_unattributed_provider_state: bool,
+    requires_portable_compaction: bool,
 }
 
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
@@ -1095,6 +1096,7 @@ impl ModelClient {
             turn_state: Arc::new(OnceLock::new()),
             foreign_provider_state_ids: HashSet::new(),
             strip_unattributed_provider_state: false,
+            requires_portable_compaction: false,
         }
     }
 
@@ -2123,6 +2125,14 @@ impl ModelClientSession {
     pub(crate) fn discard_websocket_continuation(&mut self, reason: &'static str) {
         self.websocket_session.last_response_rx = None;
         self.websocket_session.continuation_reset_reason = Some(reason);
+    }
+
+    pub(crate) fn require_portable_compaction(&mut self) {
+        self.requires_portable_compaction = true;
+    }
+
+    pub(crate) fn requires_portable_compaction(&self) -> bool {
+        self.requires_portable_compaction
     }
 
     /// Include newly admitted sender-owned state without losing prior explicit

@@ -167,7 +167,7 @@ async fn build_and_install_compaction(
                     &fallback_compaction_trace,
                     compaction_metadata,
                     analytics_details,
-                    RemoteCompactV2AttemptInput::Foreground(client_session),
+                    RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut()),
                 )
                 .await;
                 record_model_fallback(
@@ -262,6 +262,13 @@ async fn build_and_install_compaction(
             compacted_history,
         )
         .await;
+        crate::image_request_budget::validate_input(
+            &new_history
+                .iter()
+                .map(|envelope| envelope.item.clone())
+                .collect::<Vec<_>>(),
+            image_limit,
+        )?;
         let (window_number, window_ids) = sess.advance_auto_compact_window().await;
         let installation = CompactedHistoryMetadata {
             input_goal_ids,

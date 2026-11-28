@@ -151,12 +151,24 @@ pub(crate) fn validate_current_input(
 }
 
 /// Restore the latest accepted user item from the successful compactor input.
-/// Token-based retained selection must not silently remove its image parts.
+/// Token-based retained selection must not silently remove its image parts when
+/// this compaction exists to recover from an exceeded provider image cap.
+///
+/// Ordinary compactions (no cap, or input within the cap) keep the existing
+/// retention behavior, including `CompactionImageBudget`. Legacy items without a
+/// stable identity also keep that behavior instead of failing the compaction.
 pub(crate) fn preserve_current_user_images(
     original: &[ResponseItem],
     original_metadata: &[Option<codex_history::CodexHarnessMetadata>],
     checkpoint: &mut Vec<ResponseItemEnvelope>,
+    limit: Option<usize>,
 ) -> CodexResult<()> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    if original.iter().map(image_count).sum::<usize>() <= limit {
+        return Ok(());
+    }
     let Some(index) = original
         .iter()
         .rposition(|item| matches!(item, ResponseItem::Message { role, .. } if role == "user"))
@@ -167,11 +179,9 @@ pub(crate) fn preserve_current_user_images(
     if image_count(user) == 0 {
         return Ok(());
     }
-    let id = user.id().ok_or_else(|| {
-        codex_protocol::error::CodexErr::InvalidRequest(
-            "Current image input has no stable identity; saved history is preserved.".to_owned(),
-        )
-    })?;
+    let Some(id) = user.id() else {
+        return Ok(());
+    };
     let source = ResponseItemEnvelope {
         item: user.clone(),
         metadata: original_metadata.get(index).cloned().flatten(),

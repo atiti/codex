@@ -2073,6 +2073,10 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    pub(crate) fn provider(&self) -> SharedModelProvider {
+        Arc::clone(&self.client.state.provider)
+    }
+
     pub(crate) fn require_portable_compaction(&mut self) {
         self.requires_portable_compaction = true;
     }

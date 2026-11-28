@@ -1,0 +1,250 @@
+//! Quota recovery stays inside one turn, after committed tool outputs, and is opt-in.
+use anyhow::Result;
+use codex_core::TurnInputRequest;
+use codex_features::Feature;
+use codex_model_provider_info::built_in_model_providers;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::Op;
+use codex_protocol::user_input::UserInput;
+use core_test_support::fs_wait;
+use core_test_support::hooks::trust_discovered_hooks;
+use core_test_support::responses;
+use core_test_support::skip_if_no_network;
+use core_test_support::test_codex::test_codex;
+use core_test_support::wait_for_event;
+use pretty_assertions::assert_eq;
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use wiremock::ResponseTemplate;
+
+fn denial() -> ResponseTemplate {
+    ResponseTemplate::new(429).set_body_json(json!({
+        "error": {"type": "usage_limit_reached", "resets_at": 1800000000}
+    }))
+}
+
+fn install_hooks(home: &Path, opt_in: bool, gated: bool) {
+    let script = format!(
+        r#"import json, sys, time
+from pathlib import Path
+p = json.load(sys.stdin)
+home = Path({home:?})
+with (home / 'routing.jsonl').open('a') as f:
+    f.write(json.dumps(p) + '\n')
+if not p.get('quota_recovery'):
+    print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'UserPromptSubmit', 'recoverOnQuota': {opt_in}}}}}))
+if p.get('quota_recovery'):
+    (home / 'recovery-started').touch()
+    if {gated}:
+        while not (home / 'release').exists():
+            time.sleep(0.01)
+    print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'UserPromptSubmit',
+        'model': 'gpt-5.5', 'modelProvider': 'destination-test',
+        'reasoningEffort': 'high', 'requireAppliedRoute': True, 'stripProviderState': True}}}}))
+"#,
+        home = home.to_string_lossy(),
+        gated = if gated { "True" } else { "False" },
+        opt_in = if opt_in { "True" } else { "False" }
+    );
+    fs::write(home.join("route.py"), script).unwrap();
+    fs::write(home.join("unrelated.py"), format!(
+        "from pathlib import Path\np = Path({:?})\np.write_text(p.read_text() + 'x' if p.exists() else 'x')\n",
+        home.join("unrelated-count").to_string_lossy(),
+    )).unwrap();
+    fs::write(home.join("hooks.json"), json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+        {"type": "command", "command": format!("python3 {}", home.join("route.py").display()),
+},
+        {"type": "command", "command": format!("python3 {}", home.join("unrelated.py").display())}
+    ]}]}}).to_string()).unwrap();
+}
+
+#[test_case::test_case(true, false, false; "continues once with settled tool output")]
+#[test_case::test_case(true, false, true; "drains tools after quota in the same stream")]
+#[test_case::test_case(false, false, false; "does not replay unregistered hooks")]
+#[test_case::test_case(true, true, false; "does not retry exhausted destination")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_preserves_tools_and_bounds_routes(
+    opt_in: bool,
+    destination_exhausted: bool,
+    quota_during_stream: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let args = json!({"cmd": "printf x >> effect.txt; printf effect-recorded"});
+    let mut events = vec![
+        responses::ev_response_created("tool-response"),
+        responses::ev_function_call("effect", "exec_command", &args.to_string()),
+    ];
+    let source_responses = if quota_during_stream {
+        events.push(json!({"type": "response.failed", "response": {
+            "error": {"code": "insufficient_quota", "message": "quota exhausted"}
+        }}));
+        vec![responses::sse_response(responses::sse(events))]
+    } else {
+        events.push(responses::ev_completed("tool-response"));
+        vec![responses::sse_response(responses::sse(events)), denial()]
+    };
+    let initial = responses::mount_response_sequence(&source, source_responses).await;
+    let fallback = if opt_in {
+        Some(
+            responses::mount_response_sequence(
+                &destination,
+                vec![if destination_exhausted {
+                    denial()
+                } else {
+                    responses::sse_response(responses::sse(vec![
+                        responses::ev_response_created("fallback-response"),
+                        responses::ev_assistant_message("answer", "finished"),
+                        responses::ev_completed("fallback-response"),
+                    ]))
+                }],
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.request_max_retries = Some(0);
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(move |home| install_hooks(home, opt_in, /*gated*/ false))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.enable(Feature::StepModelSwitching).unwrap();
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.submit_turn("Perform the effect, then finish").await?;
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("unrelated-count"))?,
+        "x"
+    );
+    assert_eq!(
+        initial.requests().len(),
+        if quota_during_stream { 1 } else { 2 }
+    );
+    assert_eq!(
+        destination.received_requests().await.unwrap().len(),
+        usize::from(opt_in)
+    );
+    let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        routes.len(),
+        if opt_in {
+            if destination_exhausted { 3 } else { 2 }
+        } else {
+            1
+        }
+    );
+    assert!(
+        routes
+            .iter()
+            .all(|row| row["turn_id"] == routes[0]["turn_id"])
+    );
+    if opt_in {
+        let request = fallback.unwrap().single_request();
+        assert!(
+            request
+                .function_call_output_text("effect")
+                .unwrap()
+                .contains("effect-recorded")
+        );
+        assert_eq!(request.body_json()["reasoning"]["effort"], "high");
+        assert_eq!(
+            request
+                .input()
+                .iter()
+                .filter(|item| item["role"] == "user"
+                    && item.to_string().contains("Perform the effect, then finish"))
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test_case::test_case(false; "cancellation")]
+#[test_case::test_case(true; "concurrent settings update")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_cancellation_prevents_destination_request(
+    change_settings: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    responses::mount_response_sequence(&source, vec![denial()]).await;
+    let destination = responses::start_mock_server().await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ true))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.enable(Feature::StepModelSwitching).unwrap();
+            config.model_provider.request_max_retries = Some(0);
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Start the task".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    fs_wait::wait_for_path_exists(
+        test.codex_home_path().join("recovery-started"),
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    if change_settings {
+        let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?;
+        let row: serde_json::Value = serde_json::from_str(routes.lines().next().unwrap())?;
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        test.codex
+            .submit(Op::TurnSettings {
+                turn_id: row["turn_id"].as_str().unwrap().into(),
+                update: codex_protocol::protocol::TurnSettingsUpdate {
+                    effort: Some(Some(codex_protocol::openai_models::ReasoningEffort::Low)),
+                    ..Default::default()
+                },
+                reply,
+            })
+            .await?;
+        assert_eq!(
+            outcome.await?,
+            codex_protocol::protocol::TurnSettingsUpdateOutcome::Applied
+        );
+        fs::write(test.codex_home_path().join("release"), "release")?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+    } else {
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(_))
+        })
+        .await;
+    }
+    assert!(destination.received_requests().await.unwrap().is_empty());
+    Ok(())
+}

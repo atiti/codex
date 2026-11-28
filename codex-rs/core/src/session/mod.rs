@@ -4507,6 +4507,7 @@ impl Session {
                     .then(|| self.services.turn_environments.configured_snapshot_now()),
             )
         };
+        let admitted_settings = Arc::clone(&settings);
         if self.inherits_root_service_tier(&turn_context.session_source) {
             let root_service_tier = tokio::select! {
                 biased;
@@ -4804,6 +4805,7 @@ impl Session {
                 .then(CancellationToken::new),
             realtime: self.conversation.snapshot().await,
             settings,
+            admitted_settings,
             token_budget,
             session_telemetry,
             turn: turn_context,

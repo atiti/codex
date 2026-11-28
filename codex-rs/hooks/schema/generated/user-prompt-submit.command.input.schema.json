@@ -51,6 +51,25 @@
       ],
       "type": "string"
     },
+    "QuotaRecoveryRoute": {
+      "description": "A route that already exhausted quota during the current turn.",
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "model_provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "model_provider"
+      ],
+      "type": "object"
+    },
     "RateLimitReachedType": {
       "enum": [
         "rate_limit_reached",
@@ -106,7 +125,7 @@
           "type": "integer"
         },
         "used_percent": {
-          "description": "Percentage (0-100) of the window that has been consumed.",
+          "description": "Percentage of the allowance consumed during the window. Can exceed 100.",
           "format": "double",
           "type": "number"
         },
@@ -195,6 +214,15 @@
     "prompt": {
       "type": "string"
     },
+    "quota_recovery": {
+      "items": {
+        "$ref": "#/definitions/QuotaRecoveryRoute"
+      },
+      "type": "array"
+    },
+    "quota_recovery_supported": {
+      "type": "boolean"
+    },
     "rate_limits": {
       "allOf": [
         {
@@ -227,6 +255,7 @@
     "model_provider",
     "permission_mode",
     "prompt",
+    "quota_recovery_supported",
     "session_id",
     "transcript_path",
     "turn_id"

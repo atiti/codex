@@ -542,11 +542,8 @@ async fn run_compact_task_inner_impl(
     let (prefix, context) = split_prefix_updates(updates);
     let new_history =
         assemble_compaction_history(new_history, prefix, merge_world_state_updates(context));
-    crate::image_request_budget::validate_input(
-        &new_history
-            .iter()
-            .map(|envelope| envelope.item.clone())
-            .collect::<Vec<_>>(),
+    crate::image_request_budget::validate_envelopes(
+        &new_history,
         crate::image_request_budget::input_image_limit(
             replacement_step_context.turn.model_provider().info(),
         ),

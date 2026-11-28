@@ -169,15 +169,17 @@ fn bound_checkpoint_images_without_limit_or_under_limit_is_a_no_op() {
     let mut unbounded = original.clone();
     bound_checkpoint_images(&mut unbounded, None).expect("no limit");
     assert_eq!(unbounded, original);
-    let mut at_limit = original.clone();
-    bound_checkpoint_images(&mut at_limit, Some(7)).expect("at limit");
-    assert_eq!(at_limit, original);
+    // 7 images fit within the 80% target of a cap of 9.
+    let mut within_target = original.clone();
+    bound_checkpoint_images(&mut within_target, Some(9)).expect("within target");
+    assert_eq!(within_target, original);
 }
 
 #[test]
 fn bound_checkpoint_images_replaces_oldest_settled_images_and_keeps_current() {
     let mut bounded = history();
-    bound_checkpoint_images(&mut bounded, Some(3)).expect("bounded");
+    // Cap 5 leaves a target of 4: one protected current image plus two settled ones.
+    bound_checkpoint_images(&mut bounded, Some(5)).expect("bounded");
     assert_eq!(total(&bounded), 3);
     // Current input and the newest settled image message stay verbatim.
     assert_eq!(bounded[6], history()[6]);
@@ -300,4 +302,47 @@ fn request_formatting_preserves_image_occurrence_count() {
         let formatted = prompt.get_formatted_input_for_request(&model_info);
         assert_eq!(formatted.iter().map(image_count).sum::<usize>(), raw);
     }
+}
+
+#[test]
+fn checkpoint_target_leaves_headroom_below_the_cap() {
+    assert_eq!(CHECKPOINT_IMAGE_HEADROOM_PERCENT, 80);
+    assert_eq!(checkpoint_image_target(50), 40);
+    assert_eq!(checkpoint_image_target(9), 7);
+    assert_eq!(checkpoint_image_target(1), 0);
+    assert_eq!(checkpoint_image_target(0), 0);
+}
+
+#[test]
+fn bound_checkpoint_images_trims_to_target_even_when_total_is_within_cap() {
+    // 7 images fit the cap of 7, but the checkpoint keeps only 5 (80%).
+    let mut bounded = history();
+    bound_checkpoint_images(&mut bounded, Some(7)).expect("bounded");
+    assert_eq!(total(&bounded), 5);
+    assert_eq!(bounded[6], history()[6]);
+    assert_eq!(bounded[4], history()[4]);
+    assert_eq!(bounded[3], history()[3]);
+    assert_eq!(image_count(&bounded[1].item), 0);
+}
+
+#[test]
+fn bound_checkpoint_images_allows_protected_input_between_target_and_cap() {
+    let mut history = history();
+    history.push(ResponseItemEnvelope::new(user_with_images("batch", 5)));
+    // Target is 4, but protected current input may use the full cap of 5.
+    bound_checkpoint_images(&mut history, Some(5)).expect("protected within cap");
+    assert_eq!(total(&history), 5);
+    assert_eq!(image_count(&history[7].item), 5);
+}
+
+#[test]
+fn validate_envelopes_checks_assembled_history() {
+    let history = history();
+    assert!(validate_envelopes(&history, None).is_ok());
+    assert!(validate_envelopes(&history, Some(7)).is_ok());
+    let err = validate_envelopes(&history, Some(6)).expect_err("over cap");
+    assert!(matches!(
+        err.details(),
+        CodexErrorDetails::ImageLimitExceeded { count: 7, limit: 6 }
+    ));
 }

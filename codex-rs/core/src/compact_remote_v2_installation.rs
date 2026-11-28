@@ -209,25 +209,6 @@ async fn build_and_install_compaction(
     {
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
-    let original_image_input = prompt_input.clone();
-    let original_image_metadata = prompt_input_metadata.clone();
-    let (mut compacted_history, _) = build_v2_compacted_history(
-        prompt_input,
-        prompt_input_metadata,
-        compaction_output,
-        sess.features().get(),
-        if sess.enabled(Feature::CompactionImageBudget) {
-            RetainedImageBudget::Enabled
-        } else {
-            RetainedImageBudget::Disabled
-        },
-        crate::session::file_audio::snapshot(sess).await.as_ref(),
-    );
-    crate::image_request_budget::preserve_current_user_images(
-        &original_image_input,
-        &original_image_metadata,
-        &mut compacted_history,
-    )?;
     let image_limit = client_session
         .as_deref()
         .and_then(ModelClientSession::input_image_limit)
@@ -241,11 +222,46 @@ async fn build_and_install_compaction(
                 compaction_turn_context.model_provider().info(),
             )
         });
+    // Only an image-cap recovery needs the pre-retention input; ordinary
+    // compactions avoid cloning history that may carry large image payloads.
+    let image_recovery_source = image_limit
+        .filter(|limit| {
+            prompt_input
+                .iter()
+                .map(crate::image_request_budget::image_count)
+                .sum::<usize>()
+                > *limit
+        })
+        .map(|_| (prompt_input.clone(), prompt_input_metadata.clone()));
+    let (mut compacted_history, built_retained_images) = build_v2_compacted_history(
+        prompt_input,
+        prompt_input_metadata,
+        compaction_output,
+        sess.features().get(),
+        if sess.enabled(Feature::CompactionImageBudget) {
+            RetainedImageBudget::Enabled
+        } else {
+            RetainedImageBudget::Disabled
+        },
+        crate::session::file_audio::snapshot(sess).await.as_ref(),
+    );
+    if let Some((original_input, original_metadata)) = &image_recovery_source {
+        crate::image_request_budget::preserve_current_user_images(
+            original_input,
+            original_metadata,
+            &mut compacted_history,
+            image_limit,
+        )?;
+    }
     crate::image_request_budget::bound_checkpoint_images(&mut compacted_history, image_limit)?;
-    let retained_images = compacted_history
-        .iter()
-        .map(|envelope| crate::image_request_budget::image_count(&envelope.item))
-        .sum::<usize>();
+    let retained_images = if image_limit.is_some() {
+        compacted_history
+            .iter()
+            .map(|envelope| crate::image_request_budget::image_count(&envelope.item))
+            .sum::<usize>()
+    } else {
+        built_retained_images
+    };
     let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
         let (initial_context, world_state_baseline) = sess

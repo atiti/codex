@@ -1217,3 +1217,68 @@ fn runtime_auth_denials_stop_retries_without_losing_http_diagnostics() {
         }
     }
 }
+
+fn bad_request(body: serde_json::Value) -> CodexErr {
+    map_api_error(ApiError::Transport(TransportError::Http {
+        retry_after: None,
+        status: http::StatusCode::BAD_REQUEST,
+        url: Some("https://example.openai.azure.com/openai/v1/responses".to_string()),
+        headers: None,
+        body: Some(body.to_string()),
+    }))
+}
+
+#[test]
+fn map_api_error_classifies_azure_image_count_rejection() {
+    let err = bad_request(serde_json::json!({
+        "error": {
+            "message": "Exceeded maximum number of images (50) allowed in the request.",
+            "type": "invalid_request_error",
+            "param": "input",
+            "code": null
+        }
+    }));
+    assert!(matches!(
+        err.details(),
+        CodexErrorDetails::ImageLimitExceeded {
+            count: 51,
+            limit: 50
+        }
+    ));
+    assert_eq!(err.to_codex_protocol_error(), CodexErrorInfo::BadRequest);
+    assert_eq!(err.retry_delay(/*retry_count*/ 1), None);
+}
+
+#[test]
+fn map_api_error_keeps_other_bad_requests_out_of_image_limit_recovery() {
+    for body in [
+        serde_json::json!({"error": {
+            "message": "Invalid image data.", "type": "invalid_request_error", "param": "input"
+        }}),
+        serde_json::json!({"error": {
+            "message": "Exceeded maximum number of images (0) allowed in the request.",
+            "type": "invalid_request_error", "param": "input"
+        }}),
+        serde_json::json!({"error": {
+            "message": "Exceeded maximum number of images (50) allowed in the request.",
+            "type": "invalid_request_error", "param": "tools"
+        }}),
+        serde_json::json!({"error": {
+            "message": "Exceeded maximum number of images (fifty) allowed in the request.",
+            "type": "invalid_request_error", "param": "input"
+        }}),
+    ] {
+        let err = bad_request(body);
+        assert!(
+            !matches!(err.details(), CodexErrorDetails::ImageLimitExceeded { .. }),
+            "unexpected image-limit classification: {err:?}"
+        );
+    }
+    let err = map_api_error(ApiError::InvalidRequest {
+        message: "Exceeded maximum number of images (50) allowed in the request.".to_string(),
+    });
+    assert!(matches!(
+        err.details(),
+        CodexErrorDetails::InvalidRequest(_)
+    ));
+}

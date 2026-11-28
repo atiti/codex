@@ -47,16 +47,16 @@ if p.get('quota_recovery'):
         gated = if gated { "True" } else { "False" },
         opt_in = if opt_in { "True" } else { "False" }
     );
-    fs::write(home.join("route.py"), script).unwrap();
+    fs::write(home.join("route.py"), script).expect("quota recovery test fixture");
     fs::write(home.join("unrelated.py"), format!(
         "from pathlib import Path\np = Path({:?})\np.write_text(p.read_text() + 'x' if p.exists() else 'x')\n",
         home.join("unrelated-count").to_string_lossy(),
-    )).unwrap();
+    )).expect("quota recovery test fixture");
     fs::write(home.join("hooks.json"), json!({"hooks": {"UserPromptSubmit": [{"hooks": [
         {"type": "command", "command": format!("python3 {}", home.join("route.py").display()),
 },
         {"type": "command", "command": format!("python3 {}", home.join("unrelated.py").display())}
-    ]}]}}).to_string()).unwrap();
+    ]}]}}).to_string()).expect("quota recovery test fixture");
 }
 
 #[test_case::test_case(true, false, false; "continues once with settled tool output")]
@@ -115,7 +115,10 @@ async fn quota_recovery_preserves_tools_and_bounds_routes(
         .with_pre_build_hook(move |home| install_hooks(home, opt_in, /*gated*/ false))
         .with_config(move |config| {
             trust_discovered_hooks(config);
-            config.features.enable(Feature::StepModelSwitching).unwrap();
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("quota recovery test fixture");
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(0);
             config.model_post_turn_compact_threshold_percent = 0;
@@ -136,7 +139,11 @@ async fn quota_recovery_preserves_tools_and_bounds_routes(
         if quota_during_stream { 1 } else { 2 }
     );
     assert_eq!(
-        destination.received_requests().await.unwrap().len(),
+        destination
+            .received_requests()
+            .await
+            .expect("quota recovery test fixture")
+            .len(),
         usize::from(opt_in)
     );
     let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
@@ -157,11 +164,13 @@ async fn quota_recovery_preserves_tools_and_bounds_routes(
             .all(|row| row["turn_id"] == routes[0]["turn_id"])
     );
     if opt_in {
-        let request = fallback.unwrap().single_request();
+        let request = fallback
+            .expect("quota recovery test fixture")
+            .single_request();
         assert!(
             request
                 .function_call_output_text("effect")
-                .unwrap()
+                .expect("quota recovery test fixture")
                 .contains("effect-recorded")
         );
         assert_eq!(request.body_json()["reasoning"]["effort"], "high");
@@ -196,7 +205,10 @@ async fn quota_recovery_cancellation_prevents_destination_request(
         .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ true))
         .with_config(move |config| {
             trust_discovered_hooks(config);
-            config.features.enable(Feature::StepModelSwitching).unwrap();
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("quota recovery test fixture");
             config.model_provider.request_max_retries = Some(0);
             config
                 .model_providers
@@ -217,11 +229,15 @@ async fn quota_recovery_cancellation_prevents_destination_request(
     .await?;
     if change_settings {
         let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?;
-        let row: serde_json::Value = serde_json::from_str(routes.lines().next().unwrap())?;
+        let row: serde_json::Value =
+            serde_json::from_str(routes.lines().next().expect("quota recovery test fixture"))?;
         let (reply, outcome) = tokio::sync::oneshot::channel();
         test.codex
             .submit(Op::TurnSettings {
-                turn_id: row["turn_id"].as_str().unwrap().into(),
+                turn_id: row["turn_id"]
+                    .as_str()
+                    .expect("quota recovery test fixture")
+                    .into(),
                 update: codex_protocol::protocol::TurnSettingsUpdate {
                     effort: Some(Some(codex_protocol::openai_models::ReasoningEffort::Low)),
                     ..Default::default()
@@ -245,6 +261,12 @@ async fn quota_recovery_cancellation_prevents_destination_request(
         })
         .await;
     }
-    assert!(destination.received_requests().await.unwrap().is_empty());
+    assert!(
+        destination
+            .received_requests()
+            .await
+            .expect("quota recovery test fixture")
+            .is_empty()
+    );
     Ok(())
 }

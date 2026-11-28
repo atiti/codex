@@ -45,6 +45,33 @@ pub(crate) fn image_count(item: &ResponseItem) -> usize {
     }
 }
 
+/// A bounded checkpoint keeps at most this percentage of the provider cap, so a few
+/// new screenshots after compaction do not immediately trigger another (slow)
+/// image-recovery compaction. Protected current input may still use the full cap.
+pub(crate) const CHECKPOINT_IMAGE_HEADROOM_PERCENT: usize = 80;
+
+/// The image occurrences a bounded checkpoint may retain for `limit`.
+pub(crate) fn checkpoint_image_target(limit: usize) -> usize {
+    limit.saturating_mul(CHECKPOINT_IMAGE_HEADROOM_PERCENT) / 100
+}
+
+/// Validate assembled history without cloning its (possibly large) items.
+pub(crate) fn validate_envelopes(
+    history: &[ResponseItemEnvelope],
+    limit: Option<usize>,
+) -> CodexResult<()> {
+    if let Some(limit) = limit {
+        let count = history
+            .iter()
+            .map(|envelope| image_count(&envelope.item))
+            .sum::<usize>();
+        if count > limit {
+            return Err(CodexErrorDetails::ImageLimitExceeded { count, limit }.into());
+        }
+    }
+    Ok(())
+}
+
 /// Called on the final formatted input before every HTTP/WebSocket submission.
 pub(crate) fn validate_input(input: &[ResponseItem], limit: Option<usize>) -> CodexResult<()> {
     if let Some(limit) = limit {
@@ -58,6 +85,8 @@ pub(crate) fn validate_input(input: &[ResponseItem], limit: Option<usize>) -> Co
 
 /// Keep current user input and the latest complete tool exchange verbatim. Replace older
 /// images only after their content was included in a successful checkpoint.
+/// Older images fill only up to [`checkpoint_image_target`]; protected items may use
+/// the full cap and fail the checkpoint only when they alone exceed it.
 /// Instructions and explicitly retained owner exchanges are never shortened.
 pub(crate) fn bound_checkpoint_images(
     history: &mut [ResponseItemEnvelope],
@@ -97,7 +126,7 @@ pub(crate) fn bound_checkpoint_images(
         }
         .into());
     }
-    let mut remaining = limit - protected_count;
+    let mut remaining = checkpoint_image_target(limit).saturating_sub(protected_count);
     for (index, envelope) in history.iter_mut().enumerate().rev() {
         if protected(index, envelope) {
             continue;

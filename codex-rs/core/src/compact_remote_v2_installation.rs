@@ -290,6 +290,7 @@ async fn build_and_install_compaction(
                 reviewer_compaction_hash,
                 turn_context,
                 started_item: needs_start.then_some(&compaction_item),
+                image_limit,
             }),
         )
         .await
@@ -301,13 +302,7 @@ async fn build_and_install_compaction(
             compacted_history,
         )
         .await;
-        crate::image_request_budget::validate_input(
-            &new_history
-                .iter()
-                .map(|envelope| envelope.item.clone())
-                .collect::<Vec<_>>(),
-            image_limit,
-        )?;
+        crate::image_request_budget::validate_envelopes(&new_history, image_limit)?;
         let (window_number, window_ids) = sess.advance_auto_compact_window().await;
         let installation = CompactedHistoryMetadata {
             input_goal_ids,

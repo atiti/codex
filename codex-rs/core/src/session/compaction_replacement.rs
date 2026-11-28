@@ -23,6 +23,9 @@ pub(crate) struct PrefixCompactionInstallation<'a> {
     pub(crate) reviewer_compaction_hash: Option<String>,
     pub(crate) turn_context: &'a TurnContext,
     pub(crate) started_item: Option<&'a TurnItem>,
+    /// Provider image cap for the assembled replacement, checked after the live
+    /// suffix is attached and before any session state is advanced.
+    pub(crate) image_limit: Option<usize>,
 }
 
 pub(super) struct CompactedHistoryReplacement<'a> {
@@ -74,6 +77,14 @@ impl<'a> PrefixCompactionInstallation<'a> {
                 .map(ResponseItemEnvelope::new),
         );
         items.extend_from_slice(suffix);
+        // The live suffix is only known here; never install a prefix replacement
+        // that the next request would reject for its image count.
+        if let Err(error) =
+            crate::image_request_budget::validate_envelopes(&items, self.image_limit)
+        {
+            tracing::warn!(%error, "Rejected prefix compaction over the provider image cap");
+            return None;
+        }
         // The unchanged suffix already contains updates through this baseline.
         if let Some(checkpoint) = state.history.world_state_checkpoint() {
             world_state_baseline = WorldStateSnapshot::from(&checkpoint.state);

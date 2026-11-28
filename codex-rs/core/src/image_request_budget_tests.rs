@@ -281,3 +281,23 @@ fn preserve_current_user_images_keeps_legacy_resumed_items_without_ids() {
         assert_eq!(checkpoint, checkpoint_only(), "limit {limit:?}");
     }
 }
+
+#[test]
+fn request_formatting_preserves_image_occurrence_count() {
+    // The pre-send budget counts the raw prompt instead of a formatted clone.
+    let prompt = crate::client_common::Prompt {
+        input: history()
+            .into_iter()
+            .map(|envelope| envelope.item)
+            .collect(),
+        ..Default::default()
+    };
+    let raw = prompt.input.iter().map(image_count).sum::<usize>();
+    let mut model_info = codex_models_manager::model_info::model_info_from_slug("gpt-5.4");
+    for (lite, original_detail) in [(false, true), (false, false), (true, false)] {
+        model_info.use_responses_lite = lite;
+        model_info.supports_image_detail_original = original_detail;
+        let formatted = prompt.get_formatted_input_for_request(&model_info);
+        assert_eq!(formatted.iter().map(image_count).sum::<usize>(), raw);
+    }
+}

@@ -1720,10 +1720,6 @@ impl ModelClient {
             access_programs: None,
             request_country: Default::default(),
         };
-        crate::image_request_budget::validate_input(
-            &request.input,
-            crate::image_request_budget::input_image_limit(self.state.provider.info()),
-        )?;
         Ok(request)
     }
 
@@ -3319,10 +3315,11 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
-        crate::image_request_budget::validate_input(
-            &prompt.get_formatted_input_for_request(model_info),
-            self.input_image_limit(),
-        )?;
+        // Request formatting only normalizes image detail and drops configuration
+        // updates, so the raw prompt has the same image occurrences. Counting it
+        // avoids cloning history (including image payloads) on every request, and
+        // this single check covers every wire API and transport.
+        crate::image_request_budget::validate_input(&prompt.input, self.input_image_limit())?;
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
             WireApi::Responses => {

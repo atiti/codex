@@ -195,3 +195,7 @@ pub(crate) fn preserve_current_user_images(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "image_request_budget_tests.rs"]
+mod tests;

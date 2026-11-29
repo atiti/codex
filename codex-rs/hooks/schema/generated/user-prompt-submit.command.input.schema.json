@@ -59,6 +59,22 @@
       ],
       "type": "string"
     },
+    "QuotaRecoveryContextRejection": {
+      "description": "A candidate that did not fit the native context window before dispatch.",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "model_provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "model_provider"
+      ],
+      "type": "object"
+    },
     "QuotaRecoveryRoute": {
       "description": "A route that already exhausted quota during the current turn.",
       "properties": {
@@ -238,6 +254,19 @@
     "quota_recovery_active_reasoning_effort": {
       "description": "Reasoning effort of the active route, which may differ from a compactor's request.",
       "type": "string"
+    },
+    "quota_recovery_context_rejections": {
+      "description": "Recovery candidates rejected by native context-window admission before dispatch.",
+      "items": {
+        "$ref": "#/definitions/QuotaRecoveryContextRejection"
+      },
+      "type": "array"
+    },
+    "quota_recovery_context_tokens": {
+      "description": "Current active context usage, including history added since the last provider count.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
     },
     "quota_recovery_policy_id": {
       "description": "Identifies the prior routing invocation accepted by the active turn.",

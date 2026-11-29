@@ -646,17 +646,6 @@ impl Session {
                     reason: "quota recovery destination already exhausted".into(),
                 };
             }
-            if candidate_settings
-                .model_info
-                .usable_context_window()
-                .is_none_or(|limit| state.get_total_token_usage() >= limit)
-            {
-                return TurnSettingsUpdateOutcome::Rejected {
-                    reason:
-                        "quota recovery destination context capacity is unknown or insufficient"
-                            .into(),
-                };
-            }
         }
         if review_revision.is_some_and(|revision| {
             state
@@ -708,18 +697,36 @@ impl Session {
             return TurnSettingsUpdateOutcome::Rejected { reason };
         }
 
-        if recovery_target.as_ref().is_some_and(|admission| {
-            admission.cancellation.is_cancelled()
+        if let (Some(admission), Some((provider_id, _, owner))) =
+            (recovery_target.as_ref(), candidate_identity.as_ref())
+        {
+            if admission.cancellation.is_cancelled()
                 || task.cancellation_token.is_cancelled()
                 || !admission.target.still_current(&task.turn_context)
-                || candidate_identity
-                    .as_ref()
-                    .and_then(|(_, _, owner)| owner.as_ref())
-                    .is_some_and(|owner| !owner.is_current())
-        }) {
-            return TurnSettingsUpdateOutcome::Rejected {
-                reason: "quota recovery superseded before publication".into(),
-            };
+                || owner.as_ref().is_some_and(|owner| !owner.is_current())
+            {
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason: "quota recovery superseded before publication".into(),
+                };
+            }
+            if candidate_settings
+                .model_info
+                .usable_context_window()
+                .is_none_or(|limit| state.get_total_token_usage() >= limit)
+            {
+                let _ =
+                    admission
+                        .context_rejection
+                        .set(codex_hooks::QuotaRecoveryContextRejection {
+                            model_provider: provider_id.clone(),
+                            model: candidate_settings.model_info.slug.clone(),
+                        });
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason:
+                        "quota recovery destination context capacity is unknown or insufficient"
+                            .into(),
+                };
+            }
         }
 
         // Save changed settings first. The manager then installs any new environment list before

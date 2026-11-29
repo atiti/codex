@@ -45,6 +45,8 @@ pub struct UserPromptSubmitRequest {
     pub quota_recovery: Option<Vec<QuotaRecoveryRoute>>,
     pub quota_recovery_active_model: Option<String>,
     pub quota_recovery_active_reasoning_effort: Option<String>,
+    pub quota_recovery_context_rejections: Vec<QuotaRecoveryContextRejection>,
+    pub quota_recovery_context_tokens: Option<u64>,
     pub quota_recovery_policy_id: Option<Uuid>,
     pub quota_recovery_handlers: Vec<QuotaRecoveryHandler>,
 }
@@ -66,6 +68,13 @@ impl QuotaRecoveryRoute {
             && self.model == model
             && self.account_id.as_deref() == account
     }
+}
+
+/// A candidate that did not fit the native context window before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct QuotaRecoveryContextRejection {
+    pub model_provider: String,
+    pub model: String,
 }
 
 /// Provider-confirmed reason for requesting another route.
@@ -215,6 +224,9 @@ pub(crate) async fn run(
         quota_recovery: request.quota_recovery.clone(),
         quota_recovery_active_model: request.quota_recovery_active_model.clone(),
         quota_recovery_active_reasoning_effort: request.quota_recovery_active_reasoning_effort,
+        quota_recovery_context_rejections: (!request.quota_recovery_context_rejections.is_empty())
+            .then_some(request.quota_recovery_context_rejections),
+        quota_recovery_context_tokens: request.quota_recovery_context_tokens,
         routing_invocation_id: Some(routing_invocation_id.to_string()),
         quota_recovery_policy_id: request.quota_recovery_policy_id.map(|id| id.to_string()),
         quota_recovery_supported: true,
@@ -835,6 +847,8 @@ mod tests {
             quota_recovery: Some(Vec::new()),
             quota_recovery_active_model: None,
             quota_recovery_active_reasoning_effort: None,
+            quota_recovery_context_rejections: Vec::new(),
+            quota_recovery_context_tokens: None,
             quota_recovery_policy_id: None,
             quota_recovery_handlers: vec![super::QuotaRecoveryHandler(original.clone())],
         };

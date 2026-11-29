@@ -640,6 +640,12 @@ pub(crate) struct UserPromptSubmitCommandInput {
     /// Reasoning effort of the active route, which may differ from a compactor's request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_recovery_active_reasoning_effort: Option<String>,
+    /// Recovery candidates rejected by native context-window admission before dispatch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_recovery_context_rejections: Option<Vec<crate::QuotaRecoveryContextRejection>>,
+    /// Current active context usage, including history added since the last provider count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_recovery_context_tokens: Option<u64>,
     /// Identifies the prior routing invocation accepted by the active turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_recovery_policy_id: Option<String>,

@@ -902,6 +902,8 @@ pub(crate) async fn inspect_pending_input(
         quota_recovery: None,
         quota_recovery_active_model: None,
         quota_recovery_active_reasoning_effort: None,
+        quota_recovery_context_rejections: Vec::new(),
+        quota_recovery_context_tokens: None,
         quota_recovery_policy_id: None,
         quota_recovery_handlers: Vec::new(),
         session_id: sess.session_id().into(),

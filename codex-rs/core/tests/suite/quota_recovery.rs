@@ -5,7 +5,6 @@ use codex_features::Feature;
 use codex_model_provider_info::ModelProviderCapabilities;
 use codex_model_provider_info::RemoteCompactionSupport;
 use codex_model_provider_info::built_in_model_providers;
-use codex_protocol::models::ImageReference;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::user_input::UserInput;
@@ -324,19 +323,38 @@ async fn quota_recovery_tighter_image_cap_preserves_completed_effects() -> Resul
             config.model_post_turn_compact_threshold_percent=0;
             config.model_providers.insert("destination-test".into(),provider);
         }).build_with_auto_env(&source).await?;
-    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+    let image_path = test.cwd_path().join("quota-image.png");
+    image::ImageBuffer::from_pixel(2, 2, image::Rgba([12_u8, 34, 56, 255])).save(&image_path)?;
     let mut input = vec![UserInput::Text {
         text: "Perform effect with both images".into(),
         text_elements: Vec::new(),
     }];
-    input.extend((0..2).map(|_| UserInput::Image {
-        image: ImageReference::Inline {
-            image_url: image.into(),
-        },
+    input.extend((0..2).map(|_| UserInput::LocalImage {
+        path: image_path.clone(),
         detail: None,
     }));
+    let (sandbox_policy, permission_profile) =
+        core_test_support::test_codex::turn_permission_fields(
+            codex_protocol::models::PermissionProfile::Disabled,
+            test.config.cwd.as_path(),
+        );
     test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(input))
+        .start_or_steer_turn(TurnInputRequest::user_input(input).with_thread_settings(
+            codex_protocol::protocol::ThreadSettingsOverrides {
+                approval_policy: Some(codex_protocol::protocol::AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                collaboration_mode: Some(codex_protocol::config_types::CollaborationMode {
+                    mode: codex_protocol::config_types::ModeKind::Default,
+                    settings: codex_protocol::config_types::Settings {
+                        model: test.session_configured.model.clone(),
+                        reasoning_effort: None,
+                        developer_instructions: None,
+                    },
+                }),
+                ..Default::default()
+            },
+        ))
         .await?;
     let completed = wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -346,7 +364,10 @@ async fn quota_recovery_tighter_image_cap_preserves_completed_effects() -> Resul
         unreachable!()
     };
     let error = completed.error.expect("tighter image cap must fail closed");
-    assert!(error.message.contains("2 image inputs") && error.message.contains("limit of 1"));
+    assert!(
+        error.message.contains("2 image inputs") && error.message.contains("limit of 1"),
+        "unexpected terminal error: {error:?}"
+    );
     assert_eq!(
         error.codex_error_info,
         Some(codex_protocol::protocol::CodexErrorInfo::BadRequest)

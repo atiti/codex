@@ -147,22 +147,45 @@ if p.get("prompt") == "stop":
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum CompactorQuota {
+    LocalPreviousModel,
+    RemotePreviousModel,
+    RemoteCurrentModel,
+}
+
+#[test_case::test_case(CompactorQuota::LocalPreviousModel; "local previous model reaches quota")]
+#[test_case::test_case(CompactorQuota::RemotePreviousModel; "remote previous model reaches quota before current model retry")]
+#[test_case::test_case(CompactorQuota::RemoteCurrentModel; "remote current model reaches quota after previous model fails")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Result<()> {
+async fn quota_recovery_previous_compactor_reports_active_policy_model(
+    quota: CompactorQuota,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let source = responses::start_mock_server().await;
     let destination = responses::start_mock_server().await;
-    let initial = responses::mount_response_sequence(
-        &source,
-        vec![
-            responses::sse_response(responses::sse(vec![
-                responses::ev_assistant_message("first", "saved progress"),
-                responses::ev_completed_with_tokens("before", 500),
-            ])),
-            denial(),
-        ],
-    )
-    .await;
+    let previous_model = "gpt-5.4";
+    let current_model = "gpt-5.2";
+    let mut source_responses = vec![responses::sse_response(responses::sse(vec![
+        responses::ev_assistant_message("first", "saved progress"),
+        responses::ev_completed_with_tokens("before", 500),
+    ]))];
+    let mut expected_source_models = vec![previous_model, previous_model];
+    let exhausted_model = if matches!(quota, CompactorQuota::RemoteCurrentModel) {
+        source_responses.push(ResponseTemplate::new(/*status*/ 404).set_body_json(json!({
+            "error": {
+                "type": "invalid_request_error",
+                "param": "model",
+                "message": "Previous model no longer available"
+            }
+        })));
+        expected_source_models.push(current_model);
+        current_model
+    } else {
+        previous_model
+    };
+    source_responses.push(denial());
+    let initial = responses::mount_response_sequence(&source, source_responses).await;
     let fallback = responses::mount_response_sequence(
         &destination,
         vec![
@@ -177,11 +200,15 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
     let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
     provider.base_url = Some(format!("{}/v1", destination.uri()));
     provider.supports_websockets = false;
+    let remote = !matches!(quota, CompactorQuota::LocalPreviousModel);
     let test = test_codex()
-        .with_model("gpt-5.4")
-        .with_model_info_override("gpt-5.4", |info| info.comp_hash = Some("previous".into()))
-        .with_model_info_override("gpt-5.2", |info| info.comp_hash = Some("current".into()))
-        .with_model("gpt-5.4")
+        .with_model(previous_model)
+        .with_model_info_override(previous_model, |info| {
+            info.comp_hash = Some("previous".into())
+        })
+        .with_model_info_override(current_model, |info| {
+            info.comp_hash = Some("current".into())
+        })
         .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
         .with_config(move |config| {
             trust_discovered_hooks(config);
@@ -191,8 +218,13 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
                 .expect("enable quota recovery fixture");
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(0);
+            config.features.disable(Feature::AsyncCompaction);
             config.model_provider.capabilities = Some(ModelProviderCapabilities {
-                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                remote_compaction: Some(if remote {
+                    RemoteCompactionSupport::V2
+                } else {
+                    RemoteCompactionSupport::Unsupported
+                }),
                 ..Default::default()
             });
             config.model_post_turn_compact_threshold_percent = 0;
@@ -211,7 +243,7 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
             }])
             .with_thread_settings(
                 codex_protocol::protocol::ThreadSettingsOverrides {
-                    model: Some("gpt-5.2".into()),
+                    model: Some(current_model.into()),
                     ..Default::default()
                 },
             ),
@@ -221,11 +253,32 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
-    assert_eq!(initial.requests().len(), 2);
-    assert_eq!(fallback.requests().len(), 2);
-    assert_eq!(initial.requests()[1].body_json()["model"], "gpt-5.4");
-    assert_eq!(fallback.requests()[0].body_json()["model"], "gpt-5.5");
-    assert_eq!(fallback.requests()[1].body_json()["model"], "gpt-5.5");
+    let requests = initial.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.body_json()["model"]
+                .as_str()
+                .expect("request model")
+                .to_owned())
+            .collect::<Vec<_>>(),
+        expected_source_models
+    );
+    assert_eq!(
+        requests[1].inputs_of_type("compaction_trigger").len(),
+        usize::from(remote)
+    );
+    assert_eq!(
+        fallback
+            .requests()
+            .iter()
+            .map(|request| request.body_json()["model"]
+                .as_str()
+                .expect("fallback model")
+                .to_owned())
+            .collect::<Vec<_>>(),
+        ["gpt-5.5", "gpt-5.5"]
+    );
     let rows: Vec<serde_json::Value> =
         fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
             .lines()
@@ -235,8 +288,9 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
         .iter()
         .find(|row| row["quota_recovery"].is_array())
         .expect("recovery route");
-    assert_eq!(recovery["model"], "gpt-5.4");
-    assert_eq!(recovery["quota_recovery_active_model"], "gpt-5.2");
+    assert_eq!(recovery["model"], exhausted_model);
+    assert_eq!(recovery["quota_recovery_active_model"], current_model);
+    assert_eq!(recovery["quota_recovery"][0]["model"], exhausted_model);
     Ok(())
 }
 

@@ -141,6 +141,14 @@ pub(crate) struct RecoveryHandlers(pub Vec<codex_hooks::QuotaRecoveryHandler>);
 /// Handlers inspected for the initial input while pre-turn compaction runs.
 pub(crate) struct PreTurnRecoveryHandlers(pub Option<Arc<RecoveryHandlers>>);
 
+pub(crate) fn recovery_handlers(turn: &TurnContext) -> Option<Arc<RecoveryHandlers>> {
+    match turn.extension_data.get::<PreTurnRecoveryHandlers>() {
+        Some(pending) => pending.0.clone(),
+        None => turn.extension_data.get::<RecoveryHandlers>(),
+    }
+    .filter(|handlers| !handlers.0.is_empty())
+}
+
 /// Captures the actual request when a previous-model compactor falls back internally.
 #[derive(Default)]
 pub(crate) struct CompactionRecoveryTarget(pub std::sync::Mutex<Option<String>>);
@@ -170,13 +178,7 @@ impl QuotaRecovery {
         if cancellation.is_cancelled() || self.exhausted.len() >= 8 {
             return None;
         }
-        let handlers = match turn.extension_data.get::<PreTurnRecoveryHandlers>() {
-            Some(pending) => pending.0.clone(),
-            None => turn.extension_data.get::<RecoveryHandlers>(),
-        }?;
-        if handlers.0.is_empty() {
-            return None;
-        }
+        let handlers = recovery_handlers(turn)?;
         if !target.still_current(turn) {
             super::emit_agentroute_notice(sess, turn, "route",
                 "◆ QUOTA RECOVERY STOPPED · active route changed during sampling; quota was not attributed to the new route".into(),

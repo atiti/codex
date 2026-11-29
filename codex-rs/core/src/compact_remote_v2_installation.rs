@@ -6,6 +6,8 @@ use super::*;
 use crate::compact::build_compaction_replacement_history;
 use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::updates::merge_world_state_updates;
+use crate::hook_runtime::quota_recovery::is_quota;
+use crate::hook_runtime::quota_recovery::recovery_handlers;
 use crate::session::CompactedHistoryInstallation;
 use crate::session::PrefixCompactionInstallation;
 use codex_rollout_trace::CompactionCheckpointTracePayload;
@@ -131,6 +133,15 @@ async fn build_and_install_compaction(
             )),
         )
     } else {
+        let has_quota_recovery = matches!(compaction_metadata.trigger(), CompactionTrigger::Auto)
+            && recovery_handlers(&replacement_step_context.turn).is_some();
+        let can_recover_quota = |error: &CodexErr, client: Option<&ModelClientSession>| {
+            has_quota_recovery
+                && is_quota(error)
+                && client
+                    .and_then(ModelClientSession::dispatched_request)
+                    .is_some()
+        };
         let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
             codex_hooks::SamplingKind::ForegroundCompaction,
         );
@@ -147,9 +158,16 @@ async fn build_and_install_compaction(
         let (attempt, compaction_turn_context) = match attempt {
             Ok(attempt) => (attempt, turn_context),
             Err(error) => {
+                // Keep the failure paired with its dispatch for same-turn quota recovery.
+                if can_recover_quota(&error, client_session.as_deref()) {
+                    return Err(error);
+                }
                 let fallback_turn_context = &replacement_step_context.turn;
                 if !should_retry_with_current_model(&error, turn_context, fallback_turn_context) {
                     return Err(error);
+                }
+                if let Some(client_session) = client_session.as_deref() {
+                    client_session.clear_dispatched_request();
                 }
                 sess.set_last_known_step_context(replacement_step_context)
                     .await;
@@ -183,11 +201,16 @@ async fn build_and_install_compaction(
                     Err(fallback_error)
                         if crate::responses_retry::is_terminal_sampling_outcome(
                             &fallback_error,
-                        ) =>
+                        ) || can_recover_quota(&fallback_error, client_session.as_deref()) =>
                     {
                         return Err(fallback_error);
                     }
-                    Err(_) => return Err(error),
+                    Err(_) => {
+                        if let Some(client_session) = client_session.as_deref() {
+                            client_session.clear_dispatched_request();
+                        }
+                        return Err(error);
+                    }
                 }
             }
         };

@@ -60,6 +60,10 @@
           ],
           "default": null
         },
+        "recoverOnQuota": {
+          "default": false,
+          "type": "boolean"
+        },
         "requireAppliedRoute": {
           "default": false,
           "type": "boolean"

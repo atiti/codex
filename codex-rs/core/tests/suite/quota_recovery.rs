@@ -912,6 +912,12 @@ async fn quota_recovery_after_deployment_throttle(
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
             config.model_post_turn_compact_threshold_percent = 0;
+            if same_provider {
+                config.model_providers.insert(
+                    config.model_provider_id.clone(),
+                    config.model_provider.clone(),
+                );
+            }
             config
                 .model_providers
                 .insert("destination-test".into(), provider);

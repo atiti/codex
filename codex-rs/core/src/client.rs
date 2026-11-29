@@ -474,11 +474,17 @@ pub(crate) fn normalize_response_items_for_provider(
     // output text for that role. Change only the request copy.
     if codex_api::is_azure_responses_provider(&provider.name, provider.base_url.as_deref()) {
         for item in input.iter_mut() {
-            if let ResponseItem::Message { role, content, .. } = item
+            if let ResponseItem::Message {
+                role,
+                content,
+                status,
+                ..
+            } = item
                 && role == "assistant"
             {
                 for part in content {
                     if let ContentItem::InputText { text } = part {
+                        status.get_or_insert_with(|| "completed".to_string());
                         *part = ContentItem::OutputText {
                             text: std::mem::take(text),
                             annotations: Some(Vec::new()),

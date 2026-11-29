@@ -180,6 +180,7 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
     let overlap_text = overlap["content"][0]["text"]
         .as_str()
         .expect("overlap text");
+    assert_eq!(overlap["status"], "completed");
     assert_eq!(
         overlap["content"],
         json!([{"type": "output_text", "text": overlap_text, "annotations": [], "logprobs": []}])
@@ -202,6 +203,7 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
         let message = &entry["payload"];
         entry["type"] == "response_item"
             && message["role"] == "assistant"
+            && message.get("status").is_none()
             && message["content"][0]["type"] == "input_text"
             && message["content"][0]["text"] == overlap_text
     }));
@@ -228,6 +230,7 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
             item["role"] == "assistant" && item.to_string().contains("<task_work_overlap>")
         })
         .expect("retained overlap in the Azure request");
+    assert_eq!(retained_overlap["status"], overlap["status"]);
     assert_eq!(retained_overlap["content"], overlap["content"]);
 
     let task_awareness_disabled = test_codex()

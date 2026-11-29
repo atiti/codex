@@ -800,6 +800,9 @@ pub(crate) async fn run_turn(
                 .recover(&sess, &turn_context, sampled_route, &cancellation_token)
                 .await
         {
+            if cancellation_token.is_cancelled() {
+                return Err(CodexErr::TurnAborted);
+            }
             refresh_client_session_after_hooks(
                 &sess,
                 &turn_context,

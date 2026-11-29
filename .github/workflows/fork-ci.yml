@@ -98,6 +98,10 @@ jobs:
         run: |
           just test --locked --target '${{ matrix.target }}' \
             -p codex-core -E 'test(staged_recovery) | test(staged_compaction) | test(oversized_compaction) | test(oversized_remote_compaction)'
+      - name: Run quota fallback admission and cancellation regressions
+        run: |
+          just test --locked --target '${{ matrix.target }}' \
+            -p codex-core -E 'test(quota_recovery)'
       # Explicit saves run even when a build/test failed, retaining useful work.
       # Run/attempt suffixes allow warmed caches to advance without overwriting keys.
       - name: Save Cargo registry and Git sources

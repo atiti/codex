@@ -256,7 +256,9 @@ async fn quota_recovery_advances_accepted_policy_from_pre_turn_compaction_to_sam
                 responses::ev_assistant_message("first", "saved progress"),
                 responses::ev_completed_with_tokens("before", 120_000),
             ])),
-            denial(),
+            ResponseTemplate::new(/*status*/ 429)
+                .insert_header("retry-after-ms", "1")
+                .set_body_json(json!({"error": {"code": "rate_limit_exceeded"}})),
         ],
     )
     .await;
@@ -331,7 +333,7 @@ async fn quota_recovery_advances_accepted_policy_from_pre_turn_compaction_to_sam
     assert!(
         finished
             .single_request()
-            .body_contains_text("portable progress summary")
+            .body_contains_text("finish the saved work")
     );
     let path = test.codex_home_path().join("routing.jsonl");
     let rows: Vec<serde_json::Value> = fs::read_to_string(path)?
@@ -360,6 +362,16 @@ async fn quota_recovery_advances_accepted_policy_from_pre_turn_compaction_to_sam
         "high"
     );
     assert_eq!(recoveries[1]["model_provider"], "destination-test");
+    assert_eq!(recoveries[0]["quota_recovery"][0]["cause"], "rate_limit");
+    assert_eq!(
+        recoveries[1]["quota_recovery"][0],
+        recoveries[0]["quota_recovery"][0]
+    );
+    assert_eq!(
+        recoveries[1]["quota_recovery"][1]["model_provider"],
+        "destination-test"
+    );
+    assert!(recoveries[1]["quota_recovery"][1]["cause"].is_null());
     Ok(())
 }
 

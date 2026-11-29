@@ -2030,6 +2030,7 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
         target: RecoveryTarget {
             settings: Arc::clone(&original),
             sampled_model: original.model_info.slug.clone(),
+            account_id: None,
             auth_owner: codex_model_provider::request_auth_owner(original_provider.as_ref()),
             provider: Arc::clone(&original_provider),
         },
@@ -2097,6 +2098,7 @@ async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
         target: RecoveryTarget {
             settings: original,
             sampled_model: turn.model_info().slug.clone(),
+            account_id: None,
             auth_owner: codex_model_provider::request_auth_owner(provider.as_ref()),
             provider,
         },
@@ -2172,6 +2174,7 @@ async fn quota_recovery_cancels_while_destination_credentials_are_pending() {
         target: RecoveryTarget {
             settings: Arc::clone(&original),
             sampled_model: MODEL_A.to_string(),
+            account_id: None,
             auth_owner: codex_model_provider::request_auth_owner(original_provider.as_ref()),
             provider: Arc::clone(&original_provider),
         },
@@ -2240,6 +2243,7 @@ async fn quota_recovery_binds_only_the_admitted_step_after_same_provider_model_c
         target: RecoveryTarget {
             settings: Arc::clone(&before.admitted_settings),
             sampled_model: before.settings.model_info.slug.clone(),
+            account_id: None,
             auth_owner: codex_model_provider::request_auth_owner(provider.as_ref()),
             provider: Arc::clone(&provider),
         },
@@ -2354,6 +2358,7 @@ async fn quota_recovery_uses_candidate_capacity_before_changing_state(
         target: RecoveryTarget {
             settings: Arc::clone(&original),
             sampled_model: original.model_info.slug.clone(),
+            account_id: None,
             auth_owner: codex_model_provider::request_auth_owner(provider.as_ref()),
             provider: Arc::clone(&provider),
         },

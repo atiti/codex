@@ -725,12 +725,6 @@ pub(crate) async fn run_turn(
             }
         };
         let sampled_provider = client_session.provider();
-        let mut sampled_route = crate::hook_runtime::quota_recovery::RecoveryTarget {
-            settings: Arc::clone(&step_context.admitted_settings),
-            sampled_model: step_context.settings.model_info.slug.clone(),
-            auth_owner: crate::hook_runtime::quota_recovery::request_owner(&sampled_provider),
-            provider: sampled_provider,
-        };
         client_session.clear_dispatched_request();
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
@@ -779,10 +773,6 @@ pub(crate) async fn run_turn(
             .await
         }
         .await;
-        let dispatched = client_session.dispatched_request();
-        if let Some(request) = &dispatched {
-            sampled_route.auth_owner = request.auth_owner.clone();
-        }
         let sampling_request_result =
             sampling_request_result.and_then(|(output, notifications)| {
                 let has_final_answer =
@@ -791,15 +781,26 @@ pub(crate) async fn run_turn(
                 Ok((output, notifications, next))
             });
         if let Err(error) = &sampling_request_result
-            && dispatched.is_some()
             && matches!(
                 error.details(),
                 CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded
             )
+            && let Some(request) = client_session.dispatched_request()
             && let Some(outcome) = quota_recovery
                 .lock()
                 .await
-                .recover(&sess, &turn_context, sampled_route, &cancellation_token)
+                .recover(
+                    &sess,
+                    &turn_context,
+                    crate::hook_runtime::quota_recovery::RecoveryTarget {
+                        settings: Arc::clone(&step_context.admitted_settings),
+                        sampled_model: request.model,
+                        account_id: request.account_id,
+                        provider: sampled_provider,
+                        auth_owner: request.auth_owner,
+                    },
+                    &cancellation_token,
+                )
                 .await
         {
             if cancellation_token.is_cancelled() {

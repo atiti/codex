@@ -6,7 +6,6 @@ use super::inspect_routing_request;
 use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use codex_async_utils::OrCancelExt;
 use codex_hooks::QuotaRecoveryRoute;
 use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
@@ -17,17 +16,9 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct RecoveryTarget {
     pub settings: Arc<crate::session::step_settings::ResolvedStepSettings>,
     pub sampled_model: String,
+    pub account_id: Option<String>,
     pub provider: codex_model_provider::SharedModelProvider,
     pub auth_owner: Option<codex_login::AuthOwner>,
-}
-
-pub(crate) fn request_owner(
-    provider: &codex_model_provider::SharedModelProvider,
-) -> Option<codex_login::AuthOwner> {
-    actual_request_owner(
-        provider,
-        codex_model_provider::request_auth_owner(provider.as_ref()),
-    )
 }
 
 pub(crate) fn actual_request_owner(
@@ -177,23 +168,10 @@ impl QuotaRecovery {
             ).await;
             return None;
         }
-        let (failed_account, owner) = request_identity(&target.provider)
-            .or_cancel(cancellation)
-            .await
-            .ok()?
-            .ok()?;
-        if owner.as_ref().is_some_and(|owner| !owner.is_current())
-            || (owner.is_some() && owner != target.auth_owner)
-        {
-            return None;
-        }
-        if cancellation.is_cancelled() || !target.still_current(turn) {
-            return None;
-        }
         let failed = QuotaRecoveryRoute {
             model_provider: turn.model_provider_id(),
             model: target.sampled_model.clone(),
-            account_id: failed_account,
+            account_id: target.account_id.clone(),
         };
         if self.exhausted.contains(&failed) {
             return None;
@@ -201,9 +179,9 @@ impl QuotaRecovery {
         self.exhausted.push(failed.clone());
         let (rate_limits, _) = sess.capacity_snapshot().await;
         let transcript_path = sess.hook_transcript_path().await;
-        // Account and settings can change while credentials/capacity are read.
+        // Account and settings can change while capacity and transcript are read.
         // Do not let a routing hook attribute the old error to the new owner.
-        if !target.still_current(turn) {
+        if cancellation.is_cancelled() || !target.still_current(turn) {
             return None;
         }
         let request = UserPromptSubmitRequest {

@@ -2076,6 +2076,10 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    pub(crate) fn provider(&self) -> SharedModelProvider {
+        Arc::clone(&self.client.state.provider)
+    }
+
     pub(crate) fn input_image_limit(&self) -> Option<usize> {
         let configured =
             crate::image_request_budget::input_image_limit(self.client.state.provider.info());

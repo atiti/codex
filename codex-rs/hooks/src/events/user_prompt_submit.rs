@@ -40,49 +40,11 @@ pub struct UserPromptSubmitRequest {
     pub ordinary_usage_allowed: Option<bool>,
     pub permission_mode: String,
     pub prompt: String,
-    /// Present only after a confirmed quota failure in this active turn.
-    pub quota_recovery: Option<Vec<QuotaRecoveryRoute>>,
-    pub quota_recovery_active_model: Option<String>,
-    pub quota_recovery_handlers: Vec<QuotaRecoveryHandler>,
-}
-
-/// A route that already exhausted quota during the current turn.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-pub struct QuotaRecoveryRoute {
-    pub model_provider: String,
-    pub model: String,
-    pub account_id: Option<String>,
-}
-
-/// An admitted routing handler, compared by its complete configuration on recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuotaRecoveryHandler(ConfiguredHandler);
-
-fn selected_handlers(
-    handlers: &[ConfiguredHandler],
-    request: &UserPromptSubmitRequest,
-) -> Vec<ConfiguredHandler> {
-    dispatcher::select_handlers(
-        handlers,
-        HookEventName::UserPromptSubmit,
-        /*matcher_input*/ None,
-    )
-    .into_iter()
-    .filter(|handler| {
-        request.quota_recovery.is_none()
-            || (handler.can_apply_control_effects()
-                && request
-                    .quota_recovery_handlers
-                    .iter()
-                    .any(|admitted| admitted.0 == *handler))
-    })
-    .collect()
 }
 
 #[derive(Debug)]
 pub struct UserPromptSubmitOutcome {
     pub hook_events: Vec<HookCompletedEvent>,
-    pub quota_recovery_handlers: Vec<QuotaRecoveryHandler>,
     pub should_stop: bool,
     pub stop_reason: Option<String>,
     pub additional_contexts: Vec<crate::HookContext>,
@@ -116,7 +78,6 @@ struct UserPromptSubmitHandlerData {
     strip_prompt_prefix_bytes: Option<usize>,
     strip_provider_state: bool,
     require_applied_route: bool,
-    recover_on_quota: bool,
     chatgpt_profile_home: Option<String>,
     reviewer_profile_name: Option<String>,
     reviewer_fallback_profiles: Vec<ReviewerFallbackProfile>,
@@ -124,23 +85,30 @@ struct UserPromptSubmitHandlerData {
 
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
-    request: &UserPromptSubmitRequest,
+    _request: &UserPromptSubmitRequest,
 ) -> Vec<HookRunSummary> {
-    selected_handlers(handlers, request)
-        .into_iter()
-        .map(|handler| dispatcher::running_summary(&handler))
-        .collect()
+    dispatcher::select_handlers(
+        handlers,
+        HookEventName::UserPromptSubmit,
+        /*matcher_input*/ None,
+    )
+    .into_iter()
+    .map(|handler| dispatcher::running_summary(&handler))
+    .collect()
 }
 
 pub(crate) async fn run(
     engine: &ClaudeHooksEngine,
     request: UserPromptSubmitRequest,
 ) -> UserPromptSubmitOutcome {
-    let matched = selected_handlers(&engine.handlers, &request);
+    let matched = dispatcher::select_handlers(
+        &engine.handlers,
+        HookEventName::UserPromptSubmit,
+        /*matcher_input*/ None,
+    );
     if matched.is_empty() {
         return UserPromptSubmitOutcome {
             hook_events: Vec::new(),
-            quota_recovery_handlers: Vec::new(),
             should_stop: false,
             stop_reason: None,
             additional_contexts: Vec::new(),
@@ -177,9 +145,6 @@ pub(crate) async fn run(
         ordinary_usage_allowed: request.ordinary_usage_allowed,
         permission_mode: request.permission_mode.clone(),
         prompt: request.prompt.clone(),
-        quota_recovery: request.quota_recovery.clone(),
-        quota_recovery_active_model: request.quota_recovery_active_model.clone(),
-        quota_recovery_supported: true,
     }) {
         Ok(input) => input,
         Err(error) => {
@@ -191,7 +156,6 @@ pub(crate) async fn run(
         }
     };
 
-    let admitted_handlers = matched.clone();
     let results = dispatcher::execute_handlers(
         engine,
         matched,
@@ -248,17 +212,6 @@ pub(crate) async fn run(
         .unwrap_or_default();
 
     UserPromptSubmitOutcome {
-        quota_recovery_handlers: results
-            .iter()
-            .filter(|result| result.data.recover_on_quota && !result.data.should_stop)
-            .filter_map(|result| {
-                admitted_handlers
-                    .iter()
-                    .find(|handler| handler.run_id() == result.completed.run.id)
-                    .cloned()
-                    .map(QuotaRecoveryHandler)
-            })
-            .collect(),
         hook_events: results.into_iter().map(|result| result.completed).collect(),
         should_stop,
         stop_reason,
@@ -293,7 +246,6 @@ fn parse_completed(
     let mut strip_prompt_prefix_bytes = None;
     let mut strip_provider_state = false;
     let mut require_applied_route = false;
-    let mut recover_on_quota = false;
     let mut chatgpt_profile_home = None;
     let mut reviewer_profile_name = None;
     let mut reviewer_fallback_profiles = Vec::new();
@@ -340,7 +292,6 @@ fn parse_completed(
                         strip_prompt_prefix_bytes = parsed.strip_prompt_prefix_bytes;
                         strip_provider_state = parsed.strip_provider_state;
                         require_applied_route = parsed.require_applied_route;
-                        recover_on_quota = parsed.recover_on_quota;
                         chatgpt_profile_home = parsed.chatgpt_profile_home;
                         reviewer_profile_name = parsed.reviewer_profile_name;
                         reviewer_fallback_profiles = parsed.reviewer_fallback_profiles;
@@ -441,7 +392,6 @@ fn parse_completed(
             strip_prompt_prefix_bytes,
             strip_provider_state,
             require_applied_route,
-            recover_on_quota,
             chatgpt_profile_home,
             reviewer_profile_name,
             reviewer_fallback_profiles,
@@ -453,7 +403,6 @@ fn parse_completed(
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> UserPromptSubmitOutcome {
     UserPromptSubmitOutcome {
         hook_events,
-        quota_recovery_handlers: Vec::new(),
         should_stop: false,
         stop_reason: None,
         additional_contexts: Vec::new(),
@@ -516,7 +465,6 @@ mod tests {
                 strip_prompt_prefix_bytes: None,
                 strip_provider_state: false,
                 require_applied_route: false,
-                recover_on_quota: false,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -566,7 +514,6 @@ mod tests {
                 strip_prompt_prefix_bytes: None,
                 strip_provider_state: false,
                 require_applied_route: false,
-                recover_on_quota: false,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -610,7 +557,6 @@ mod tests {
                 strip_prompt_prefix_bytes: None,
                 strip_provider_state: false,
                 require_applied_route: false,
-                recover_on_quota: false,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -663,7 +609,6 @@ mod tests {
                 strip_prompt_prefix_bytes: None,
                 strip_provider_state: false,
                 require_applied_route: false,
-                recover_on_quota: false,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -721,45 +666,6 @@ mod tests {
                 codex_home: "/tmp/codex-personal".to_string(),
             }]
         );
-    }
-
-    #[test]
-    fn quota_recovery_does_not_admit_replaced_handler_at_same_slot() {
-        let original = handler();
-        let request = super::UserPromptSubmitRequest {
-            session_id: codex_protocol::ThreadId::new(),
-            turn_id: "turn".into(),
-            subagent: None,
-            cwd: test_path_buf("/tmp").abs(),
-            transcript_path: None,
-            model: "model".into(),
-            model_provider: "provider".into(),
-            inherited_model_provider: None,
-            requested_backend: None,
-            spawn_model_explicit: false,
-            goal_id: None,
-            account_id: None,
-            rate_limits: None,
-            ordinary_usage_allowed: None,
-            permission_mode: "default".into(),
-            prompt: "continue".into(),
-            quota_recovery: Some(Vec::new()),
-            quota_recovery_active_model: None,
-            quota_recovery_handlers: vec![super::QuotaRecoveryHandler(original.clone())],
-        };
-        assert_eq!(
-            super::selected_handlers(std::slice::from_ref(&original), &request),
-            vec![original.clone()]
-        );
-        let mut replacement = original.clone();
-        replacement.kind = crate::engine::ConfiguredHandlerKind::Command {
-            command: "different side effect".into(),
-            r#async: false,
-            env: std::collections::HashMap::new(),
-        };
-        assert_eq!(replacement.run_id(), original.run_id());
-        assert!(super::selected_handlers(&[replacement], &request).is_empty());
-        assert!(super::selected_handlers(&[handler_with_async(true)], &request).is_empty());
     }
 
     fn handler() -> ConfiguredHandler {

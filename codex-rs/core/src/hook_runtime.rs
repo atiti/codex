@@ -1,5 +1,4 @@
 mod executor;
-pub(crate) mod quota_recovery;
 pub(crate) mod sampling;
 
 pub(crate) use executor::prepare_executor_hook_sources;
@@ -103,7 +102,6 @@ pub(crate) struct HookRuntimeOutcome {
     pub reviewer_profile_name: Option<String>,
     pub reviewer_fallback_profiles: Vec<codex_hooks::ReviewerFallbackProfile>,
     pub settings_updated: bool,
-    pub quota_recovery_handlers: Vec<codex_hooks::QuotaRecoveryHandler>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,7 +148,6 @@ impl From<SessionStartOutcome> for ContextInjectingHookOutcome {
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
                 settings_updated: false,
-                quota_recovery_handlers: Vec::new(),
             },
         }
     }
@@ -160,7 +157,6 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
     fn from(value: UserPromptSubmitOutcome) -> Self {
         let UserPromptSubmitOutcome {
             hook_events,
-            quota_recovery_handlers,
             should_stop,
             stop_reason: _,
             additional_contexts,
@@ -192,7 +188,6 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
                 reviewer_profile_name,
                 reviewer_fallback_profiles,
                 settings_updated: false,
-                quota_recovery_handlers,
             },
         }
     }
@@ -884,7 +879,6 @@ pub(crate) async fn inspect_pending_input(
             reviewer_profile_name: None,
             reviewer_fallback_profiles: Vec::new(),
             settings_updated: false,
-            quota_recovery_handlers: Vec::new(),
         };
     };
     let task_overlap = if matches!(pending_input_item, TurnInput::UserInput { .. }) {
@@ -902,9 +896,6 @@ pub(crate) async fn inspect_pending_input(
     let (inherited_model_provider, requested_backend, spawn_model_explicit) =
         routing_provider_context_for_pending_input(turn_context, pending_input_item);
     let request = UserPromptSubmitRequest {
-        quota_recovery: None,
-        quota_recovery_active_model: None,
-        quota_recovery_handlers: Vec::new(),
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
         subagent: thread_spawn_subagent_hook_context(sess, turn_context),
@@ -930,12 +921,19 @@ pub(crate) async fn inspect_pending_input(
         permission_mode: hook_permission_mode(turn_context.approval_policy()),
         prompt,
     };
-    let mut outcome = inspect_routing_request(sess, turn_context, request, None).await;
-    turn_context
-        .extension_data
-        .insert(quota_recovery::RecoveryHandlers(
-            outcome.quota_recovery_handlers.clone(),
-        ));
+    let hooks = with_environment_hooks(
+        sess,
+        turn_context,
+        &turn_context.initial_environments.refresh_readiness(),
+    );
+    let preview_runs = hooks.preview_user_prompt_submit(&request);
+    let mut outcome = run_context_injecting_hook(
+        sess,
+        turn_context,
+        preview_runs,
+        hooks.run_user_prompt_submit(request),
+    )
+    .await;
     if let Some(fragment) = task_overlap {
         emit_agentroute_notice(
             sess,
@@ -951,29 +949,6 @@ pub(crate) async fn inspect_pending_input(
             .deferred_context_items
             .push(ContextualUserFragment::into(fragment));
     }
-    outcome
-}
-
-async fn inspect_routing_request(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    request: UserPromptSubmitRequest,
-    recovery_target: Option<quota_recovery::RecoveryTarget>,
-) -> HookRuntimeOutcome {
-    let is_quota_recovery = request.quota_recovery.is_some();
-    let hooks = with_environment_hooks(
-        sess,
-        turn_context,
-        &turn_context.initial_environments.refresh_readiness(),
-    );
-    let preview_runs = hooks.preview_user_prompt_submit(&request);
-    let mut outcome = run_context_injecting_hook(
-        sess,
-        turn_context,
-        preview_runs,
-        hooks.run_user_prompt_submit(request),
-    )
-    .await;
     let reviewer_fallbacks = outcome
         .reviewer_fallback_profiles
         .iter()
@@ -986,14 +961,13 @@ async fn inspect_routing_request(
         })
         .collect::<Vec<_>>();
     // Explicit prompt routing and inherited manual affinity must survive live reviews.
-    if !is_quota_recovery
-        && (outcome
-            .strip_prompt_prefix_bytes
-            .is_some_and(|bytes| bytes > 0)
-            || outcome
-                .additional_contexts
-                .iter()
-                .any(|context| context.text.contains("MANUAL_OVERRIDE")))
+    if outcome
+        .strip_prompt_prefix_bytes
+        .is_some_and(|bytes| bytes > 0)
+        || outcome
+            .additional_contexts
+            .iter()
+            .any(|context| context.text.contains("MANUAL_OVERRIDE"))
     {
         turn_context
             .extension_data
@@ -1037,25 +1011,15 @@ async fn inspect_routing_request(
             effort: outcome.reasoning_effort.take().map(Some),
             ..Default::default()
         };
-        let applied = if let Some(target) = recovery_target {
-            sess.apply_quota_recovery_settings(
-                &turn_context.sub_id,
-                update,
-                outcome.model_provider.take(),
-                outcome.chatgpt_profile_home.take(),
-                target,
-            )
-            .await
-        } else {
-            sess.apply_routed_turn_settings(
+        match sess
+            .apply_routed_turn_settings(
                 &turn_context.sub_id,
                 update,
                 outcome.model_provider.take(),
                 outcome.chatgpt_profile_home.take(),
             )
             .await
-        };
-        match applied {
+        {
             TurnSettingsUpdateOutcome::Applied => {
                 outcome.settings_updated = true;
                 if let Some(message) = route_notice {

@@ -39,8 +39,6 @@ pub(crate) struct StepContext {
     pub(crate) realtime: RealtimeConversationSnapshot,
     /// One immutable settings version captured before request preparation.
     pub(crate) settings: Arc<ResolvedStepSettings>,
-    /// Admitted version before request-local inherited service-tier adjustments.
-    pub(crate) admitted_settings: Arc<ResolvedStepSettings>,
     /// Frozen turn preferences resolved against this step's captured model.
     pub(crate) token_budget: Option<TokenBudgetConfig>,
     /// Telemetry context tagged with this sampling request's model.

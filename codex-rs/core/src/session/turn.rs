@@ -7,10 +7,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-#[path = "turn_compaction_recovery.rs"]
-mod compaction_recovery;
-use compaction_recovery::run_auto_compact;
-
 use crate::client::ModelClientSession;
 use crate::client::SamplingOptions;
 use crate::client_common::Prompt;
@@ -627,9 +623,6 @@ pub(crate) async fn run_turn(
 
     let mut next_step_context = Some(first_step_context);
     let mut guardian_budget_compacted = false;
-    let quota_recovery = turn_context.extension_data.get_or_init(|| {
-        tokio::sync::Mutex::new(crate::hook_runtime::quota_recovery::QuotaRecovery::default())
-    });
     let mut image_budget_compacted = false;
     let mut unfinished_plan_id = None;
     loop {
@@ -727,13 +720,6 @@ pub(crate) async fn run_turn(
                 .await?
             }
         };
-        let sampled_provider = client_session.provider();
-        let sampled_route = crate::hook_runtime::quota_recovery::RecoveryTarget {
-            settings: Arc::clone(&step_context.admitted_settings),
-            sampled_model: step_context.settings.model_info.slug.clone(),
-            auth_owner: codex_model_provider::request_auth_owner(sampled_provider.as_ref()),
-            provider: sampled_provider,
-        };
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -785,33 +771,6 @@ pub(crate) async fn run_turn(
                 let next = work.accept_response(has_final_answer)?;
                 Ok((output, notifications, next))
             });
-        if let Err(error) = &sampling_request_result
-            && matches!(
-                error.details(),
-                CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded
-            )
-            && let Some(outcome) = quota_recovery
-                .lock()
-                .await
-                .recover(&sess, &turn_context, sampled_route, &cancellation_token)
-                .await
-        {
-            refresh_client_session_after_hooks(
-                &sess,
-                &turn_context,
-                std::slice::from_ref(&outcome),
-                &mut client_session,
-            )
-            .await;
-            record_additional_contexts(&sess, &turn_context, outcome.additional_contexts).await;
-            // Sampling has drained and recorded every completed tool before returning the error.
-            // Continue from that history without recording or submitting another user input.
-            can_drain_pending_input = true;
-            // The next client owns a different provider/account image budget. Its
-            // bounded image recovery must not inherit the exhausted route's attempt.
-            image_budget_compacted = false;
-            continue;
-        }
         match sampling_request_result {
             Ok((sampling_request_output, notify_messages, next)) => {
                 guardian_budget_compacted = false;
@@ -2138,7 +2097,7 @@ async fn maybe_run_previous_model_inline_compact(
     skip_all,
     fields(reason = ?reason, phase = ?phase)
 )]
-async fn run_auto_compact_once(
+async fn run_auto_compact(
     sess: &Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
@@ -2146,7 +2105,6 @@ async fn run_auto_compact_once(
     reason: CompactionReason,
     phase: CompactionPhase,
     candidate: Option<Box<BackgroundCompactionCandidate>>,
-    attempt: crate::compact::CompactionAttempt,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
     if !sess.inline_compaction_allowed(turn_context)? {
@@ -2233,7 +2191,6 @@ async fn run_auto_compact_once(
                 phase,
                 candidate,
                 fallback,
-                attempt,
             )
             .await?;
             if has_candidate && installed {
@@ -2259,7 +2216,6 @@ async fn run_auto_compact_once(
                 world_state,
                 reason,
                 phase,
-                attempt,
             )
             .await
         }

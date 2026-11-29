@@ -79,8 +79,6 @@ fn provider_for(base_url: String) -> ModelProviderInfo {
         stream_idle_timeout_ms: Some(5_000),
         websocket_connect_timeout_ms: None,
         requires_openai_auth: false,
-        approval_review_model: None,
-        tool_compatibility: None,
         supports_websockets: false,
         supports_standalone_web_search: false,
         capabilities: None,

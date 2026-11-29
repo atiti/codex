@@ -626,10 +626,6 @@ impl TurnContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = provider_id;
     }
 
-    pub(crate) fn has_current_settings(&self, expected: &Arc<ResolvedStepSettings>) -> bool {
-        Arc::ptr_eq(expected, &self.next_step_settings.load_full())
-    }
-
     /// Captures current model metadata without preparing a step.
     pub(crate) fn capture_current_model_info(&self) -> Arc<CatalogModel> {
         Arc::clone(&self.next_step_settings.load().model_info)

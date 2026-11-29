@@ -6,6 +6,7 @@ use super::inspect_routing_request;
 use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use codex_async_utils::OrCancelExt;
 use codex_hooks::QuotaRecoveryRoute;
 use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
@@ -78,14 +79,37 @@ impl QuotaRecovery {
             ).await;
             return None;
         }
+        let failed_account = if target.provider.runtime_auth().is_some() {
+            let resolved = target
+                .provider
+                .request_auth(None)
+                .or_cancel(cancellation)
+                .await
+                .ok()?
+                .ok()?;
+            let runtime = resolved.runtime?;
+            if Some(runtime.auth_owner()) != target.auth_owner.as_ref()
+                || !runtime.auth_owner().is_current()
+            {
+                return None;
+            }
+            runtime.auth().get_account_id()
+        } else {
+            target
+                .provider
+                .auth()
+                .or_cancel(cancellation)
+                .await
+                .ok()?
+                .and_then(|auth| auth.get_account_id())
+        };
+        if cancellation.is_cancelled() || !target.still_current(turn) {
+            return None;
+        }
         let failed = QuotaRecoveryRoute {
             model_provider: turn.model_provider_id(),
             model: target.sampled_model.clone(),
-            account_id: target
-                .provider
-                .auth()
-                .await
-                .and_then(|auth| auth.get_account_id()),
+            account_id: failed_account,
         };
         if self.exhausted.contains(&failed) {
             return None;

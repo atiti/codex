@@ -2111,6 +2111,13 @@ impl ModelClientSession {
         self.quota_recovery_owner = owner;
     }
 
+    pub(crate) fn preserve_route_on_history_rebuild(&mut self, previous: &Self) {
+        if Arc::ptr_eq(&self.client.state.provider, &previous.client.state.provider) {
+            self.quota_recovery_owner = previous.quota_recovery_owner.clone();
+            self.requires_portable_compaction = previous.requires_portable_compaction;
+        }
+    }
+
     pub(crate) fn dispatched_request(&self) -> Option<DispatchedRequest> {
         self.dispatched_request
             .lock()

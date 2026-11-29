@@ -224,6 +224,14 @@
       "description": "Current admitted model when a previous model performs compaction.",
       "type": "string"
     },
+    "quota_recovery_active_reasoning_effort": {
+      "description": "Reasoning effort of the active route, which may differ from a compactor's request.",
+      "type": "string"
+    },
+    "quota_recovery_policy_id": {
+      "description": "Identifies the prior routing invocation accepted by the active turn.",
+      "type": "string"
+    },
     "quota_recovery_supported": {
       "type": "boolean"
     },
@@ -236,6 +244,10 @@
       "description": "Latest subscription rate-limit snapshot observed by the active Codex session."
     },
     "requested_backend": {
+      "type": "string"
+    },
+    "routing_invocation_id": {
+      "description": "Identifies this native routing invocation before hooks propose settings.",
       "type": "string"
     },
     "session_id": {

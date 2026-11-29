@@ -10,6 +10,7 @@ use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use uuid::Uuid;
 
 use super::common;
 use crate::engine::ClaudeHooksEngine;
@@ -43,6 +44,8 @@ pub struct UserPromptSubmitRequest {
     /// Present only after a confirmed quota failure in this active turn.
     pub quota_recovery: Option<Vec<QuotaRecoveryRoute>>,
     pub quota_recovery_active_model: Option<String>,
+    pub quota_recovery_active_reasoning_effort: Option<String>,
+    pub quota_recovery_policy_id: Option<Uuid>,
     pub quota_recovery_handlers: Vec<QuotaRecoveryHandler>,
 }
 
@@ -83,7 +86,9 @@ fn selected_handlers(
 #[derive(Debug)]
 pub struct UserPromptSubmitOutcome {
     pub hook_events: Vec<HookCompletedEvent>,
+    pub routing_invocation_id: Uuid,
     pub quota_recovery_handlers: Vec<QuotaRecoveryHandler>,
+    pub quota_recovery_expected_account_id: Option<String>,
     pub should_stop: bool,
     pub stop_reason: Option<String>,
     pub additional_contexts: Vec<crate::HookContext>,
@@ -118,6 +123,7 @@ struct UserPromptSubmitHandlerData {
     strip_provider_state: bool,
     require_applied_route: bool,
     recover_on_quota: bool,
+    quota_recovery_expected_account_id: Option<String>,
     chatgpt_profile_home: Option<String>,
     reviewer_profile_name: Option<String>,
     reviewer_fallback_profiles: Vec<ReviewerFallbackProfile>,
@@ -137,11 +143,14 @@ pub(crate) async fn run(
     engine: &ClaudeHooksEngine,
     request: UserPromptSubmitRequest,
 ) -> UserPromptSubmitOutcome {
+    let routing_invocation_id = Uuid::new_v4();
     let matched = selected_handlers(&engine.handlers, &request);
     if matched.is_empty() {
         return UserPromptSubmitOutcome {
             hook_events: Vec::new(),
+            routing_invocation_id,
             quota_recovery_handlers: Vec::new(),
+            quota_recovery_expected_account_id: None,
             should_stop: false,
             stop_reason: None,
             additional_contexts: Vec::new(),
@@ -180,15 +189,21 @@ pub(crate) async fn run(
         prompt: request.prompt.clone(),
         quota_recovery: request.quota_recovery.clone(),
         quota_recovery_active_model: request.quota_recovery_active_model.clone(),
+        quota_recovery_active_reasoning_effort: request.quota_recovery_active_reasoning_effort,
+        routing_invocation_id: Some(routing_invocation_id.to_string()),
+        quota_recovery_policy_id: request.quota_recovery_policy_id.map(|id| id.to_string()),
         quota_recovery_supported: true,
     }) {
         Ok(input) => input,
         Err(error) => {
-            return serialization_failure_outcome(common::serialization_failure_hook_events(
-                matched,
-                Some(request.turn_id),
-                format!("failed to serialize user prompt submit hook input: {error}"),
-            ));
+            return serialization_failure_outcome(
+                common::serialization_failure_hook_events(
+                    matched,
+                    Some(request.turn_id),
+                    format!("failed to serialize user prompt submit hook input: {error}"),
+                ),
+                routing_invocation_id,
+            );
         }
     };
 
@@ -249,9 +264,18 @@ pub(crate) async fn run(
         .unwrap_or_default();
 
     UserPromptSubmitOutcome {
+        routing_invocation_id,
+        quota_recovery_expected_account_id: request.quota_recovery.and_then(|_| {
+            results
+                .iter()
+                .find_map(|result| result.data.quota_recovery_expected_account_id.clone())
+        }),
         quota_recovery_handlers: results
             .iter()
-            .filter(|result| result.data.recover_on_quota && !result.data.should_stop)
+            .filter(|result| {
+                result.data.recover_on_quota
+                    && result.completed.run.status == HookRunStatus::Completed
+            })
             .filter_map(|result| {
                 admitted_handlers
                     .iter()
@@ -295,6 +319,7 @@ fn parse_completed(
     let mut strip_provider_state = false;
     let mut require_applied_route = false;
     let mut recover_on_quota = false;
+    let mut quota_recovery_expected_account_id = None;
     let mut chatgpt_profile_home = None;
     let mut reviewer_profile_name = None;
     let mut reviewer_fallback_profiles = Vec::new();
@@ -342,6 +367,8 @@ fn parse_completed(
                         strip_provider_state = parsed.strip_provider_state;
                         require_applied_route = parsed.require_applied_route;
                         recover_on_quota = parsed.recover_on_quota;
+                        quota_recovery_expected_account_id =
+                            parsed.quota_recovery_expected_account_id;
                         chatgpt_profile_home = parsed.chatgpt_profile_home;
                         reviewer_profile_name = parsed.reviewer_profile_name;
                         reviewer_fallback_profiles = parsed.reviewer_fallback_profiles;
@@ -443,6 +470,7 @@ fn parse_completed(
             strip_provider_state,
             require_applied_route,
             recover_on_quota,
+            quota_recovery_expected_account_id,
             chatgpt_profile_home,
             reviewer_profile_name,
             reviewer_fallback_profiles,
@@ -451,10 +479,15 @@ fn parse_completed(
     }
 }
 
-fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> UserPromptSubmitOutcome {
+fn serialization_failure_outcome(
+    hook_events: Vec<HookCompletedEvent>,
+    routing_invocation_id: Uuid,
+) -> UserPromptSubmitOutcome {
     UserPromptSubmitOutcome {
         hook_events,
+        routing_invocation_id,
         quota_recovery_handlers: Vec::new(),
+        quota_recovery_expected_account_id: None,
         should_stop: false,
         stop_reason: None,
         additional_contexts: Vec::new(),
@@ -519,6 +552,7 @@ mod tests {
                 strip_provider_state: false,
                 require_applied_route: false,
                 recover_on_quota: false,
+                quota_recovery_expected_account_id: None,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -569,6 +603,7 @@ mod tests {
                 strip_provider_state: false,
                 require_applied_route: false,
                 recover_on_quota: false,
+                quota_recovery_expected_account_id: None,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -613,6 +648,7 @@ mod tests {
                 strip_provider_state: false,
                 require_applied_route: false,
                 recover_on_quota: false,
+                quota_recovery_expected_account_id: None,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -666,6 +702,7 @@ mod tests {
                 strip_provider_state: false,
                 require_applied_route: false,
                 recover_on_quota: false,
+                quota_recovery_expected_account_id: None,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -770,6 +807,8 @@ mod tests {
             prompt: "continue".into(),
             quota_recovery: Some(Vec::new()),
             quota_recovery_active_model: None,
+            quota_recovery_active_reasoning_effort: None,
+            quota_recovery_policy_id: None,
             quota_recovery_handlers: vec![super::QuotaRecoveryHandler(original.clone())],
         };
         assert_eq!(

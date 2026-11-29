@@ -465,6 +465,9 @@ pub(crate) struct UserPromptSubmitHookSpecificOutputWire {
     pub require_applied_route: bool,
     #[serde(default)]
     pub recover_on_quota: bool,
+    /// Account validated by the recovery hook. Used only when admitting a quota retry.
+    #[serde(default)]
+    pub quota_recovery_expected_account_id: Option<String>,
     #[serde(default)]
     pub chatgpt_profile_home: Option<String>,
     #[serde(default)]
@@ -634,6 +637,15 @@ pub(crate) struct UserPromptSubmitCommandInput {
     /// Current admitted model when a previous model performs compaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_recovery_active_model: Option<String>,
+    /// Reasoning effort of the active route, which may differ from a compactor's request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_recovery_active_reasoning_effort: Option<String>,
+    /// Identifies the prior routing invocation accepted by the active turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_recovery_policy_id: Option<String>,
+    /// Identifies this native routing invocation before hooks propose settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_invocation_id: Option<String>,
     pub quota_recovery_supported: bool,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,

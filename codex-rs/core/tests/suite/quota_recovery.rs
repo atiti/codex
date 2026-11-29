@@ -67,6 +67,93 @@ if p.get('quota_recovery'):
     ]}]}}).to_string()).expect("quota recovery test fixture");
 }
 
+#[test_case::test_case(false; "probed account was replaced before admission")]
+#[test_case::test_case(true; "probed account remains eligible")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_binds_destination_to_the_probed_account(
+    account_matches: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let target = responses::start_mock_server().await;
+    let source_requests = responses::mount_response_sequence(&source, vec![denial()]).await;
+    let target_requests = if account_matches {
+        Some(responses::mount_sse_once(&target, responses::sse_completed("done")).await)
+    } else {
+        None
+    };
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", target.uri()));
+    provider.supports_websockets = false;
+    let current_account = if account_matches {
+        "account-b"
+    } else {
+        "account-c"
+    };
+    let test = test_codex()
+        .with_pre_build_hook(move |home| {
+            let profile = home.join("destination-profile");
+            fs::create_dir(&profile).expect("create destination profile");
+            fs::write(profile.join("auth.json"), json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": "e30.e30.signature",
+                    "access_token": "destination-access-token",
+                    "refresh_token": "destination-refresh-token",
+                    "account_id": current_account,
+                },
+                "last_refresh": chrono::Utc::now(),
+            }).to_string()).expect("write fixture profile credentials");
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            let route = home.join("route.py");
+            let script = fs::read_to_string(&route).expect("read route fixture");
+            fs::write(route, script.replace(
+                "'reasoningEffort': 'high',",
+                "'reasoningEffort': 'high', 'quotaRecoveryExpectedAccountId': 'account-b',\n        'chatgptProfileHome': str(home / 'destination-profile'),",
+            )).expect("write recovery account route");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.enable(Feature::StepModelSwitching).expect("enable quota recovery");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_providers.insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue on an eligible account".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    if let Some(target_requests) = target_requests {
+        wait_for_successful_turn(&test.codex).await;
+        assert_eq!(
+            target_requests
+                .single_request()
+                .header("chatgpt-account-id")
+                .as_deref(),
+            Some("account-b")
+        );
+    } else {
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        assert!(
+            target
+                .received_requests()
+                .await
+                .expect("capture target requests")
+                .is_empty()
+        );
+    }
+    let _ = source_requests.single_request();
+    assert!(test.codex_home_path().join("recovery-started").exists());
+    Ok(())
+}
+
 #[test_case::test_case(true, false, false; "continues once with settled tool output")]
 #[test_case::test_case(true, false, true; "drains tools after quota in the same stream")]
 #[test_case::test_case(false, false, false; "does not replay unregistered hooks")]
@@ -237,6 +324,9 @@ from pathlib import Path
 
 handler = sys.argv[1]
 p = json.load(sys.stdin)
+if handler == "accepted":
+    with Path(__file__).with_name("steer-routes.jsonl").open("a") as log:
+        log.write(json.dumps(p) + "\n")
 if p.get("quota_recovery"):
     with Path(__file__).with_name("recovery-handlers").open("a") as log:
         log.write(handler + "\n")
@@ -332,6 +422,36 @@ elif p["prompt"] == handler:
     assert_eq!(
         fs::read_to_string(test.codex_home_path().join("recovery-handlers"))?,
         "accepted\n"
+    );
+    let rows = fs::read_to_string(test.codex_home_path().join("steer-routes.jsonl"))?;
+    let rows: Vec<serde_json::Value> = rows
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let accepted = rows
+        .iter()
+        .find(|row| row["prompt"] == "accepted")
+        .expect("accepted steer");
+    let rejected = rows
+        .iter()
+        .find(|row| row["prompt"] == "rejected")
+        .expect("rejected steer");
+    let recovery = rows
+        .iter()
+        .find(|row| row["quota_recovery"].is_array())
+        .expect("recovery hook");
+    assert_eq!(accepted["model"], rejected["model"]);
+    assert_eq!(
+        recovery["quota_recovery_policy_id"],
+        accepted["routing_invocation_id"]
+    );
+    assert_ne!(
+        recovery["quota_recovery_policy_id"],
+        rejected["routing_invocation_id"]
+    );
+    assert_ne!(
+        recovery["routing_invocation_id"],
+        accepted["routing_invocation_id"]
     );
     Ok(())
 }

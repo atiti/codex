@@ -11,6 +11,7 @@ use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub(crate) struct RecoveryTarget {
@@ -21,24 +22,25 @@ pub(crate) struct RecoveryTarget {
     pub auth_owner: Option<codex_login::AuthOwner>,
 }
 
+fn uses_request_owner(provider: &codex_model_provider::SharedModelProvider) -> bool {
+    provider.runtime_auth().is_some()
+        || !(provider.info().env_key.is_some()
+            || provider.info().experimental_bearer_token.is_some()
+            || (!provider.info().requires_openai_auth && provider.info().auth.is_none()))
+}
+
 pub(crate) fn actual_request_owner(
     provider: &codex_model_provider::SharedModelProvider,
     owner: Option<codex_login::AuthOwner>,
 ) -> Option<codex_login::AuthOwner> {
-    if provider.runtime_auth().is_none()
-        && (provider.info().env_key.is_some()
-            || provider.info().experimental_bearer_token.is_some())
-    {
-        None
-    } else {
-        owner
-    }
+    owner.filter(|_| uses_request_owner(provider))
 }
 
 #[derive(Clone)]
 pub(crate) struct RecoveryAdmission {
     pub target: RecoveryTarget,
     pub exhausted: Vec<QuotaRecoveryRoute>,
+    pub expected_account_id: Option<String>,
     pub cancellation: CancellationToken,
     pub commit: Arc<OnceLock<RecoveryCommit>>,
 }
@@ -111,6 +113,9 @@ pub(crate) async fn request_identity(
             None,
         ));
     }
+    if !uses_request_owner(provider) {
+        return Ok((None, None));
+    }
     let auth = provider.auth().await;
     let owner =
         if let (Some(manager), Some(auth)) = (provider.auth_manager(), auth.as_ref()) {
@@ -127,7 +132,11 @@ pub(crate) async fn request_identity(
 #[path = "quota_recovery_tests.rs"]
 mod tests;
 
-pub(crate) struct RecoveryHandlers(pub Vec<codex_hooks::QuotaRecoveryHandler>);
+#[derive(Clone)]
+pub(crate) struct RecoveryHandlers {
+    pub invocation_id: Uuid,
+    pub handlers: Vec<codex_hooks::QuotaRecoveryHandler>,
+}
 
 /// Captures the actual request when a previous-model compactor falls back internally.
 #[derive(Default)]
@@ -159,7 +168,7 @@ impl QuotaRecovery {
             return None;
         }
         let handlers = turn.extension_data.get::<RecoveryHandlers>()?;
-        if handlers.0.is_empty() {
+        if handlers.handlers.is_empty() {
             return None;
         }
         if !target.still_current(turn) {
@@ -205,11 +214,18 @@ impl QuotaRecovery {
             prompt: "continue".into(),
             quota_recovery: Some(self.exhausted.clone()),
             quota_recovery_active_model: Some(target.settings.model_info.slug.clone()),
-            quota_recovery_handlers: handlers.0.clone(),
+            quota_recovery_active_reasoning_effort: target
+                .settings
+                .effective_reasoning_effort()
+                .as_ref()
+                .map(ToString::to_string),
+            quota_recovery_policy_id: Some(handlers.invocation_id),
+            quota_recovery_handlers: handlers.handlers.clone(),
         };
         let admission = RecoveryAdmission {
             target,
             exhausted: self.exhausted.clone(),
+            expected_account_id: None,
             cancellation: cancellation.clone(),
             commit: Arc::new(OnceLock::new()),
         };
@@ -218,7 +234,11 @@ impl QuotaRecovery {
         if outcome.should_stop || !outcome.settings_updated {
             return None;
         }
-        outcome.recovery_commit = committed.get().cloned();
+        outcome.recovery_commit = Some(committed.get()?.clone());
+        turn.extension_data.insert(RecoveryHandlers {
+            invocation_id: outcome.quota_recovery_handlers.as_ref()?.invocation_id,
+            handlers: handlers.handlers.clone(),
+        });
         Some(outcome)
     }
 }

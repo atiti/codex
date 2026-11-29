@@ -50,6 +50,7 @@ enum RecoveryScenario {
     OrdinaryOwnerChangedQuota,
     ChatGptQuota,
     StaticBearerQuota,
+    HeaderOnlyQuota,
     SameOwner,
 }
 
@@ -58,6 +59,7 @@ enum RecoveryScenario {
 #[test_case::test_case(RecoveryScenario::OrdinaryOwnerChangedQuota; "quota is attributed to dispatched owner")]
 #[test_case::test_case(RecoveryScenario::ChatGptQuota; "quota captures the dispatched ChatGPT account")]
 #[test_case::test_case(RecoveryScenario::StaticBearerQuota; "static bearer is independent of ambient owner")]
+#[test_case::test_case(RecoveryScenario::HeaderOnlyQuota; "credential header is independent of ambient owner")]
 #[test_case::test_case(RecoveryScenario::SameOwner; "successful recovery keeps guard for later requests")]
 #[tokio::test]
 async fn quota_recovery_owner_is_checked_after_http_budget_check(
@@ -65,9 +67,11 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
 ) -> anyhow::Result<()> {
     let aborted = scenario == RecoveryScenario::OwnerChanged;
     let static_bearer = scenario == RecoveryScenario::StaticBearerQuota;
+    let header_only = scenario == RecoveryScenario::HeaderOnlyQuota;
+    let ownerless = static_bearer || header_only;
     let chatgpt = scenario == RecoveryScenario::ChatGptQuota;
-    let quota = scenario == RecoveryScenario::OrdinaryOwnerChangedQuota || static_bearer || chatgpt;
-    let same_owner = scenario == RecoveryScenario::SameOwner || chatgpt || static_bearer;
+    let quota = scenario == RecoveryScenario::OrdinaryOwnerChangedQuota || ownerless || chatgpt;
+    let same_owner = scenario == RecoveryScenario::SameOwner || chatgpt || ownerless;
     let server = MockServer::start().await;
     let response = if quota {
         ResponseTemplate::new(/*status*/ 429).set_body_json(serde_json::json!({
@@ -88,7 +92,7 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         .mount(&server)
         .await;
     let home = TempDir::new()?;
-    let initial = if chatgpt || static_bearer {
+    let initial = if chatgpt || ownerless {
         CodexAuth::create_dummy_chatgpt_auth_for_testing()
     } else {
         CodexAuth::from_api_key("quota-test-owner-a")
@@ -96,7 +100,7 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
     let manager =
         AuthManager::from_auth_for_testing_with_home(initial.clone(), home.path().to_path_buf());
     let credentials = Arc::new(Credentials(RwLock::new(initial)));
-    if !chatgpt && !static_bearer {
+    if !chatgpt && !ownerless {
         manager.set_external_auth(credentials.clone()).await?;
     }
     let mut provider =
@@ -105,6 +109,10 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
     provider.request_max_retries = Some(0);
     if static_bearer {
         provider.experimental_bearer_token = Some("static-bearer".into());
+    }
+    if header_only {
+        provider.requires_openai_auth = false;
+        provider.http_headers = Some([("api-key".into(), "provider-key".into())].into());
     }
     let mut client = test_model_client(SessionSource::Cli);
     Arc::get_mut(&mut client.state)
@@ -121,12 +129,9 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         TestCodexResponsesRequestKind::Turn,
     );
     let mut session = client.new_session();
-    if !matches!(
+    if matches!(
         scenario,
-        RecoveryScenario::OrdinaryOwnerChanged
-            | RecoveryScenario::OrdinaryOwnerChangedQuota
-            | RecoveryScenario::ChatGptQuota
-            | RecoveryScenario::StaticBearerQuota
+        RecoveryScenario::OwnerChanged | RecoveryScenario::SameOwner
     ) {
         session.bind_quota_recovery_owner(Some(admitted_owner.clone()));
     }
@@ -139,7 +144,7 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
         service_tier: None,
     };
-    let expected_token = if chatgpt || static_bearer {
+    let expected_token = if chatgpt || ownerless {
         "Access Token"
     } else if same_owner {
         "quota-test-owner-a"
@@ -187,7 +192,7 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
                 dispatched.account_id.as_deref(),
                 chatgpt.then_some("account_id")
             );
-            if static_bearer {
+            if ownerless {
                 assert_eq!(dispatched.auth_owner, None);
             } else {
                 assert_eq!(dispatched.auth_owner, Some(manager.auth_owner()));
@@ -218,17 +223,22 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
     let requests = server.received_requests().await.expect("recorded requests");
     assert_eq!(requests.len(), usize::from(!aborted));
     if let Some(request) = requests.first() {
-        assert_eq!(
-            request.headers["authorization"].to_str()?,
-            format!(
-                "Bearer {}",
-                if static_bearer {
-                    "static-bearer"
-                } else {
-                    expected_token
-                }
-            ),
-        );
+        if header_only {
+            assert!(!request.headers.contains_key("authorization"));
+            assert_eq!(request.headers["api-key"].to_str()?, "provider-key");
+        } else {
+            assert_eq!(
+                request.headers["authorization"].to_str()?,
+                format!(
+                    "Bearer {}",
+                    if static_bearer {
+                        "static-bearer"
+                    } else {
+                        expected_token
+                    }
+                ),
+            );
+        }
         assert_eq!(
             request
                 .headers

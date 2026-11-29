@@ -1370,7 +1370,7 @@ async fn refresh_client_session_after_hooks(
     let history = sess.clone_history().await;
     let explicit_strip_provider_state = hook_outcomes
         .iter()
-        .any(|outcome| outcome.strip_provider_state);
+        .any(|outcome| !outcome.should_stop && outcome.strip_provider_state);
     let foreign_provider_state_ids = history
         .annotated_items()
         .iter()
@@ -1393,8 +1393,9 @@ async fn refresh_client_session_after_hooks(
             && crate::client_provider_history::has_provider_owned_state(&envelope.item)
     });
     let strip_provider_state = history_has_foreign_provider_state || explicit_strip_provider_state;
-    if hook_outcomes.iter().any(|outcome| outcome.settings_updated) || strip_provider_state {
-        *client_session = if strip_provider_state {
+    let settings_updated = hook_outcomes.iter().any(|outcome| outcome.settings_updated);
+    if settings_updated || strip_provider_state {
+        let mut replacement = if strip_provider_state {
             sess.services
                 .model_client
                 .new_session_for_mixed_provider_history(
@@ -1406,6 +1407,10 @@ async fn refresh_client_session_after_hooks(
                 .model_client
                 .new_session_for_provider(turn_context.model_provider())
         };
+        if !settings_updated {
+            replacement.preserve_route_on_history_rebuild(client_session);
+        }
+        *client_session = replacement;
     }
     if explicit_strip_provider_state {
         // Future routed turns can still reject provider-owned items even when

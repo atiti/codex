@@ -529,6 +529,8 @@ async fn schedule(runtime: &CommandHookRuntime, handler: ConfiguredHandler, cwd:
         .run_user_prompt_submit(UserPromptSubmitRequest {
             quota_recovery: None,
             quota_recovery_active_model: None,
+            quota_recovery_active_reasoning_effort: None,
+            quota_recovery_policy_id: None,
             quota_recovery_handlers: Vec::new(),
             session_id: ThreadId::new(),
             turn_id: "async-test-turn".to_string(),

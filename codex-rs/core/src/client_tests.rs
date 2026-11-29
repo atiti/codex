@@ -1,6 +1,9 @@
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 
+#[path = "client_quota_recovery_tests.rs"]
+mod quota_recovery_tests;
+
 use super::AuthRequestTelemetryContext;
 use super::ModelClient;
 use super::NonIncrementalReason;

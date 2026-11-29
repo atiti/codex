@@ -10,6 +10,7 @@ use codex_async_utils::OrCancelExt;
 use codex_hooks::QuotaRecoveryRoute;
 use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -38,6 +39,35 @@ pub(crate) struct RecoveryAdmission {
     pub target: RecoveryTarget,
     pub exhausted: Vec<QuotaRecoveryRoute>,
     pub cancellation: CancellationToken,
+    pub commit: Arc<OnceLock<RecoveryCommit>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RecoveryCommit {
+    pub settings: Arc<crate::session::step_settings::ResolvedStepSettings>,
+    pub provider: codex_model_provider::SharedModelProvider,
+    pub auth_owner: Option<codex_login::AuthOwner>,
+}
+
+impl RecoveryCommit {
+    pub(crate) fn bind(
+        &self,
+        turn: &TurnContext,
+        client: &mut crate::client::ModelClientSession,
+    ) -> codex_protocol::error::Result<()> {
+        if !turn.has_current_settings(&self.settings)
+            || !Arc::ptr_eq(&self.provider, &turn.model_provider())
+            || !Arc::ptr_eq(&self.provider, &client.provider())
+            || self
+                .auth_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.is_current())
+        {
+            return Err(codex_protocol::error::CodexErr::TurnAborted);
+        }
+        client.bind_quota_recovery_owner(self.auth_owner.clone());
+        Ok(())
+    }
 }
 
 impl RecoveryTarget {
@@ -191,11 +221,14 @@ impl QuotaRecovery {
             target,
             exhausted: self.exhausted.clone(),
             cancellation: cancellation.clone(),
+            commit: Arc::new(OnceLock::new()),
         };
-        let outcome = inspect_routing_request(sess, turn, request, Some(admission)).await;
+        let committed = Arc::clone(&admission.commit);
+        let mut outcome = inspect_routing_request(sess, turn, request, Some(admission)).await;
         if outcome.should_stop || !outcome.settings_updated {
             return None;
         }
+        outcome.recovery_commit = committed.get().cloned();
         Some(outcome)
     }
 }

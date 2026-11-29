@@ -410,6 +410,8 @@ pub struct ModelClientSession {
     requires_portable_compaction: bool,
     /// A cap reported by this exact routed turn, never global provider state.
     observed_image_limit: Option<usize>,
+    /// Binds only the first request after an automatic quota route admission.
+    quota_recovery_owner: Option<AuthOwner>,
 }
 
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
@@ -1081,6 +1083,7 @@ impl ModelClient {
             strip_unattributed_provider_state: false,
             requires_portable_compaction: false,
             observed_image_limit: None,
+            quota_recovery_owner: None,
         }
     }
 
@@ -2076,6 +2079,10 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    pub(crate) fn bind_quota_recovery_owner(&mut self, owner: Option<AuthOwner>) {
+        self.quota_recovery_owner = owner;
+    }
+
     pub(crate) fn provider(&self) -> SharedModelProvider {
         Arc::clone(&self.client.state.provider)
     }
@@ -2147,6 +2154,7 @@ impl ModelClientSession {
             .new_session_for_provider(Arc::clone(&self.client.state.provider));
         session.turn_state = Arc::clone(&self.turn_state);
         session.observed_image_limit = self.observed_image_limit;
+        session.quota_recovery_owner = self.quota_recovery_owner.clone();
         session
     }
 
@@ -2798,6 +2806,11 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            if self.quota_recovery_owner.as_ref().is_some_and(|owner| {
+                Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
+            }) {
+                return Err(CodexErr::TurnAborted);
+            }
             let include_internal = self
                 .client
                 .state
@@ -3094,6 +3107,11 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            if self.quota_recovery_owner.as_ref().is_some_and(|owner| {
+                Some(owner) != self.websocket_session.auth_owner.as_ref() || !owner.is_current()
+            }) {
+                return Err(CodexErr::TurnAborted);
+            }
             let stream_result = websocket_connection
                 .stream_request_with_observer(
                     ws_request,
@@ -3325,7 +3343,7 @@ impl ModelClientSession {
         // this single check covers every wire API and transport.
         crate::image_request_budget::validate_input(&prompt.input, self.input_image_limit())?;
         let wire_api = self.client.state.provider.info().wire_api;
-        match wire_api {
+        let opened = match wire_api {
             WireApi::Responses => {
                 if self.client.responses_websocket_enabled() {
                     let request_trace = current_span_w3c_trace_context();
@@ -3342,7 +3360,10 @@ impl ModelClientSession {
                         )
                         .await?
                     {
-                        WebsocketStreamOutcome::Stream(stream) => return Ok(*stream),
+                        WebsocketStreamOutcome::Stream(stream) => {
+                            self.quota_recovery_owner = None;
+                            return Ok(*stream);
+                        }
                         WebsocketStreamOutcome::FallbackToHttp => {
                             self.try_switch_fallback_transport(session_telemetry, model_info);
                         }
@@ -3354,7 +3375,7 @@ impl ModelClientSession {
                         &self.turn_state,
                         &self.foreign_provider_state_ids,
                         self.strip_unattributed_provider_state,
-                        /*expected_auth_owner*/ None,
+                        self.quota_recovery_owner.clone(),
                         self.client.event_sender.as_ref(),
                         prompt,
                         model_info,
@@ -3365,7 +3386,11 @@ impl ModelClientSession {
                     )
                     .await
             }
+        };
+        if opened.is_ok() {
+            self.quota_recovery_owner = None;
         }
+        opened
     }
 
     /// Permanently disables WebSockets for this Codex session and resets WebSocket state.

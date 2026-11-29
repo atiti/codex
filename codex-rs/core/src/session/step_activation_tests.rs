@@ -2011,7 +2011,9 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
             Vec::new()
         },
         cancellation: CancellationToken::new(),
+        commit: Arc::new(std::sync::OnceLock::new()),
     };
+    let committed = Arc::clone(&admission.commit);
     lookup.release();
     let outcome = session
         .apply_quota_recovery_settings(
@@ -2030,7 +2032,14 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
         assert_eq!(outcome, TurnSettingsUpdateOutcome::Applied);
         assert_eq!(turn.model_provider_id(), "test-compatible");
         assert_eq!(turn.next_step_settings.load().model_info.slug, MODEL_B);
+        let receipt = committed.get().expect("published recovery receipt");
+        assert!(Arc::ptr_eq(
+            &receipt.settings,
+            &turn.next_step_settings.load_full()
+        ));
+        assert!(Arc::ptr_eq(&receipt.provider, &turn.model_provider()));
     } else {
+        assert!(committed.get().is_none());
         assert!(matches!(
             outcome,
             TurnSettingsUpdateOutcome::Rejected { .. }
@@ -2064,6 +2073,7 @@ async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
         },
         exhausted: Vec::new(),
         cancellation: CancellationToken::new(),
+        commit: Arc::new(std::sync::OnceLock::new()),
     };
     let update_session = Arc::clone(&session);
     let turn_id = turn.sub_id.clone();
@@ -2153,6 +2163,7 @@ async fn quota_recovery_uses_candidate_capacity_before_changing_state(
         },
         exhausted: Vec::new(),
         cancellation: CancellationToken::new(),
+        commit: Arc::new(std::sync::OnceLock::new()),
     };
     let outcome = session
         .apply_quota_recovery_settings(

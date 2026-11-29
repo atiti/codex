@@ -686,6 +686,16 @@ impl Session {
         if let Some((provider_id, _, provider)) = requested_provider {
             task.turn_context.set_model_provider(provider_id, provider);
         }
+        if let Some(admission) = recovery_target {
+            let receipt = crate::hook_runtime::quota_recovery::RecoveryCommit {
+                settings: task.turn_context.next_step_settings.load_full(),
+                provider: task.turn_context.model_provider(),
+                auth_owner: candidate_identity.and_then(|(_, _, owner)| owner),
+            };
+            // Each admission is private to one recovery attempt; publication
+            // and its receipt occur together under the same task/state locks.
+            let _ = admission.commit.set(receipt);
+        }
         TurnSettingsUpdateOutcome::Applied
     }
 

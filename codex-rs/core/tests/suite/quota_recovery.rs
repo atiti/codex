@@ -99,7 +99,10 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
         .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
         .with_config(move |config| {
             trust_discovered_hooks(config);
-            config.features.enable(Feature::StepModelSwitching).unwrap();
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable quota recovery fixture");
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(0);
             config.model_provider.capabilities = Some(ModelProviderCapabilities {
@@ -212,15 +215,15 @@ async fn quota_recovery_during_foreground_compaction(
     let test = test_codex().with_model("gpt-5.5")
         .with_pre_build_hook(|home| {
             install_hooks(home, /*opt_in*/ true, /*gated*/ false);
-            fs::write(home.join("count-compact.py"), format!("from pathlib import Path\np=Path({:?})\np.write_text(p.read_text()+'x' if p.exists() else 'x')\n", home.join("compact-count").to_string_lossy())).unwrap();
+            fs::write(home.join("count-compact.py"), format!("from pathlib import Path\np=Path({:?})\np.write_text(p.read_text()+'x' if p.exists() else 'x')\n", home.join("compact-count").to_string_lossy())).expect("write compaction hook");
             let path = home.join("hooks.json");
-            let mut hooks:serde_json::Value=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let mut hooks:serde_json::Value=serde_json::from_slice(&fs::read(&path).expect("read compaction hooks")).expect("parse compaction hooks");
             hooks["hooks"]["PreCompact"]=json!([{"hooks":[{"type":"command","command":format!("python3 {}", home.join("count-compact.py").display())}]}]);
-            fs::write(path, hooks.to_string()).unwrap();
+            fs::write(path, hooks.to_string()).expect("write compaction hook configuration");
         })
         .with_config(move |config| {
             trust_discovered_hooks(config);
-            config.features.enable(Feature::StepModelSwitching).unwrap();
+            config.features.enable(Feature::StepModelSwitching).expect("enable quota recovery fixture");
             config.model_provider.request_max_retries=Some(0);
             config.model_provider.stream_max_retries=Some(0);
             config.model_provider.capabilities=Some(ModelProviderCapabilities {remote_compaction:Some(RemoteCompactionSupport::Unsupported),..Default::default()});
@@ -263,7 +266,7 @@ async fn quota_recovery_during_foreground_compaction(
         assert!(
             fallback.requests()[0]
                 .function_call_output_text("effect")
-                .unwrap()
+                .expect("saved completed effect")
                 .contains("completed-once")
         );
     } else {

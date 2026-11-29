@@ -128,6 +128,7 @@ fn assemble_compaction_history(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_inline_auto_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,

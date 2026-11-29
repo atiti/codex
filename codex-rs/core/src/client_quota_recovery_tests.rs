@@ -6,6 +6,7 @@ use codex_extension_api::ModelResponseInterceptor;
 use codex_login::ExternalAuth;
 use codex_login::ExternalAuthFuture;
 use codex_login::ExternalAuthRefreshContext;
+use pretty_assertions::assert_eq;
 use std::sync::RwLock;
 use tokio::sync::Barrier;
 

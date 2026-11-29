@@ -1,0 +1,445 @@
+//! Quota recovery stays inside one turn, after committed tool outputs, and is opt-in.
+use anyhow::Result;
+use codex_core::TurnInputRequest;
+use codex_features::Feature;
+use codex_model_provider_info::ModelProviderCapabilities;
+use codex_model_provider_info::RemoteCompactionSupport;
+use codex_model_provider_info::built_in_model_providers;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::Op;
+use codex_protocol::user_input::UserInput;
+use core_test_support::fs_wait;
+use core_test_support::hooks::trust_discovered_hooks;
+use core_test_support::responses;
+use core_test_support::skip_if_no_network;
+use core_test_support::test_codex::test_codex;
+use core_test_support::wait_for_event;
+use pretty_assertions::assert_eq;
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use wiremock::ResponseTemplate;
+
+fn denial() -> ResponseTemplate {
+    ResponseTemplate::new(429).set_body_json(json!({
+        "error": {"type": "usage_limit_reached", "resets_at": 1800000000}
+    }))
+}
+
+fn install_hooks(home: &Path, opt_in: bool, gated: bool) {
+    let script = format!(
+        r#"import json, sys, time
+from pathlib import Path
+p = json.load(sys.stdin)
+home = Path({home:?})
+with (home / 'routing.jsonl').open('a') as f:
+    f.write(json.dumps(p) + '\n')
+if not p.get('quota_recovery'):
+    print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'UserPromptSubmit', 'recoverOnQuota': {opt_in}}}}}))
+if p.get('quota_recovery'):
+    (home / 'recovery-started').touch()
+    if {gated}:
+        while not (home / 'release').exists():
+            time.sleep(0.01)
+    print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'UserPromptSubmit',
+        'model': 'gpt-5.5', 'modelProvider': 'destination-test',
+        'reasoningEffort': 'high', 'requireAppliedRoute': True, 'stripProviderState': True}}}}))
+"#,
+        home = home.to_string_lossy(),
+        gated = if gated { "True" } else { "False" },
+        opt_in = if opt_in { "True" } else { "False" }
+    );
+    fs::write(home.join("route.py"), script).expect("quota recovery test fixture");
+    fs::write(home.join("unrelated.py"), format!(
+        "from pathlib import Path\np = Path({:?})\np.write_text(p.read_text() + 'x' if p.exists() else 'x')\n",
+        home.join("unrelated-count").to_string_lossy(),
+    )).expect("quota recovery test fixture");
+    fs::write(home.join("hooks.json"), json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+        {"type": "command", "command": format!("python3 {}", home.join("route.py").display()),
+},
+        {"type": "command", "command": format!("python3 {}", home.join("unrelated.py").display())}
+    ]}]}}).to_string()).expect("quota recovery test fixture");
+}
+
+#[test_case::test_case(true, false, false; "continues once with settled tool output")]
+#[test_case::test_case(true, false, true; "drains tools after quota in the same stream")]
+#[test_case::test_case(false, false, false; "does not replay unregistered hooks")]
+#[test_case::test_case(true, true, false; "does not retry exhausted destination")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_preserves_tools_and_bounds_routes(
+    opt_in: bool,
+    destination_exhausted: bool,
+    quota_during_stream: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let args = json!({"cmd": "printf x >> effect.txt; printf effect-recorded"});
+    let mut events = vec![
+        responses::ev_response_created("tool-response"),
+        responses::ev_function_call("effect", "exec_command", &args.to_string()),
+    ];
+    let source_responses = if quota_during_stream {
+        events.push(json!({"type": "response.failed", "response": {
+            "error": {"code": "insufficient_quota", "message": "quota exhausted"}
+        }}));
+        vec![responses::sse_response(responses::sse(events))]
+    } else {
+        events.push(responses::ev_completed("tool-response"));
+        vec![responses::sse_response(responses::sse(events)), denial()]
+    };
+    let initial = responses::mount_response_sequence(&source, source_responses).await;
+    let fallback = if opt_in {
+        Some(
+            responses::mount_response_sequence(
+                &destination,
+                vec![if destination_exhausted {
+                    denial()
+                } else {
+                    responses::sse_response(responses::sse(vec![
+                        responses::ev_response_created("fallback-response"),
+                        responses::ev_assistant_message("answer", "finished"),
+                        responses::ev_completed("fallback-response"),
+                    ]))
+                }],
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.request_max_retries = Some(0);
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(move |home| install_hooks(home, opt_in, /*gated*/ false))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("quota recovery test fixture");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.submit_turn("Perform the effect, then finish").await?;
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("unrelated-count"))?,
+        "x"
+    );
+    assert_eq!(
+        initial.requests().len(),
+        if quota_during_stream { 1 } else { 2 }
+    );
+    assert_eq!(
+        destination
+            .received_requests()
+            .await
+            .expect("quota recovery test fixture")
+            .len(),
+        usize::from(opt_in)
+    );
+    let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        routes.len(),
+        if opt_in {
+            if destination_exhausted { 3 } else { 2 }
+        } else {
+            1
+        }
+    );
+    assert!(
+        routes
+            .iter()
+            .all(|row| row["turn_id"] == routes[0]["turn_id"])
+    );
+    if opt_in {
+        let request = fallback
+            .expect("quota recovery test fixture")
+            .single_request();
+        assert!(
+            request
+                .function_call_output_text("effect")
+                .expect("quota recovery test fixture")
+                .contains("effect-recorded")
+        );
+        assert_eq!(request.body_json()["reasoning"]["effort"], "high");
+        assert_eq!(
+            request
+                .input()
+                .iter()
+                .filter(|item| item["role"] == "user"
+                    && item.to_string().contains("Perform the effect, then finish"))
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test_case::test_case(false, false; "cancellation")]
+#[test_case::test_case(true, false; "concurrent settings update")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_cancellation_prevents_destination_request(
+    change_settings: bool,
+    compact: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let mut replies = Vec::new();
+    if compact {
+        replies.push(responses::sse_response(responses::sse(vec![
+            responses::ev_assistant_message("first", "saved progress"),
+            responses::ev_completed_with_tokens("before", 120_000),
+        ])));
+    }
+    replies.push(denial());
+    responses::mount_response_sequence(&source, replies).await;
+    let destination = responses::start_mock_server().await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ true))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("quota recovery test fixture");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_auto_compact_token_limit = Some(100_000);
+            config.model_auto_compact_token_limit_scope =
+                codex_protocol::config_types::AutoCompactTokenLimitScope::Total;
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                ..Default::default()
+            });
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    if compact {
+        test.submit_turn("Store progress").await?;
+    }
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Start the task".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    fs_wait::wait_for_path_exists(
+        test.codex_home_path().join("recovery-started"),
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    if change_settings {
+        let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?;
+        let row: serde_json::Value =
+            serde_json::from_str(routes.lines().last().expect("quota recovery test fixture"))?;
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        test.codex
+            .submit(Op::TurnSettings {
+                turn_id: row["turn_id"]
+                    .as_str()
+                    .expect("quota recovery test fixture")
+                    .into(),
+                update: codex_protocol::protocol::TurnSettingsUpdate {
+                    effort: Some(Some(codex_protocol::openai_models::ReasoningEffort::Low)),
+                    ..Default::default()
+                },
+                reply,
+            })
+            .await?;
+        assert_eq!(
+            outcome.await?,
+            codex_protocol::protocol::TurnSettingsUpdateOutcome::Applied
+        );
+        fs::write(test.codex_home_path().join("release"), "release")?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+    } else {
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(_))
+        })
+        .await;
+    }
+    assert!(
+        destination
+            .received_requests()
+            .await
+            .expect("quota recovery test fixture")
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// A portable turn may legitimately hit a tighter image cap on its quota fallback.
+/// The fallback gets one guarded image-recovery attempt; protected input is never
+/// stripped merely to make that attempt or the provider switch succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_tighter_image_cap_preserves_completed_effects() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let args = json!({"cmd": "printf x >> effect.txt; printf effect-recorded"});
+    let source_requests = responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("image-tool"),
+                responses::ev_function_call("effect", "exec_command", &args.to_string()),
+                responses::ev_completed("image-tool"),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.capabilities = Some(ModelProviderCapabilities {
+        max_input_images: Some(1),
+        remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+        ..Default::default()
+    });
+    let test = test_codex().with_model("gpt-5.5")
+        .with_pre_build_hook(|home| {
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            fs::write(home.join("compact-count.py"), format!(
+                "from pathlib import Path\np=Path({:?})\np.write_text(p.read_text()+'x' if p.exists() else 'x')\n",
+                home.join("compact-count").to_string_lossy(),
+            )).expect("write compaction receipt hook");
+            let path=home.join("hooks.json");
+            let mut hooks:serde_json::Value=serde_json::from_slice(&fs::read(&path).expect("read hooks")).expect("parse hooks");
+            hooks["hooks"]["PreCompact"]=json!([{"hooks":[{"type":"command",
+                "command":format!("python3 {}",home.join("compact-count.py").display())}]}]);
+            fs::write(path,hooks.to_string()).expect("write compaction hook");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.enable(Feature::StepModelSwitching).expect("enable routing");
+            config.model_provider.request_max_retries=Some(0);
+            config.model_provider.stream_max_retries=Some(0);
+            config.model_post_turn_compact_threshold_percent=0;
+            config.model_providers.insert("destination-test".into(),provider);
+        }).build_with_auto_env(&source).await?;
+    let image_path = test.cwd_path().join("quota-image.png");
+    image::ImageBuffer::from_pixel(2, 2, image::Rgba([12_u8, 34, 56, 255])).save(&image_path)?;
+    let mut input = vec![UserInput::Text {
+        text: "Perform effect with both images".into(),
+        text_elements: Vec::new(),
+    }];
+    input.extend((0..2).map(|_| UserInput::LocalImage {
+        path: image_path.clone(),
+        detail: None,
+    }));
+    let (sandbox_policy, permission_profile) =
+        core_test_support::test_codex::turn_permission_fields(
+            codex_protocol::models::PermissionProfile::Disabled,
+            test.config.cwd.as_path(),
+        );
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(input).with_thread_settings(
+            codex_protocol::protocol::ThreadSettingsOverrides {
+                approval_policy: Some(codex_protocol::protocol::AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                collaboration_mode: Some(codex_protocol::config_types::CollaborationMode {
+                    mode: codex_protocol::config_types::ModeKind::Default,
+                    settings: codex_protocol::config_types::Settings {
+                        model: test.session_configured.model.clone(),
+                        reasoning_effort: None,
+                        developer_instructions: None,
+                    },
+                }),
+                ..Default::default()
+            },
+        ))
+        .await?;
+    let completed = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::TurnComplete(completed) = completed else {
+        unreachable!()
+    };
+    let error = completed.error.expect("tighter image cap must fail closed");
+    assert!(
+        error.message.contains("2 image inputs") && error.message.contains("limit of 1"),
+        "unexpected terminal error: {error:?}"
+    );
+    assert_eq!(
+        error.codex_error_info,
+        Some(codex_protocol::protocol::CodexErrorInfo::BadRequest)
+    );
+    test.codex.ensure_rollout_materialized().await;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    assert!(history.items.iter().any(|item| matches!(item,
+        codex_history::RolloutItem::ResponseItem(envelope) if matches!(&envelope.item,
+            codex_protocol::models::ResponseItem::FunctionCallOutput { call_id: Some(call), output, .. }
+                if call == "effect" && serde_json::to_string(output).expect("tool result JSON").contains("effect-recorded")))));
+    let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[1]["turn_id"], routes[0]["turn_id"]);
+    assert_eq!(
+        routes[1]["quota_recovery"]
+            .as_array()
+            .expect("recovery attempts")
+            .len(),
+        1
+    );
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("compact-count"))?,
+        "x"
+    );
+    assert_eq!(source_requests.requests().len(), 2);
+    assert!(
+        source_requests.requests()[1]
+            .function_call_output_text("effect")
+            .expect("recorded tool result")
+            .contains("effect-recorded")
+    );
+    assert_eq!(
+        source_requests.requests()[1]
+            .message_input_image_urls("user")
+            .len(),
+        2
+    );
+    assert!(
+        destination
+            .received_requests()
+            .await
+            .expect("destination receipts")
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("unrelated-count"))?,
+        "x"
+    );
+    Ok(())
+}

@@ -258,6 +258,7 @@ impl Session {
             Some(provider),
             /*chatgpt_profile_home*/ None,
             Some(revision),
+            /*recovery_target*/ None,
         )
         .await
     }
@@ -275,6 +276,26 @@ impl Session {
             model_provider,
             chatgpt_profile_home,
             /*review_revision*/ None,
+            /*recovery_target*/ None,
+        )
+        .await
+    }
+
+    pub(crate) async fn apply_quota_recovery_settings(
+        &self,
+        turn_id: &str,
+        update: TurnSettingsUpdate,
+        model_provider: Option<String>,
+        chatgpt_profile_home: Option<String>,
+        target: crate::hook_runtime::quota_recovery::RecoveryTarget,
+    ) -> TurnSettingsUpdateOutcome {
+        self.apply_guarded_routed_turn_settings(
+            turn_id,
+            update,
+            model_provider,
+            chatgpt_profile_home,
+            /*review_revision*/ None,
+            Some(target),
         )
         .await
     }
@@ -290,6 +311,7 @@ impl Session {
         model_provider: Option<String>,
         chatgpt_profile_home: Option<String>,
         review_revision: Option<u64>,
+        recovery_target: Option<crate::hook_runtime::quota_recovery::RecoveryTarget>,
     ) -> TurnSettingsUpdateOutcome {
         let updates_model_settings = update.model.is_some()
             || model_provider.is_some()
@@ -489,6 +511,14 @@ impl Session {
         {
             return TurnSettingsUpdateOutcome::Rejected {
                 reason: "review superseded by a route change".into(),
+            };
+        }
+        if recovery_target
+            .as_ref()
+            .is_some_and(|target| !target.still_current(&task.turn_context))
+        {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: "quota recovery superseded by a route or account change".into(),
             };
         }
         let mut updated_settings = match prepared {

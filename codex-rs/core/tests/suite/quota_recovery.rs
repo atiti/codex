@@ -311,7 +311,8 @@ async fn quota_recovery_after_deployment_throttle(
         responses::ev_completed("done"),
     ]));
     let same_provider = streamed && !source_recovers;
-    let mut reasoning = responses::ev_reasoning_item("origin-reasoning", &["saved reasoning"], &[]);
+    let mut reasoning =
+        responses::ev_reasoning_item("encitem_origin_reasoning", &["saved reasoning"], &[]);
     reasoning["item"]["encrypted_content"] = json!("opaque-source-state");
     let mut source_replies = vec![
         responses::sse_response(responses::sse(vec![
@@ -376,6 +377,12 @@ async fn quota_recovery_after_deployment_throttle(
         .map(|mock| mock.single_request())
         .unwrap_or_else(|| requests.last().unwrap().clone());
     if same_provider {
+        assert!(
+            requests[2]
+                .body_json()
+                .to_string()
+                .contains("opaque-source-state")
+        );
         assert_eq!(final_request.body_json()["model"], "gpt-5.4");
         assert!(
             !final_request

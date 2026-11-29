@@ -157,6 +157,7 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
     fn from(value: UserPromptSubmitOutcome) -> Self {
         let UserPromptSubmitOutcome {
             hook_events,
+            quota_recovery_handlers: _,
             should_stop,
             stop_reason: _,
             additional_contexts,
@@ -896,6 +897,9 @@ pub(crate) async fn inspect_pending_input(
     let (inherited_model_provider, requested_backend, spawn_model_explicit) =
         routing_provider_context_for_pending_input(turn_context, pending_input_item);
     let request = UserPromptSubmitRequest {
+        quota_recovery: None,
+        quota_recovery_active_model: None,
+        quota_recovery_handlers: Vec::new(),
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
         subagent: thread_spawn_subagent_hook_context(sess, turn_context),

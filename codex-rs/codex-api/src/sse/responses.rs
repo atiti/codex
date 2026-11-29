@@ -171,6 +171,8 @@ pub struct ResponsesStreamEvent {
     response: Option<Value>,
     response_id: Option<Value>,
     error: Option<Value>,
+    code: Option<Value>,
+    message: Option<Value>,
     item: Option<Value>,
     item_id: Option<String>,
     call_id: Option<String>,
@@ -404,7 +406,12 @@ pub fn process_responses_event(
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
     match event.kind.as_str() {
         "error" => {
-            if let Some(error) = parse_error_event(event.error.as_ref(), event.headers.as_ref()) {
+            let details = event.error.or_else(|| {
+                event
+                    .code
+                    .map(|code| serde_json::json!({"code": code, "message": event.message}))
+            });
+            if let Some(error) = parse_error_event(details.as_ref(), event.headers.as_ref()) {
                 return Err(ResponsesEventError::Api(error));
             }
         }
@@ -1648,6 +1655,16 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quota_recovery_recognizes_flat_responses_error_event() {
+        let event = json!({"type":"error","code":"rate_limit_exceeded","message":"Slow down"});
+        let data = format!("data: {event}\n\n");
+        let events = collect_events(&[data.as_bytes()]).await;
+        assert!(
+            matches!(events.as_slice(), [Err(ApiError::RateLimitExceeded { message, .. })] if message == "Slow down")
+        );
     }
 
     #[tokio::test(start_paused = true)]

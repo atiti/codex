@@ -2128,7 +2128,10 @@ impl ModelClientSession {
     pub(crate) fn preserve_route_on_history_rebuild(&mut self, previous: &Self) {
         if Arc::ptr_eq(&self.client.state.provider, &previous.client.state.provider) {
             self.quota_recovery_owner = previous.quota_recovery_owner.clone();
-            self.requires_portable_compaction = previous.requires_portable_compaction;
+            self.requires_portable_compaction |= previous.requires_portable_compaction;
+            self.foreign_provider_state_ids
+                .extend(previous.foreign_provider_state_ids.iter().cloned());
+            self.strip_unattributed_provider_state |= previous.strip_unattributed_provider_state;
         }
     }
 

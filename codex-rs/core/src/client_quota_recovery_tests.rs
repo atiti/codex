@@ -44,6 +44,45 @@ impl ModelRequestContributor for BudgetGate {
     }
 }
 
+#[test]
+fn quota_recovery_preserves_provider_state_filters_after_history_rebuild() {
+    let client = test_model_client(SessionSource::Cli);
+    let provider = create_model_provider(
+        ModelProviderInfo::create_openai_provider(/*base_url*/ None),
+        /*auth_manager*/ None,
+    );
+    let old_id = ResponseItemId::from_server("encitem_old_account".to_string());
+    let foreign_id = ResponseItemId::from_server("encitem_other_provider".to_string());
+    let current_id = ResponseItemId::from_server("encitem_current_account".to_string());
+    let mut previous = client.new_session_for_mixed_provider_history(
+        Arc::clone(&provider),
+        HashSet::from([old_id.clone()]),
+    );
+    previous.require_portable_compaction();
+    let mut rebuilt = client.new_session_for_provider(Arc::clone(&provider));
+    rebuilt
+        .foreign_provider_state_ids
+        .insert(foreign_id.clone());
+    rebuilt.preserve_route_on_history_rebuild(&previous);
+
+    let reasoning = |id| ResponseItem::Reasoning {
+        id,
+        summary: Vec::new(),
+        content: None,
+        encrypted_content: Some("provider checkpoint".to_string()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut input = vec![
+        reasoning(Some(old_id)),
+        reasoning(Some(foreign_id)),
+        reasoning(None),
+        reasoning(Some(current_id.clone())),
+    ];
+    rebuilt.sanitize_compaction_recovery_input(&mut input, provider.info());
+    assert_eq!(input, vec![reasoning(Some(current_id))]);
+    assert!(rebuilt.requires_portable_compaction());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryScenario {
     OwnerChanged,

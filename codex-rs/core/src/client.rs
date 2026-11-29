@@ -472,8 +472,8 @@ pub(crate) fn normalize_response_items_for_provider(
                     if let ContentItem::InputText { text } = part {
                         *part = ContentItem::OutputText {
                             text: std::mem::take(text),
-                            annotations: None,
-                            logprobs: None,
+                            annotations: Some(Vec::new()),
+                            logprobs: Some(Vec::new()),
                         };
                     }
                 }

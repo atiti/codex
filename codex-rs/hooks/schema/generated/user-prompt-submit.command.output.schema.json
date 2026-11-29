@@ -52,6 +52,11 @@
           "default": null,
           "type": "string"
         },
+        "quotaRecoveryExpectedAccountId": {
+          "default": null,
+          "description": "Account validated by the recovery hook. Used only when admitting a quota retry.",
+          "type": "string"
+        },
         "reasoningEffort": {
           "allOf": [
             {

@@ -309,7 +309,8 @@ pub(crate) async fn run_turn(
         let mut handlers = turn_context
             .extension_data
             .get::<crate::hook_runtime::quota_recovery::RecoveryHandlers>();
-        for (item, outcome) in input.iter().zip(&hook_outcomes) {
+        let mut admitting_input = None;
+        for (index, (item, outcome)) in input.iter().zip(&hook_outcomes).enumerate() {
             // Realtime handoffs have a fallible acceptance step after compaction.
             // Do not use their proposed handlers before that step succeeds.
             if matches!(
@@ -325,16 +326,16 @@ pub(crate) async fn run_turn(
                     Some(Ok(_))
                 )
             {
-                handlers = Some(Arc::new(
-                    crate::hook_runtime::quota_recovery::RecoveryHandlers(pending.0.clone()),
-                ));
+                admitting_input = Some(index);
+                handlers = Some(Arc::new(pending.clone()));
             }
         }
+        let initial_invocation = handlers.as_ref().map(|handlers| handlers.invocation_id);
         turn_context
             .extension_data
             .insert(crate::hook_runtime::quota_recovery::PreTurnRecoveryHandlers(handlers));
         let _handlers_guard = PreTurnRecoveryGuard(Arc::clone(&turn_context.extension_data));
-        preserve_initial_input_during(
+        let compaction = preserve_initial_input_during(
             &sess,
             &turn_context,
             &mut input,
@@ -346,7 +347,19 @@ pub(crate) async fn run_turn(
                 &cancellation_token,
             ),
         )
-        .await?
+        .await?;
+        if let Some(updated) = crate::hook_runtime::quota_recovery::recovery_handlers(&turn_context)
+            && Some(updated.invocation_id) != initial_invocation
+        {
+            if let Some(index) = admitting_input {
+                // Promote only when this input is durably accepted by the ordinary recorder.
+                hook_outcomes[index].quota_recovery_handlers = Some(updated.as_ref().clone());
+            } else {
+                // The registration already belonged to an accepted input.
+                turn_context.extension_data.insert(updated.as_ref().clone());
+            }
+        }
+        compaction
     } else {
         Ok(())
     };
@@ -1416,7 +1429,7 @@ async fn refresh_client_session_after_hooks(
     let history = sess.clone_history().await;
     let explicit_strip_provider_state = hook_outcomes
         .iter()
-        .any(|outcome| outcome.strip_provider_state);
+        .any(|outcome| !outcome.should_stop && outcome.strip_provider_state);
     let foreign_provider_state_ids = history
         .annotated_items()
         .iter()
@@ -1439,8 +1452,9 @@ async fn refresh_client_session_after_hooks(
             && crate::client_provider_history::has_provider_owned_state(&envelope.item)
     });
     let strip_provider_state = history_has_foreign_provider_state || explicit_strip_provider_state;
-    if hook_outcomes.iter().any(|outcome| outcome.settings_updated) || strip_provider_state {
-        *client_session = if strip_provider_state {
+    let settings_updated = hook_outcomes.iter().any(|outcome| outcome.settings_updated);
+    if settings_updated || strip_provider_state {
+        let mut replacement = if strip_provider_state {
             sess.services
                 .model_client
                 .new_session_for_mixed_provider_history(
@@ -1452,6 +1466,10 @@ async fn refresh_client_session_after_hooks(
                 .model_client
                 .new_session_for_provider(turn_context.model_provider())
         };
+        if !settings_updated {
+            replacement.preserve_route_on_history_rebuild(client_session);
+        }
+        *client_session = replacement;
     }
     if explicit_strip_provider_state {
         // Future routed turns can still reject provider-owned items even when

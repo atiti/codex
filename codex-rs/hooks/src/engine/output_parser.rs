@@ -59,6 +59,7 @@ pub(crate) struct UserPromptSubmitOutput {
     pub strip_provider_state: bool,
     pub require_applied_route: bool,
     pub recover_on_quota: bool,
+    pub quota_recovery_expected_account_id: Option<String>,
     pub chatgpt_profile_home: Option<String>,
     pub reviewer_profile_name: Option<String>,
     pub reviewer_fallback_profiles: Vec<crate::ReviewerFallbackProfile>,
@@ -296,6 +297,7 @@ pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitO
         strip_provider_state,
         require_applied_route,
         recover_on_quota,
+        quota_recovery_expected_account_id,
         chatgpt_profile_home,
         reviewer_profile_name,
         reviewer_fallback_profiles,
@@ -312,6 +314,7 @@ pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitO
                 output.strip_provider_state,
                 output.require_applied_route,
                 output.recover_on_quota,
+                output.quota_recovery_expected_account_id,
                 output.chatgpt_profile_home,
                 output.reviewer_profile_name,
                 output
@@ -336,6 +339,7 @@ pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitO
             false,
             None,
             None,
+            None,
             Vec::new(),
         ));
     Some(UserPromptSubmitOutput {
@@ -352,6 +356,7 @@ pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitO
         strip_provider_state: strip_provider_state || chatgpt_profile_home.is_some(),
         require_applied_route,
         recover_on_quota,
+        quota_recovery_expected_account_id,
         chatgpt_profile_home,
         reviewer_profile_name,
         reviewer_fallback_profiles,

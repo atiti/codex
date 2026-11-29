@@ -37,6 +37,8 @@ use std::sync::atomic::Ordering;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
+#[path = "client_tool_namespaces.rs"]
+mod tool_namespaces;
 
 use response_delivery::ResponseDelivery;
 
@@ -1623,6 +1625,18 @@ impl ModelClient {
             self.state.thread_id.to_string().as_bytes(),
         );
         let mut prefix = Vec::new();
+        // Legacy bridge calls are rare; keep the common request path free of an
+        // extra tool serialization and history scan.
+        if tool_namespaces::needs_recovery(&input) {
+            let tool_declarations = if model_info.use_responses_lite
+                && self.state.provider.capabilities().namespace_tools
+            {
+                create_tools_json_for_responses_lite(&prompt.tools)?
+            } else {
+                create_tools_json_for_responses_api(&prompt.tools)?
+            };
+            tool_namespaces::recover(&mut input, &tool_declarations);
+        }
         let tools = if model_info.use_responses_lite {
             if !prompt.tools.is_empty() {
                 let tools = if self.state.provider.capabilities().namespace_tools {
@@ -2109,6 +2123,13 @@ impl Drop for ModelClientSession {
 impl ModelClientSession {
     pub(crate) fn bind_quota_recovery_owner(&mut self, owner: Option<AuthOwner>) {
         self.quota_recovery_owner = owner;
+    }
+
+    pub(crate) fn preserve_route_on_history_rebuild(&mut self, previous: &Self) {
+        if Arc::ptr_eq(&self.client.state.provider, &previous.client.state.provider) {
+            self.quota_recovery_owner = previous.quota_recovery_owner.clone();
+            self.requires_portable_compaction = previous.requires_portable_compaction;
+        }
     }
 
     pub(crate) fn dispatched_request(&self) -> Option<DispatchedRequest> {

@@ -485,6 +485,7 @@ async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
         "test-compatible".to_string(),
         codex_model_provider_info::ModelProviderInfo {
             tool_compatibility: Some(ToolCompatibility::FunctionsAndApplyPatch),
+            requires_openai_auth: true,
             ..Default::default()
         },
     );
@@ -2043,6 +2044,7 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
         } else {
             Vec::new()
         },
+        expected_account_id: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
     };
@@ -2103,6 +2105,7 @@ async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
             provider,
         },
         exhausted: Vec::new(),
+        expected_account_id: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
     };
@@ -2179,6 +2182,7 @@ async fn quota_recovery_cancels_while_destination_credentials_are_pending() {
             provider: Arc::clone(&original_provider),
         },
         exhausted: Vec::new(),
+        expected_account_id: None,
         cancellation: cancellation.clone(),
         commit: Arc::new(std::sync::OnceLock::new()),
     };
@@ -2248,6 +2252,7 @@ async fn quota_recovery_binds_only_the_admitted_step_after_same_provider_model_c
             provider: Arc::clone(&provider),
         },
         exhausted: Vec::new(),
+        expected_account_id: None,
         cancellation: cancellation.clone(),
         commit: Arc::new(std::sync::OnceLock::new()),
     };
@@ -2363,6 +2368,7 @@ async fn quota_recovery_uses_candidate_capacity_before_changing_state(
             provider: Arc::clone(&provider),
         },
         exhausted: Vec::new(),
+        expected_account_id: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
     };

@@ -106,6 +106,7 @@ pub(crate) struct HookRuntimeOutcome {
     pub settings_updated: bool,
     /// Replace the active handlers when this routing input is recorded.
     pub quota_recovery_handlers: Option<quota_recovery::RecoveryHandlers>,
+    pub quota_recovery_expected_account_id: Option<String>,
     pub recovery_commit: Option<quota_recovery::RecoveryCommit>,
 }
 
@@ -154,6 +155,7 @@ impl From<SessionStartOutcome> for ContextInjectingHookOutcome {
                 reviewer_fallback_profiles: Vec::new(),
                 settings_updated: false,
                 quota_recovery_handlers: None,
+                quota_recovery_expected_account_id: None,
                 recovery_commit: None,
             },
         }
@@ -164,7 +166,9 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
     fn from(value: UserPromptSubmitOutcome) -> Self {
         let UserPromptSubmitOutcome {
             hook_events,
+            routing_invocation_id,
             quota_recovery_handlers,
+            quota_recovery_expected_account_id,
             should_stop,
             stop_reason: _,
             additional_contexts,
@@ -196,9 +200,11 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
                 reviewer_profile_name,
                 reviewer_fallback_profiles,
                 settings_updated: false,
-                quota_recovery_handlers: Some(quota_recovery::RecoveryHandlers(
-                    quota_recovery_handlers,
-                )),
+                quota_recovery_handlers: Some(quota_recovery::RecoveryHandlers {
+                    invocation_id: routing_invocation_id,
+                    handlers: quota_recovery_handlers,
+                }),
+                quota_recovery_expected_account_id,
                 recovery_commit: None,
             },
         }
@@ -895,6 +901,8 @@ pub(crate) async fn inspect_pending_input(
     let request = UserPromptSubmitRequest {
         quota_recovery: None,
         quota_recovery_active_model: None,
+        quota_recovery_active_reasoning_effort: None,
+        quota_recovery_policy_id: None,
         quota_recovery_handlers: Vec::new(),
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
@@ -1030,7 +1038,8 @@ async fn inspect_routing_request(
             effort: outcome.reasoning_effort.take().map(Some),
             ..Default::default()
         };
-        let applied = if let Some(target) = recovery_target {
+        let applied = if let Some(mut target) = recovery_target {
+            target.expected_account_id = outcome.quota_recovery_expected_account_id.take();
             sess.apply_quota_recovery_settings(
                 &turn_context.sub_id,
                 update,
@@ -1069,6 +1078,7 @@ async fn inspect_routing_request(
             }
             TurnSettingsUpdateOutcome::TargetUnavailable => {
                 outcome.should_stop |= outcome.require_applied_route;
+                outcome.quota_recovery_handlers = None;
                 emit_agentroute_notice(
                     sess,
                     turn_context,
@@ -1090,6 +1100,7 @@ async fn inspect_routing_request(
             }
             TurnSettingsUpdateOutcome::Rejected { reason } => {
                 outcome.should_stop |= outcome.require_applied_route;
+                outcome.quota_recovery_handlers = None;
                 emit_agentroute_notice(
                     sess,
                     turn_context,

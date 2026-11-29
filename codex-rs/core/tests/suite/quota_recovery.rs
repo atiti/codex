@@ -527,6 +527,77 @@ async fn quota_recovery_cancellation_prevents_destination_request(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_mid_compaction_cancellation_preserves_completed_effect() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_function_call(
+                    "effect",
+                    "exec_command",
+                    &json!({"cmd":"printf x >> effect.txt; printf completed-once"}).to_string(),
+                ),
+                responses::ev_completed_with_tokens("before", 120_000),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let destination = responses::start_mock_server().await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ true))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable recovery");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_auto_compact_token_limit = Some(100_000);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                ..Default::default()
+            });
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Perform the effect once".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    fs_wait::wait_for_path_exists(
+        test.codex_home_path().join("recovery-started"),
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |event| {
+        assert!(
+            !matches!(event, EventMsg::Error(_)),
+            "cancellation must not be reported as a quota error: {event:?}"
+        );
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    assert!(destination.received_requests().await?.is_empty());
+    Ok(())
+}
+
 /// A portable turn may legitimately hit a tighter image cap on its quota fallback.
 /// The fallback gets one guarded image-recovery attempt; protected input is never
 /// stripped merely to make that attempt or the provider switch succeed.

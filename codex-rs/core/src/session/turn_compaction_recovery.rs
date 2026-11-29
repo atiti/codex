@@ -90,6 +90,11 @@ pub(super) async fn run_auto_compact(
                 continue;
             }
         }
+        // An interrupt during the recovery hook is a cancellation, not a quota
+        // error from the compaction attempt that preceded it.
+        if cancellation.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
+        }
         // The inner compactor defers quota errors until recovery has declined.
         // Preserve its original event policy for terminal failures.
         if !matches!(phase, CompactionPhase::PostTurn) {

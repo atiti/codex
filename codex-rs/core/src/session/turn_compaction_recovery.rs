@@ -32,7 +32,7 @@ pub(super) async fn run_auto_compact(
     loop {
         let admitted_settings = Arc::clone(&replacement_step_context.admitted_settings);
         let provider = client_session.provider();
-        let auth_owner = codex_model_provider::request_auth_owner(provider.as_ref());
+        let auth_owner = crate::hook_runtime::quota_recovery::request_owner(&provider);
         *sampled
             .0
             .lock()

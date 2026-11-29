@@ -1496,6 +1496,148 @@ async fn rate_limit_snapshots_keep_separate_entries_per_limit_id() {
 }
 
 #[tokio::test]
+async fn rate_limit_switch_prompt_ignores_delayed_subscription_updates_on_routed_providers() {
+    for (backend, provider) in [
+        ("azure", "agentroute-azure"),
+        ("claude", "agentroute-claude"),
+        ("grok", "agentroute-grok"),
+    ] {
+        let (mut chat, _, _) = make_chatwidget_manual(Some("gpt-5")).await;
+        set_chatgpt_auth(&mut chat);
+        chat.on_warning(format!(
+            "◆ MODEL ROUTE · SMART → routed-model · high reasoning · backend {backend}/{provider} · scope root"
+        ));
+
+        chat.on_rolling_rate_limit_snapshot(snapshot(/*percent*/ 95.0));
+        chat.maybe_show_pending_rate_limit_prompt();
+
+        assert!(matches!(
+            chat.rate_limit_switch_prompt,
+            RateLimitSwitchPromptState::Idle
+        ));
+        assert!(chat.bottom_pane.no_modal_or_popup_active());
+        assert!(chat.rate_limit_warnings.primary_index > 0);
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_switch_prompt_clears_pending_and_shown_advice_on_provider_switch() {
+    for shown in [false, true] {
+        let (mut chat, _, _) = make_chatwidget_manual(Some("gpt-5")).await;
+        set_chatgpt_auth(&mut chat);
+        chat.on_rate_limit_snapshot(Some(snapshot(/*percent*/ 95.0)));
+        assert!(matches!(
+            chat.rate_limit_switch_prompt,
+            RateLimitSwitchPromptState::Pending
+        ));
+        if shown {
+            chat.maybe_show_pending_rate_limit_prompt();
+            assert!(!chat.bottom_pane.no_modal_or_popup_active());
+        }
+
+        chat.on_agent_message_item_completed(
+            AgentMessageItem {
+                id: "agentroute-route-turn".to_string(),
+                content: vec![AgentMessageContent::Text {
+                    text: "◆ MODEL ROUTE · SMART → routed-model · high reasoning · backend azure/agentroute-azure · scope root".to_string(),
+                }],
+                phase: Some(MessagePhase::Commentary),
+                memory_citation: None,
+                delivery: None,
+                questions: None,
+                moderation: None,
+            },
+            "turn",
+            /*from_replay*/ false,
+        );
+
+        assert!(matches!(
+            chat.rate_limit_switch_prompt,
+            RateLimitSwitchPromptState::Idle
+        ));
+        assert!(chat.bottom_pane.no_modal_or_popup_active());
+        chat.maybe_show_pending_rate_limit_prompt();
+        assert!(chat.bottom_pane.no_modal_or_popup_active());
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_switch_prompt_rechecks_provider_and_respects_return_to_gpt() {
+    let (mut chat, _, _) = make_chatwidget_manual(Some("gpt-5")).await;
+    set_chatgpt_auth(&mut chat);
+    chat.on_rate_limit_snapshot(Some(snapshot(/*percent*/ 95.0)));
+    chat.routed_turn_model = Some("routed-model".to_string());
+    chat.routed_turn_model_provider = Some("agentroute-azure".to_string());
+    chat.maybe_show_pending_rate_limit_prompt();
+    assert!(matches!(
+        chat.rate_limit_switch_prompt,
+        RateLimitSwitchPromptState::Idle
+    ));
+
+    chat.on_warning(
+        "◆ MODEL ROUTE · SMART → gpt-5 · high reasoning · backend gpt/openai · scope root",
+    );
+    chat.on_rolling_rate_limit_snapshot(snapshot(/*percent*/ 95.0));
+    chat.maybe_show_pending_rate_limit_prompt();
+    assert!(matches!(
+        chat.rate_limit_switch_prompt,
+        RateLimitSwitchPromptState::Shown
+    ));
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert_chatwidget_snapshot!("rate_limit_switch_prompt_popup", popup);
+
+    chat.set_rate_limit_switch_prompt_hidden(true);
+    chat.on_warning(
+        "◆ MODEL ROUTE · SMART → routed-model · high reasoning · backend azure/agentroute-azure · scope root",
+    );
+    chat.on_warning(
+        "◆ MODEL ROUTE · SMART → gpt-5 · high reasoning · backend gpt/openai · scope root",
+    );
+    chat.on_rolling_rate_limit_snapshot(snapshot(/*percent*/ 95.0));
+    chat.maybe_show_pending_rate_limit_prompt();
+    assert!(matches!(
+        chat.rate_limit_switch_prompt,
+        RateLimitSwitchPromptState::Idle
+    ));
+    assert_eq!(
+        chat.local_settings.notices.hide_rate_limit_model_nudge,
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_switch_prompt_requires_subscription_auth_and_known_provider() {
+    for (has_account, requires_auth, provider_id) in [
+        (false, true, "openai"),
+        (true, false, "openai"),
+        (true, true, "unverified-provider"),
+    ] {
+        let (mut chat, _, _) = make_chatwidget_manual(Some("gpt-5")).await;
+        chat.has_chatgpt_account = has_account;
+        chat.requires_openai_auth = requires_auth;
+        chat.routed_turn_model_provider = Some(provider_id.to_string());
+        chat.on_rolling_rate_limit_snapshot(snapshot(/*percent*/ 95.0));
+        chat.maybe_show_pending_rate_limit_prompt();
+        assert!(matches!(
+            chat.rate_limit_switch_prompt,
+            RateLimitSwitchPromptState::Idle
+        ));
+        assert!(chat.bottom_pane.no_modal_or_popup_active());
+    }
+
+    let (mut chat, _, _) = make_chatwidget_manual(Some("gpt-5")).await;
+    set_chatgpt_auth(&mut chat);
+    chat.on_warning("◆ MODEL ROUTE · using routed-model · high reasoning for this turn");
+    chat.on_rolling_rate_limit_snapshot(snapshot(/*percent*/ 95.0));
+    chat.maybe_show_pending_rate_limit_prompt();
+    assert!(matches!(
+        chat.rate_limit_switch_prompt,
+        RateLimitSwitchPromptState::Idle
+    ));
+    assert!(chat.bottom_pane.no_modal_or_popup_active());
+}
+
+#[tokio::test]
 async fn rate_limit_switch_prompt_skips_when_on_lower_cost_model() {
     let (mut chat, _, _) = make_chatwidget_manual(Some(NUDGE_MODEL_SLUG)).await;
     chat.has_chatgpt_account = true;

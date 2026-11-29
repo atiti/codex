@@ -200,6 +200,35 @@ fn has_usable_workspace_credits(credits: &CreditsSnapshot) -> bool {
 }
 
 impl ChatWidget {
+    fn rate_limit_model_nudge_applicable(&self) -> bool {
+        // A routed model without provider metadata cannot establish that this
+        // answer is using the account whose subscription usage was reported.
+        if self.routed_turn_model.is_some() && self.routed_turn_model_provider.is_none() {
+            return false;
+        }
+        let provider_id = self
+            .routed_turn_model_provider
+            .as_deref()
+            .unwrap_or_else(|| self.quota_provider_id());
+        self.has_chatgpt_account
+            && self.requires_openai_auth
+            && self
+                .config
+                .model_providers
+                .get(provider_id)
+                .is_some_and(|provider| {
+                    provider.requires_openai_auth && provider.supports_codex_backend_routes()
+                })
+    }
+
+    pub(super) fn clear_inapplicable_rate_limit_model_nudge(&mut self) {
+        if !self.rate_limit_model_nudge_applicable() {
+            self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Idle;
+            self.bottom_pane
+                .dismiss_view_by_id(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID);
+        }
+    }
+
     pub(crate) fn quota_provider_id(&self) -> &str {
         if self.thread_id().is_none()
             && let Some(provider) = &self.inherited_quota_provider
@@ -408,6 +437,7 @@ impl ChatWidget {
 
             if used_percent.is_some_and(|used| used >= RATE_LIMIT_SWITCH_PROMPT_THRESHOLD)
                 && should_warn_about_rate_limit_usage
+                && self.rate_limit_model_nudge_applicable()
                 && !self.rate_limit_switch_prompt_hidden()
                 && self.current_model() != NUDGE_MODEL_SLUG
                 && matches!(
@@ -490,6 +520,7 @@ impl ChatWidget {
     }
 
     pub(super) fn maybe_show_pending_rate_limit_prompt(&mut self) {
+        self.clear_inapplicable_rate_limit_model_nudge();
         if self.has_applicable_backend_banner()
             || matches!(
                 self.rate_limit_switch_prompt,

@@ -96,4 +96,3 @@ async fn resumed_claude_call_recovers_namespace_without_repeating_effect() -> Re
     }));
     Ok(())
 }
-

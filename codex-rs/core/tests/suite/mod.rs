@@ -190,7 +190,6 @@ mod prompt_debug_tests;
 mod quota_exceeded;
 #[cfg(not(target_os = "windows"))]
 mod quota_recovery;
-mod tool_namespace_recovery;
 mod realtime_attachment;
 mod realtime_conversation;
 mod realtime_initial_items;
@@ -247,6 +246,7 @@ mod token_budget;
 mod token_usage_rollout;
 mod tool_harness;
 mod tool_lifecycle;
+mod tool_namespace_recovery;
 mod tool_parallelism;
 mod tool_registration_metrics;
 mod tools;

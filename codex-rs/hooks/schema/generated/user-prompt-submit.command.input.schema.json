@@ -220,6 +220,10 @@
       },
       "type": "array"
     },
+    "quota_recovery_active_model": {
+      "description": "Current admitted model when a previous model performs compaction.",
+      "type": "string"
+    },
     "quota_recovery_supported": {
       "type": "boolean"
     },

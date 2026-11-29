@@ -130,6 +130,7 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
     phase: CompactionPhase,
     candidate: Option<Box<BackgroundCompactionCandidate>>,
     fallback: CompactionFallback,
+    attempt: crate::compact::CompactionAttempt,
 ) -> CodexResult<bool> {
     let compaction_metadata = CompactionTurnMetadata::new(
         CompactionTrigger::Auto,
@@ -146,6 +147,7 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
         compaction_metadata,
         candidate,
         fallback,
+        attempt,
     )
     .await
 }
@@ -170,6 +172,7 @@ pub(crate) async fn run_remote_compact_task(
         compaction_metadata,
         /*candidate*/ None,
         CompactionFallback::Foreground,
+        crate::compact::CompactionAttempt::Initial,
     )
     .await
     .map(|_| ())
@@ -185,6 +188,7 @@ async fn run_remote_compact_task_inner(
     compaction_metadata: CompactionTurnMetadata,
     candidate: Option<Box<BackgroundCompactionCandidate>>,
     fallback: CompactionFallback,
+    compact_attempt: crate::compact::CompactionAttempt,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
     let trigger = compaction_metadata.trigger();
@@ -204,7 +208,12 @@ async fn run_remote_compact_task_inner(
         phase,
     )
     .await;
-    let pre_compact_outcome = run_pre_compact_hooks(sess, turn_context, trigger).await;
+    let pre_compact_outcome = match compact_attempt {
+        crate::compact::CompactionAttempt::Initial => {
+            run_pre_compact_hooks(sess, turn_context, trigger).await
+        }
+        crate::compact::CompactionAttempt::QuotaRecovery => PreCompactHookOutcome::Continue,
+    };
     match pre_compact_outcome {
         PreCompactHookOutcome::Continue => {}
         PreCompactHookOutcome::Stopped => {
@@ -279,7 +288,9 @@ async fn run_remote_compact_task_inner(
         Ok(installed) => Ok(installed),
         Err(err)
             if crate::tasks::ends_turn_as_interrupted(&err)
-                || matches!(phase, CompactionPhase::PostTurn) =>
+                || matches!(phase, CompactionPhase::PostTurn)
+                || (matches!(trigger, CompactionTrigger::Auto)
+                    && crate::hook_runtime::quota_recovery::is_quota(&err)) =>
         {
             Err(err)
         }

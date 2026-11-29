@@ -903,6 +903,7 @@ pub(crate) async fn inspect_pending_input(
         routing_provider_context_for_pending_input(turn_context, pending_input_item);
     let request = UserPromptSubmitRequest {
         quota_recovery: None,
+        quota_recovery_active_model: None,
         quota_recovery_handlers: Vec::new(),
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),

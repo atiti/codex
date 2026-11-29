@@ -631,6 +631,9 @@ pub(crate) struct UserPromptSubmitCommandInput {
     pub ordinary_usage_allowed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_recovery: Option<Vec<crate::QuotaRecoveryRoute>>,
+    /// Current admitted model when a previous model performs compaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_recovery_active_model: Option<String>,
     pub quota_recovery_supported: bool,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,

@@ -1,5 +1,5 @@
 //! Same-turn quota recovery runs only explicitly opted-in routing hooks.
-//! The sampling loop owns this state, so duplicate terminal notifications cannot enqueue work.
+//! One turn shares its attempt bound across sampling and foreground compaction.
 use super::HookRuntimeOutcome;
 use super::hook_permission_mode;
 use super::inspect_routing_request;
@@ -32,6 +32,18 @@ impl RecoveryTarget {
 }
 
 pub(crate) struct RecoveryHandlers(pub Vec<codex_hooks::QuotaRecoveryHandler>);
+
+/// Captures the actual request when a previous-model compactor falls back internally.
+#[derive(Default)]
+pub(crate) struct CompactionRecoveryTarget(pub std::sync::Mutex<Option<String>>);
+
+pub(crate) fn is_quota(error: &codex_protocol::error::CodexErr) -> bool {
+    matches!(
+        error.details(),
+        codex_protocol::error::CodexErrorDetails::UsageLimitReached(_)
+            | codex_protocol::error::CodexErrorDetails::QuotaExceeded
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct QuotaRecovery {
@@ -74,13 +86,19 @@ impl QuotaRecovery {
         }
         self.exhausted.push(failed.clone());
         let (rate_limits, _) = sess.capacity_snapshot().await;
+        let transcript_path = sess.hook_transcript_path().await;
+        // Account and settings can change while credentials/capacity are read.
+        // Do not let a routing hook attribute the old error to the new owner.
+        if !target.still_current(turn) {
+            return None;
+        }
         let request = UserPromptSubmitRequest {
             session_id: sess.session_id().into(),
             turn_id: turn.sub_id.clone(),
             subagent: thread_spawn_subagent_hook_context(sess, turn),
             #[allow(deprecated)]
             cwd: turn.cwd.clone(),
-            transcript_path: sess.hook_transcript_path().await,
+            transcript_path,
             model: failed.model,
             model_provider: failed.model_provider,
             inherited_model_provider: None,
@@ -94,6 +112,7 @@ impl QuotaRecovery {
             // Routing metadata only: never appended to conversation history.
             prompt: "continue".into(),
             quota_recovery: Some(self.exhausted.clone()),
+            quota_recovery_active_model: Some(target.settings.model_info.slug.clone()),
             quota_recovery_handlers: handlers.0.clone(),
         };
         let outcome = inspect_routing_request(sess, turn, request, Some(target))

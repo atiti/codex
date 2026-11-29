@@ -42,6 +42,7 @@ pub struct UserPromptSubmitRequest {
     pub prompt: String,
     /// Present only after a confirmed quota failure in this active turn.
     pub quota_recovery: Option<Vec<QuotaRecoveryRoute>>,
+    pub quota_recovery_active_model: Option<String>,
     pub quota_recovery_handlers: Vec<QuotaRecoveryHandler>,
 }
 
@@ -177,6 +178,7 @@ pub(crate) async fn run(
         permission_mode: request.permission_mode.clone(),
         prompt: request.prompt.clone(),
         quota_recovery: request.quota_recovery.clone(),
+        quota_recovery_active_model: request.quota_recovery_active_model.clone(),
         quota_recovery_supported: true,
     }) {
         Ok(input) => input,
@@ -742,6 +744,7 @@ mod tests {
             permission_mode: "default".into(),
             prompt: "continue".into(),
             quota_recovery: Some(Vec::new()),
+            quota_recovery_active_model: None,
             quota_recovery_handlers: vec![super::QuotaRecoveryHandler(original.clone())],
         };
         assert_eq!(

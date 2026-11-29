@@ -61,6 +61,233 @@ if p.get('quota_recovery'):
     ]}]}}).to_string()).expect("quota recovery test fixture");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let initial = responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("first", "saved progress"),
+                responses::ev_completed_with_tokens("before", 500),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let fallback = responses::mount_response_sequence(
+        &destination,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("summary", "saved progress summarized"),
+                responses::ev_completed_with_tokens("compact", 100),
+            ])),
+            responses::sse_response(responses::sse_completed("finished")),
+        ],
+    )
+    .await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |info| info.comp_hash = Some("previous".into()))
+        .with_model_info_override("gpt-5.2", |info| info.comp_hash = Some("current".into()))
+        .with_model("gpt-5.4")
+        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable quota recovery fixture");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                ..Default::default()
+            });
+            config.model_post_turn_compact_threshold_percent = 0;
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.submit_turn("Save progress").await?;
+    test.codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Continue on the next model".into(),
+                text_elements: Vec::new(),
+            }])
+            .with_thread_settings(
+                codex_protocol::protocol::ThreadSettingsOverrides {
+                    model: Some("gpt-5.2".into()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert_eq!(initial.requests().len(), 2);
+    assert_eq!(fallback.requests().len(), 2);
+    let rows: Vec<serde_json::Value> =
+        fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+    let recovery = rows
+        .iter()
+        .find(|row| row["quota_recovery"].is_array())
+        .expect("recovery route");
+    assert_eq!(recovery["model"], "gpt-5.4");
+    assert_eq!(recovery["quota_recovery_active_model"], "gpt-5.2");
+    Ok(())
+}
+
+#[test_case::test_case(false, false; "pre turn continues")]
+#[test_case::test_case(true, false; "mid turn preserves effect")]
+#[test_case::test_case(false, true; "pre turn stops at exhausted destination")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_during_foreground_compaction(
+    mid_turn: bool,
+    exhausted: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let first = if mid_turn {
+        responses::ev_function_call(
+            "effect",
+            "exec_command",
+            &json!({"cmd":"printf x >> effect.txt; printf completed-once"}).to_string(),
+        )
+    } else {
+        responses::ev_assistant_message("first", "saved progress")
+    };
+    let initial = responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                first,
+                responses::ev_completed_with_tokens("before", 120_000),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let fallback = responses::mount_response_sequence(
+        &destination,
+        if exhausted {
+            vec![denial()]
+        } else {
+            vec![
+                responses::sse_response(responses::sse(vec![
+                    responses::ev_assistant_message(
+                        "summary",
+                        "The effect completed once; finish without repeating it.",
+                    ),
+                    responses::ev_completed_with_tokens("compact", 100),
+                ])),
+                responses::sse_response(responses::sse(vec![
+                    responses::ev_assistant_message("final", "finished"),
+                    responses::ev_completed("after"),
+                ])),
+            ]
+        },
+    )
+    .await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.request_max_retries = Some(0);
+    provider.stream_max_retries = Some(0);
+    provider.capabilities = Some(ModelProviderCapabilities {
+        remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+        ..Default::default()
+    });
+    let test = test_codex().with_model("gpt-5.5")
+        .with_pre_build_hook(|home| {
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            fs::write(home.join("count-compact.py"), format!("from pathlib import Path\np=Path({:?})\np.write_text(p.read_text()+'x' if p.exists() else 'x')\n", home.join("compact-count").to_string_lossy())).expect("write compaction hook");
+            let path = home.join("hooks.json");
+            let mut hooks:serde_json::Value=serde_json::from_slice(&fs::read(&path).expect("read compaction hooks")).expect("parse compaction hooks");
+            hooks["hooks"]["PreCompact"]=json!([{"hooks":[{"type":"command","command":format!("python3 {}", home.join("count-compact.py").display())}]}]);
+            fs::write(path, hooks.to_string()).expect("write compaction hook configuration");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.enable(Feature::StepModelSwitching).expect("enable quota recovery fixture");
+            config.model_provider.request_max_retries=Some(0);
+            config.model_provider.stream_max_retries=Some(0);
+            config.model_provider.capabilities=Some(ModelProviderCapabilities {remote_compaction:Some(RemoteCompactionSupport::Unsupported),..Default::default()});
+            config.model_auto_compact_token_limit=Some(100_000);
+            config.model_post_turn_compact_threshold_percent=0;
+            config.model_providers.insert("destination-test".into(),provider);
+        }).build_with_auto_env(&source).await?;
+    test.submit_turn("Perform the effect once").await?;
+    if !mid_turn {
+        test.submit_turn("Continue from saved progress").await?;
+    }
+    assert_eq!(initial.requests().len(), 2);
+    assert_eq!(fallback.requests().len(), if exhausted { 1 } else { 2 });
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("compact-count"))?,
+        "x"
+    );
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("unrelated-count"))?,
+        if mid_turn { "x" } else { "xx" }
+    );
+    let routes: Vec<serde_json::Value> =
+        fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+    let recovery: Vec<_> = routes
+        .iter()
+        .filter(|row| row["quota_recovery"].is_array())
+        .collect();
+    assert_eq!(recovery.len(), if exhausted { 2 } else { 1 });
+    assert!(
+        recovery
+            .iter()
+            .all(|row| row["turn_id"] == recovery[0]["turn_id"])
+    );
+    assert_eq!(recovery[0]["model"], "gpt-5.5");
+    if mid_turn {
+        assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+        assert!(
+            fallback.requests()[0]
+                .function_call_output_text("effect")
+                .expect("saved completed effect")
+                .contains("completed-once")
+        );
+    } else {
+        assert!(
+            !fallback.requests()[0]
+                .body_json()
+                .to_string()
+                .contains("Continue from saved progress")
+        );
+        if !exhausted {
+            assert!(
+                fallback.requests()[1]
+                    .body_json()
+                    .to_string()
+                    .contains("Continue from saved progress")
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test_case::test_case(true, false, false; "continues once with settled tool output")]
 #[test_case::test_case(true, false, true; "drains tools after quota in the same stream")]
 #[test_case::test_case(false, false, false; "does not replay unregistered hooks")]
@@ -191,6 +418,8 @@ async fn quota_recovery_preserves_tools_and_bounds_routes(
 
 #[test_case::test_case(false, false; "cancellation")]
 #[test_case::test_case(true, false; "concurrent settings update")]
+#[test_case::test_case(false, true; "pre compact cancellation")]
+#[test_case::test_case(true, true; "pre compact concurrent settings update")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_recovery_cancellation_prevents_destination_request(
     change_settings: bool,
@@ -303,6 +532,85 @@ async fn quota_recovery_cancellation_prevents_destination_request(
             .expect("quota recovery test fixture")
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_mid_compaction_cancellation_preserves_completed_effect() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_function_call(
+                    "effect",
+                    "exec_command",
+                    &json!({"cmd":"printf x >> effect.txt; printf completed-once"}).to_string(),
+                ),
+                responses::ev_completed_with_tokens("before", 120_000),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let destination = responses::start_mock_server().await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ true))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable recovery");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_auto_compact_token_limit = Some(100_000);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                ..Default::default()
+            });
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Perform the effect once".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    fs_wait::wait_for_path_exists(
+        test.codex_home_path().join("recovery-started"),
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    test.codex.submit(Op::Interrupt).await?;
+    let aborted = wait_for_event(&test.codex, |event| {
+        assert!(
+            !matches!(event, EventMsg::Error(_)),
+            "cancellation must not be reported as a quota error: {event:?}"
+        );
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    let EventMsg::TurnAborted(aborted) = aborted else {
+        unreachable!()
+    };
+    assert_eq!(
+        aborted.reason,
+        codex_protocol::protocol::TurnAbortReason::Interrupted
+    );
+    assert!(aborted.error.is_none());
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    assert!(destination.received_requests().await?.is_empty());
     Ok(())
 }
 

@@ -73,6 +73,12 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 /// Insert into `StartThreadOptions::thread_extension_init` to disable automatic compaction.
 pub struct AutoCompactionDisabled;
 
+#[derive(Clone, Copy)]
+pub(crate) enum CompactionAttempt {
+    Initial,
+    QuotaRecovery,
+}
+
 /// Metadata for a new compaction checkpoint, kept separate from its replacement history.
 ///
 /// `Session::replace_compacted_history` assigns missing item IDs before constructing the persisted
@@ -122,6 +128,7 @@ fn assemble_compaction_history(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_inline_auto_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
@@ -130,6 +137,7 @@ pub(crate) async fn run_inline_auto_compact_task(
     world_state: Arc<WorldState>,
     reason: CompactionReason,
     phase: CompactionPhase,
+    attempt: CompactionAttempt,
 ) -> CodexResult<bool> {
     let prompt = step_context
         .turn
@@ -153,6 +161,7 @@ pub(crate) async fn run_inline_auto_compact_task(
             CompactionImplementation::Responses,
             phase,
         ),
+        attempt,
     )
     .await
 }
@@ -192,6 +201,7 @@ pub(crate) async fn run_compact_task(
             CompactionImplementation::Responses,
             CompactionPhase::StandaloneTurn,
         ),
+        CompactionAttempt::Initial,
     )
     .await?;
     Ok(())
@@ -206,6 +216,7 @@ async fn run_compact_task_inner(
     input: Vec<ResolvedUserInput>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
+    compact_attempt: CompactionAttempt,
 ) -> CodexResult<bool> {
     let turn_context = Arc::clone(&step_context.turn);
     let trigger = compaction_metadata.trigger();
@@ -220,7 +231,10 @@ async fn run_compact_task_inner(
         phase,
     )
     .await;
-    let pre_compact_outcome = run_pre_compact_hooks(&sess, &turn_context, trigger).await;
+    let pre_compact_outcome = match compact_attempt {
+        CompactionAttempt::Initial => run_pre_compact_hooks(&sess, &turn_context, trigger).await,
+        CompactionAttempt::QuotaRecovery => PreCompactHookOutcome::Continue,
+    };
     match pre_compact_outcome {
         PreCompactHookOutcome::Continue => {}
         PreCompactHookOutcome::Stopped => {
@@ -277,6 +291,8 @@ async fn run_compact_task_inner(
         && !matches!(phase, CompactionPhase::PostTurn)
         && !matches!(err.details(), CodexErrorDetails::Interrupted)
         && !crate::tasks::ends_turn_as_interrupted(err)
+        && !(matches!(trigger, CompactionTrigger::Auto)
+            && crate::hook_runtime::quota_recovery::is_quota(err))
     {
         sess.track_turn_codex_error(turn_context.as_ref(), err);
         // Pre-turn failures are reported after preserving the incoming prompt.

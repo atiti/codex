@@ -174,6 +174,15 @@ pub(crate) struct McpStartupRequirements {
     required_plugins: HashSet<String>,
 }
 
+struct PreTurnRecoveryGuard(Arc<codex_extension_api::ExtensionData>);
+
+impl Drop for PreTurnRecoveryGuard {
+    fn drop(&mut self) {
+        self.0
+            .remove::<crate::hook_runtime::quota_recovery::PreTurnRecoveryHandlers>();
+    }
+}
+
 /// Keep the initial input recoverable while startup can block on a host roster read.
 async fn preserve_initial_input_during<T>(
     sess: &Session,
@@ -296,6 +305,35 @@ pub(crate) async fn run_turn(
     // diffs/full reinjection + user input) and trigger compaction preemptively
     // when they would push the thread over the compaction threshold.
     let compaction_result = if auto_compaction_enabled {
+        let model_info = turn_context.capture_current_model_info();
+        let mut handlers = turn_context
+            .extension_data
+            .get::<crate::hook_runtime::quota_recovery::RecoveryHandlers>();
+        for (item, outcome) in input.iter().zip(&hook_outcomes) {
+            // Realtime handoffs have a fallible acceptance step after compaction.
+            // Do not use their proposed handlers before that step succeeds.
+            if matches!(
+                item,
+                TurnInput::UserInput { metadata, .. } if metadata.realtime_handoff_id.is_some()
+            ) {
+                break;
+            }
+            if !outcome.should_stop
+                && let Some(pending) = outcome.quota_recovery_handlers.as_ref()
+                && matches!(
+                    recordable_inputs(&sess, &model_info, std::slice::from_ref(item)).next(),
+                    Some(Ok(_))
+                )
+            {
+                handlers = Some(Arc::new(
+                    crate::hook_runtime::quota_recovery::RecoveryHandlers(pending.0.clone()),
+                ));
+            }
+        }
+        turn_context
+            .extension_data
+            .insert(crate::hook_runtime::quota_recovery::PreTurnRecoveryHandlers(handlers));
+        let _handlers_guard = PreTurnRecoveryGuard(Arc::clone(&turn_context.extension_data));
         preserve_initial_input_during(
             &sess,
             &turn_context,

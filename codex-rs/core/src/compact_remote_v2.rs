@@ -384,6 +384,7 @@ async fn run_remote_compaction_request_v2(
     let interrupt_request = cancellation.child_token();
     let interrupt_at_boundary = SamplingInterrupt::enabled(turn_context);
     loop {
+        client_session.clear_dispatched_request();
         let trace = InferenceTraceContext::disabled();
         let send = client_session.open_model_response(
             prompt,

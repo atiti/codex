@@ -32,7 +32,7 @@ pub(super) async fn run_auto_compact(
     loop {
         let admitted_settings = Arc::clone(&replacement_step_context.admitted_settings);
         let provider = client_session.provider();
-        let auth_owner = crate::hook_runtime::quota_recovery::request_owner(&provider);
+        client_session.clear_dispatched_request();
         *sampled
             .0
             .lock()
@@ -59,14 +59,19 @@ pub(super) async fn run_auto_compact(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(sampled_model) = target {
+        if let (Some(sampled_model), Some(dispatched)) =
+            (target, client_session.dispatched_request())
+        {
             // The compactor can use a previous model. Guard against changes to
             // the real active turn, while charging the model actually sampled.
             let target = RecoveryTarget {
                 settings: admitted_settings,
                 sampled_model,
+                auth_owner: crate::hook_runtime::quota_recovery::actual_request_owner(
+                    &provider,
+                    dispatched.auth_owner,
+                ),
                 provider,
-                auth_owner,
             };
             if let Some(outcome) = recovery
                 .lock()
@@ -87,11 +92,11 @@ pub(super) async fn run_auto_compact(
                 let Some(committed) = outcome.recovery_commit.as_ref() else {
                     return Err(CodexErr::TurnAborted);
                 };
-                committed.bind(&turn, client_session)?;
                 record_additional_contexts(sess, &turn, outcome.additional_contexts).await;
                 step_context = sess
                     .capture_step_context(Arc::clone(&turn), &cancellation)
                     .await?;
+                committed.bind(&step_context, client_session)?;
                 replacement_step_context = Arc::clone(&step_context);
                 attempt = CompactionAttempt::QuotaRecovery;
                 continue;

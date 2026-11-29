@@ -138,6 +138,9 @@ mod tests;
 
 pub(crate) struct RecoveryHandlers(pub Vec<codex_hooks::QuotaRecoveryHandler>);
 
+/// Handlers inspected for the initial input while pre-turn compaction runs.
+pub(crate) struct PreTurnRecoveryHandlers(pub Option<Arc<RecoveryHandlers>>);
+
 /// Captures the actual request when a previous-model compactor falls back internally.
 #[derive(Default)]
 pub(crate) struct CompactionRecoveryTarget(pub std::sync::Mutex<Option<String>>);
@@ -167,7 +170,10 @@ impl QuotaRecovery {
         if cancellation.is_cancelled() || self.exhausted.len() >= 8 {
             return None;
         }
-        let handlers = turn.extension_data.get::<RecoveryHandlers>()?;
+        let handlers = match turn.extension_data.get::<PreTurnRecoveryHandlers>() {
+            Some(pending) => pending.0.clone(),
+            None => turn.extension_data.get::<RecoveryHandlers>(),
+        }?;
         if handlers.0.is_empty() {
             return None;
         }

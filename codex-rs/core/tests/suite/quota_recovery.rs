@@ -68,6 +68,86 @@ if p.get('quota_recovery'):
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_pre_turn_ignores_stopped_initial_handler() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let initial = responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("first", "saved progress"),
+                responses::ev_completed_with_tokens("before", 120_000),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let fallback = responses::mount_sse_once(
+        &destination,
+        responses::sse(vec![responses::ev_completed("unexpected")]),
+    )
+    .await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| {
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            let stop = home.join("stop.py");
+            fs::write(
+                &stop,
+                r#"import json, sys
+p = json.load(sys.stdin)
+if p.get("prompt") == "stop":
+    print(json.dumps({"continue": False, "stopReason": "stop this input"}))
+"#,
+            )
+            .expect("write stop hook");
+            let path = home.join("hooks.json");
+            let mut hooks: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).expect("read hooks")).expect("parse hooks");
+            hooks["hooks"]["UserPromptSubmit"][0]["hooks"]
+                .as_array_mut()
+                .expect("hook list")
+                .push(json!({"type": "command", "command": format!("python3 {}", stop.display())}));
+            fs::write(path, hooks.to_string()).expect("configure stop hook");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable quota recovery");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                ..Default::default()
+            });
+            config.model_auto_compact_token_limit = Some(100_000);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.submit_turn("save progress").await?;
+    test.submit_turn("stop").await?;
+    assert_eq!(initial.requests().len(), 2);
+    assert!(fallback.requests().is_empty());
+    let routes: Vec<serde_json::Value> =
+        fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+    assert!(routes.iter().all(|row| row["quota_recovery"].is_null()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let source = responses::start_mock_server().await;

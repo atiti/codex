@@ -969,6 +969,7 @@ async fn drain_to_completed(
     let settings = &step_context.settings;
     let mut includes_reasoning = settings.model_info.use_responses_lite;
     let cancellation = &step_context.turn_cancellation;
+    client_session.clear_dispatched_request();
     let mut stream = request
         .open(
             sess,

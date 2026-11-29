@@ -6,7 +6,6 @@ use super::inspect_routing_request;
 use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use codex_async_utils::OrCancelExt;
 use codex_hooks::QuotaRecoveryRoute;
 use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
@@ -18,6 +17,13 @@ pub(crate) struct RecoveryTarget {
     pub sampled_model: String,
     pub provider: codex_model_provider::SharedModelProvider,
     pub auth_owner: Option<codex_login::AuthOwner>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RecoveryAdmission {
+    pub target: RecoveryTarget,
+    pub exhausted: Vec<QuotaRecoveryRoute>,
+    pub cancellation: CancellationToken,
 }
 
 impl RecoveryTarget {
@@ -115,37 +121,15 @@ impl QuotaRecovery {
             quota_recovery_active_model: Some(target.settings.model_info.slug.clone()),
             quota_recovery_handlers: handlers.0.clone(),
         };
-        let outcome = inspect_routing_request(sess, turn, request, Some(target))
-            .or_cancel(cancellation)
-            .await
-            .ok()?;
-        if outcome.should_stop
-            || !outcome.settings_updated
-            || cancellation.is_cancelled()
-            || self.exhausted.contains(&active_route(turn).await)
-        {
-            return None;
-        }
-        let context = crate::session::context_window::context_window_token_status(sess, turn).await;
-        if context.full_context_window_limit.is_none() || context.full_context_window_limit_reached
-        {
-            super::emit_agentroute_notice(sess, turn, "route",
-                "◆ QUOTA RECOVERY STOPPED · destination context capacity is unknown or insufficient".into(),
-            ).await;
+        let admission = RecoveryAdmission {
+            target,
+            exhausted: self.exhausted.clone(),
+            cancellation: cancellation.clone(),
+        };
+        let outcome = inspect_routing_request(sess, turn, request, Some(admission)).await;
+        if outcome.should_stop || !outcome.settings_updated || cancellation.is_cancelled() {
             return None;
         }
         Some(outcome)
-    }
-}
-
-pub(crate) async fn active_route(turn: &TurnContext) -> QuotaRecoveryRoute {
-    QuotaRecoveryRoute {
-        model_provider: turn.model_provider_id(),
-        model: turn.capture_current_model_info().slug.clone(),
-        account_id: turn
-            .model_provider()
-            .auth()
-            .await
-            .and_then(|auth| auth.get_account_id()),
     }
 }

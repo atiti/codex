@@ -7,12 +7,15 @@ use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_hooks::QuotaRecoveryCause;
+use codex_hooks::QuotaRecoveryContextRejection;
 use codex_hooks::QuotaRecoveryRoute;
 use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+const MAX_RECOVERY_PROPOSALS: usize = 8;
 
 #[derive(Clone)]
 pub(crate) struct RecoveryTarget {
@@ -44,6 +47,7 @@ pub(crate) struct RecoveryAdmission {
     pub expected_account_id: Option<String>,
     pub cancellation: CancellationToken,
     pub commit: Arc<OnceLock<RecoveryCommit>>,
+    pub context_rejection: Arc<OnceLock<QuotaRecoveryContextRejection>>,
 }
 
 #[derive(Clone)]
@@ -169,6 +173,7 @@ pub(crate) fn recovery_cause(
 #[derive(Default)]
 pub(crate) struct QuotaRecovery {
     exhausted: Vec<QuotaRecoveryRoute>,
+    proposals: usize,
 }
 
 impl QuotaRecovery {
@@ -180,8 +185,8 @@ impl QuotaRecovery {
         cause: QuotaRecoveryCause,
         cancellation: &CancellationToken,
     ) -> Option<HookRuntimeOutcome> {
-        // Hard bound independent of hook policy or the number of configured accounts.
-        if cancellation.is_cancelled() || self.exhausted.len() >= 8 {
+        // Quota hops and candidates rejected before dispatch share one turn bound.
+        if cancellation.is_cancelled() || self.proposals >= MAX_RECOVERY_PROPOSALS {
             return None;
         }
         let handlers = recovery_handlers(turn)?;
@@ -207,20 +212,13 @@ impl QuotaRecovery {
             return None;
         }
         self.exhausted.push(failed.clone());
-        let (rate_limits, _) = sess.capacity_snapshot().await;
-        let transcript_path = sess.hook_transcript_path().await;
-        // Account and settings can change while capacity and transcript are read.
-        // Do not let a routing hook attribute the old error to the new owner.
-        if cancellation.is_cancelled() || !target.still_current(turn) {
-            return None;
-        }
-        let request = UserPromptSubmitRequest {
+        let mut request = UserPromptSubmitRequest {
             session_id: sess.session_id().into(),
             turn_id: turn.sub_id.clone(),
             subagent: thread_spawn_subagent_hook_context(sess, turn),
             #[allow(deprecated)]
             cwd: turn.cwd.clone(),
-            transcript_path,
+            transcript_path: sess.hook_transcript_path().await,
             model: failed.model,
             model_provider: failed.model_provider,
             inherited_model_provider: None,
@@ -228,7 +226,7 @@ impl QuotaRecovery {
             spawn_model_explicit: false,
             goal_id: None,
             account_id: failed.account_id,
-            rate_limits,
+            rate_limits: None,
             ordinary_usage_allowed: None,
             permission_mode: hook_permission_mode(turn.approval_policy()),
             // Routing metadata only: never appended to conversation history.
@@ -240,36 +238,59 @@ impl QuotaRecovery {
                 .effective_reasoning_effort()
                 .as_ref()
                 .map(ToString::to_string),
+            quota_recovery_context_rejections: Vec::new(),
+            quota_recovery_context_tokens: None,
             quota_recovery_policy_id: Some(handlers.invocation_id),
             quota_recovery_handlers: handlers.handlers.clone(),
         };
-        let admission = RecoveryAdmission {
-            target,
-            exhausted: self.exhausted.clone(),
-            expected_account_id: None,
-            cancellation: cancellation.clone(),
-            commit: Arc::new(OnceLock::new()),
-        };
-        let committed = Arc::clone(&admission.commit);
-        let mut outcome = inspect_routing_request(sess, turn, request, Some(admission)).await;
-        if outcome.should_stop || !outcome.settings_updated {
-            return None;
+        while self.proposals < MAX_RECOVERY_PROPOSALS {
+            let (rate_limits, _) = sess.capacity_snapshot().await;
+            request.rate_limits = rate_limits;
+            request.quota_recovery_context_tokens =
+                u64::try_from(sess.get_total_token_usage().await).ok();
+            // Do not let a routing hook attribute the old error to a new route or account.
+            if cancellation.is_cancelled() || !target.still_current(turn) {
+                return None;
+            }
+            self.proposals += 1;
+            let admission = RecoveryAdmission {
+                target: target.clone(),
+                exhausted: self.exhausted.clone(),
+                expected_account_id: None,
+                cancellation: cancellation.clone(),
+                commit: Arc::new(OnceLock::new()),
+                context_rejection: Arc::new(OnceLock::new()),
+            };
+            let mut outcome =
+                inspect_routing_request(sess, turn, request.clone(), Some(admission.clone())).await;
+            if let Some(rejected) = admission.context_rejection.get() {
+                let rejected_routes = &mut request.quota_recovery_context_rejections;
+                if rejected_routes.contains(rejected) {
+                    return None;
+                }
+                rejected_routes.push(rejected.clone());
+                continue;
+            }
+            if outcome.should_stop || !outcome.settings_updated {
+                return None;
+            }
+            outcome.recovery_commit = Some(admission.commit.get()?.clone());
+            let next = RecoveryHandlers {
+                invocation_id: outcome.quota_recovery_handlers.as_ref()?.invocation_id,
+                handlers: handlers.handlers.clone(),
+            };
+            if turn
+                .extension_data
+                .get::<PreTurnRecoveryHandlers>()
+                .is_some()
+            {
+                turn.extension_data
+                    .insert(PreTurnRecoveryHandlers(Some(Arc::new(next))));
+            } else {
+                turn.extension_data.insert(next);
+            }
+            return Some(outcome);
         }
-        outcome.recovery_commit = Some(committed.get()?.clone());
-        let next = RecoveryHandlers {
-            invocation_id: outcome.quota_recovery_handlers.as_ref()?.invocation_id,
-            handlers: handlers.handlers.clone(),
-        };
-        if turn
-            .extension_data
-            .get::<PreTurnRecoveryHandlers>()
-            .is_some()
-        {
-            turn.extension_data
-                .insert(PreTurnRecoveryHandlers(Some(Arc::new(next))));
-        } else {
-            turn.extension_data.insert(next);
-        }
-        Some(outcome)
+        None
     }
 }

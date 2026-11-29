@@ -2048,6 +2048,7 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
         expected_account_id: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
+        context_rejection: Arc::new(std::sync::OnceLock::new()),
     };
     let committed = Arc::clone(&admission.commit);
     lookup.release();
@@ -2109,6 +2110,7 @@ async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
         expected_account_id: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
+        context_rejection: Arc::new(std::sync::OnceLock::new()),
     };
     let update_session = Arc::clone(&session);
     let turn_id = turn.sub_id.clone();
@@ -2186,6 +2188,7 @@ async fn quota_recovery_cancels_while_destination_credentials_are_pending() {
         expected_account_id: None,
         cancellation: cancellation.clone(),
         commit: Arc::new(std::sync::OnceLock::new()),
+        context_rejection: Arc::new(std::sync::OnceLock::new()),
     };
     let committed = Arc::clone(&admission.commit);
     lookup.release();
@@ -2256,6 +2259,7 @@ async fn quota_recovery_binds_only_the_admitted_step_after_same_provider_model_c
         expected_account_id: None,
         cancellation: cancellation.clone(),
         commit: Arc::new(std::sync::OnceLock::new()),
+        context_rejection: Arc::new(std::sync::OnceLock::new()),
     };
     let committed = Arc::clone(&admission.commit);
     lookup.release();
@@ -2372,6 +2376,7 @@ async fn quota_recovery_uses_candidate_capacity_before_changing_state(
         expected_account_id: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
+        context_rejection: Arc::new(std::sync::OnceLock::new()),
     };
     let outcome = session
         .apply_quota_recovery_settings(

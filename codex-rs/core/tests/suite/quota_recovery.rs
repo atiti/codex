@@ -32,6 +32,110 @@ fn denial() -> ResponseTemplate {
     }))
 }
 
+#[test_case::test_case(true; "a fitting proposal advances recovery")]
+#[test_case::test_case(false; "a repeated context rejection stops recovery")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_retries_only_native_context_rejections(make_progress: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let initial = responses::mount_response_sequence(&source, vec![denial()]).await;
+    let final_request = if make_progress {
+        Some(responses::mount_sse_once(&destination, responses::sse_completed("finished")).await)
+    } else {
+        None
+    };
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    let codex = test_codex()
+        .with_model_info_override("gpt-5.4", |info| {
+            info.context_window = Some(1);
+            info.max_context_window = Some(1);
+            info.effective_context_window_percent = 100;
+        })
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(move |home| {
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            let path = home.join("route.py");
+            let script = fs::read_to_string(&path).expect("read quota fixture");
+            let choice = if make_progress {
+                "'gpt-5.5' if p.get('quota_recovery_context_rejections') else 'gpt-5.4'"
+            } else {
+                "'gpt-5.4'"
+            };
+            fs::write(
+                path,
+                script.replace("'model': 'gpt-5.5'", &format!("'model': {choice}")),
+            )
+            .expect("write context admission fixture");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable model switching");
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    let prompt = "Record this multi-token user input before attempting recovery.";
+    codex.submit_turn(prompt).await?;
+    let _ = initial.single_request();
+    if let Some(request) = final_request {
+        let request = request.single_request();
+        assert_eq!(request.body_json()["model"], "gpt-5.5");
+        assert!(request.body_contains_text(prompt));
+    } else {
+        assert!(
+            destination
+                .received_requests()
+                .await
+                .expect("capture destination requests")
+                .is_empty()
+        );
+    }
+    let rows: Vec<serde_json::Value> =
+        fs::read_to_string(codex.codex_home_path().join("routing.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0]["quota_recovery_context_tokens"].is_null());
+    assert!(
+        rows[1]["quota_recovery_context_tokens"]
+            .as_u64()
+            .is_some_and(|used| used > 1)
+    );
+    assert!(rows[1]["quota_recovery_context_rejections"].is_null());
+    assert_eq!(
+        rows[2]["quota_recovery_context_rejections"],
+        json!([
+            {"model_provider": "destination-test", "model": "gpt-5.4"},
+        ])
+    );
+    assert_eq!(
+        rows[1]["quota_recovery_policy_id"],
+        rows[0]["routing_invocation_id"]
+    );
+    assert_eq!(
+        rows[2]["quota_recovery_policy_id"],
+        rows[1]["quota_recovery_policy_id"]
+    );
+    assert_ne!(
+        rows[2]["routing_invocation_id"],
+        rows[1]["routing_invocation_id"]
+    );
+    assert_eq!(rows[2]["quota_recovery"], rows[1]["quota_recovery"]);
+    Ok(())
+}
+
 fn install_hooks(home: &Path, opt_in: bool, gated: bool) {
     let script = format!(
         r#"import json, sys, time

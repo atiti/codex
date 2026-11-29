@@ -84,6 +84,7 @@ pub use events::stop::StopHookTarget;
 pub use events::stop::StopOutcome;
 pub use events::stop::StopRequest;
 pub use events::user_prompt_submit::QuotaRecoveryCause;
+pub use events::user_prompt_submit::QuotaRecoveryContextRejection;
 pub use events::user_prompt_submit::QuotaRecoveryHandler;
 pub use events::user_prompt_submit::QuotaRecoveryRoute;
 pub use events::user_prompt_submit::ReviewerFallbackProfile;

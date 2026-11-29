@@ -179,7 +179,7 @@ pub(crate) async fn run(
         prompt: request.prompt.clone(),
         quota_recovery: request.quota_recovery.clone(),
         quota_recovery_active_model: request.quota_recovery_active_model.clone(),
-        quota_recovery_supported: true,
+        quota_recovery_supported: false,
     }) {
         Ok(input) => input,
         Err(error) => {

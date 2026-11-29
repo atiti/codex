@@ -104,6 +104,8 @@ jobs:
             -p codex-core -E 'test(quota_recovery)'
           just test --locked --target '${{ matrix.target }}' \
             -p codex-hooks -E 'test(quota_recovery) | test(generated_hook_schemas_match_fixtures)'
+          just test --locked --target '${{ matrix.target }}' \
+            -p codex-api -p codex-http-client -E 'test(quota_recovery) | test(millisecond_and_standard_advice)'
       # Explicit saves run even when a build/test failed, retaining useful work.
       # Run/attempt suffixes allow warmed caches to advance without overwriting keys.
       - name: Save Cargo registry and Git sources

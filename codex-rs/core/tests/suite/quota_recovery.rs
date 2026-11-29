@@ -282,6 +282,107 @@ async fn quota_recovery_preserves_tools_and_bounds_routes(
     Ok(())
 }
 
+#[test_case::test_case(true, true; "stream throttle clears on same deployment")]
+#[test_case::test_case(false, true; "http throttle clears on same deployment")]
+#[test_case::test_case(true, false; "stream throttle continues on replacement")]
+#[test_case::test_case(false, false; "http throttle continues on replacement")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_after_deployment_throttle(
+    streamed: bool,
+    source_recovers: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let args = json!({"cmd": "printf x >> effect.txt; printf recorded"});
+    let throttled = if streamed {
+        responses::sse_response(responses::sse(vec![json!({
+            "type": "response.failed", "response": {"error": {
+                "code":"rate_limit_exceeded", "headers":{"retry-after-ms":"1"}
+            }}
+        })]))
+    } else {
+        ResponseTemplate::new(429).insert_header("retry-after-ms", "1")
+            .set_body_json(json!({"error":{"code":"rate_limit_exceeded","message":"Request rate limit exceeded."}}))
+    };
+    let finished = responses::sse_response(responses::sse(vec![
+        responses::ev_response_created("done"),
+        responses::ev_assistant_message("answer", "finished"),
+        responses::ev_completed("done"),
+    ]));
+    let initial = responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("original"),
+                responses::ev_function_call("effect", "exec_command", &args.to_string()),
+                responses::ev_completed("original"),
+            ])),
+            throttled.clone(),
+            if source_recovers {
+                finished.clone()
+            } else {
+                throttled
+            },
+        ],
+    )
+    .await;
+    let replacement = if source_recovers {
+        None
+    } else {
+        Some(responses::mount_response_sequence(&destination, vec![finished]).await)
+    };
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.request_max_retries = Some(0);
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("step model switching");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    test.submit_turn("Perform the effect, then finish").await?;
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    let requests = initial.requests();
+    assert_eq!(requests.len(), 3);
+    let final_request = replacement
+        .map(|mock| mock.single_request())
+        .unwrap_or_else(|| requests[2].clone());
+    assert!(
+        final_request
+            .function_call_output_text("effect")
+            .unwrap()
+            .contains("recorded")
+    );
+    let calls = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(calls.len(), if source_recovers { 1 } else { 2 });
+    if !source_recovers {
+        assert_eq!(calls[1]["quota_recovery"][0]["cause"], "rate_limit");
+        assert_eq!(calls[0]["turn_id"], calls[1]["turn_id"]);
+    }
+    assert_eq!(
+        destination.received_requests().await.unwrap().len(),
+        usize::from(!source_recovers)
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_recovery_ignores_handlers_from_stopped_steer() -> Result<()> {
     skip_if_no_network!(Ok(()));

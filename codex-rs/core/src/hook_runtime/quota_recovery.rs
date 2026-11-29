@@ -6,6 +6,7 @@ use super::inspect_routing_request;
 use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use codex_hooks::QuotaRecoveryCause;
 use codex_hooks::QuotaRecoveryRoute;
 use codex_hooks::UserPromptSubmitRequest;
 use std::sync::Arc;
@@ -142,12 +143,20 @@ pub(crate) struct RecoveryHandlers {
 #[derive(Default)]
 pub(crate) struct CompactionRecoveryTarget(pub std::sync::Mutex<Option<String>>);
 
-pub(crate) fn is_quota(error: &codex_protocol::error::CodexErr) -> bool {
-    matches!(
-        error.details(),
-        codex_protocol::error::CodexErrorDetails::UsageLimitReached(_)
-            | codex_protocol::error::CodexErrorDetails::QuotaExceeded
-    )
+pub(crate) fn recovery_cause(
+    error: &codex_protocol::error::CodexErr,
+) -> Option<QuotaRecoveryCause> {
+    use codex_protocol::error::CodexErrorDetails;
+    match error.details() {
+        CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded => {
+            Some(QuotaRecoveryCause::Quota)
+        }
+        CodexErrorDetails::RateLimitExceeded(_) => Some(QuotaRecoveryCause::RateLimit),
+        CodexErrorDetails::RetryLimit(error) if error.deployment_throttled => {
+            Some(QuotaRecoveryCause::RateLimit)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -161,6 +170,7 @@ impl QuotaRecovery {
         sess: &Arc<Session>,
         turn: &Arc<TurnContext>,
         target: RecoveryTarget,
+        cause: QuotaRecoveryCause,
         cancellation: &CancellationToken,
     ) -> Option<HookRuntimeOutcome> {
         // Hard bound independent of hook policy or the number of configured accounts.
@@ -178,11 +188,18 @@ impl QuotaRecovery {
             return None;
         }
         let failed = QuotaRecoveryRoute {
+            cause,
             model_provider: turn.model_provider_id(),
             model: target.sampled_model.clone(),
             account_id: target.account_id.clone(),
         };
-        if self.exhausted.contains(&failed) {
+        if self.exhausted.iter().any(|route| {
+            route.matches_route(
+                &failed.model_provider,
+                &failed.model,
+                failed.account_id.as_deref(),
+            )
+        }) {
             return None;
         }
         self.exhausted.push(failed.clone());

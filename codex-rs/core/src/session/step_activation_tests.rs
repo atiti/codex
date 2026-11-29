@@ -2037,6 +2037,7 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
         },
         exhausted: if exhausted {
             vec![codex_hooks::QuotaRecoveryRoute {
+                cause: codex_hooks::QuotaRecoveryCause::Quota,
                 model_provider: "test-compatible".to_string(),
                 model: MODEL_B.to_string(),
                 account_id: None,

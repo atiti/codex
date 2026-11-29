@@ -51,11 +51,22 @@
       ],
       "type": "string"
     },
+    "QuotaRecoveryCause": {
+      "description": "Provider-confirmed reason for requesting another route.",
+      "enum": [
+        "quota",
+        "rate_limit"
+      ],
+      "type": "string"
+    },
     "QuotaRecoveryRoute": {
       "description": "A route that already exhausted quota during the current turn.",
       "properties": {
         "account_id": {
           "type": "string"
+        },
+        "cause": {
+          "$ref": "#/definitions/QuotaRecoveryCause"
         },
         "model": {
           "type": "string"

@@ -781,10 +781,7 @@ pub(crate) async fn run_turn(
                 Ok((output, notifications, next))
             });
         if let Err(error) = &sampling_request_result
-            && matches!(
-                error.details(),
-                CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded
-            )
+            && let Some(cause) = crate::hook_runtime::quota_recovery::recovery_cause(error)
             && let Some(request) = client_session.dispatched_request()
             && let Some(outcome) = quota_recovery
                 .lock()
@@ -799,6 +796,7 @@ pub(crate) async fn run_turn(
                         provider: sampled_provider,
                         auth_owner: request.auth_owner,
                     },
+                    cause,
                     &cancellation_token,
                 )
                 .await
@@ -829,10 +827,7 @@ pub(crate) async fn run_turn(
         // Recovery may have been interrupted while its routing hook was running.
         // Do not turn a user cancellation into the original quota failure.
         if sampling_request_result.as_ref().is_err_and(|error| {
-            matches!(
-                error.details(),
-                CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded
-            )
+            crate::hook_runtime::quota_recovery::recovery_cause(error).is_some()
         }) && cancellation_token.is_cancelled()
         {
             return Err(CodexErr::TurnAborted);

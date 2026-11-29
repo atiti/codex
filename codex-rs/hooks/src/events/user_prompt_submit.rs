@@ -56,6 +56,31 @@ pub struct QuotaRecoveryRoute {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "QuotaRecoveryCause::is_quota")]
+    pub cause: QuotaRecoveryCause,
+}
+
+impl QuotaRecoveryRoute {
+    pub fn matches_route(&self, provider: &str, model: &str, account: Option<&str>) -> bool {
+        self.model_provider == provider
+            && self.model == model
+            && self.account_id.as_deref() == account
+    }
+}
+
+/// Provider-confirmed reason for requesting another route.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaRecoveryCause {
+    #[default]
+    Quota,
+    RateLimit,
+}
+
+impl QuotaRecoveryCause {
+    fn is_quota(&self) -> bool {
+        *self == Self::Quota
+    }
 }
 
 /// An admitted routing handler, compared by its complete configuration on recovery.
@@ -767,11 +792,13 @@ mod tests {
         let routes = [
             QuotaRecoveryRoute {
                 model_provider: "bearer-provider".into(),
+                cause: super::QuotaRecoveryCause::RateLimit,
                 model: "model".into(),
                 account_id: None,
             },
             QuotaRecoveryRoute {
                 model_provider: "chatgpt-provider".into(),
+                cause: super::QuotaRecoveryCause::Quota,
                 model: "model".into(),
                 account_id: Some("account-1".into()),
             },
@@ -779,7 +806,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(routes).expect("serialize recovery routes"),
             serde_json::json!([
-                {"model_provider": "bearer-provider", "model": "model"},
+                {"model_provider": "bearer-provider", "model": "model", "cause": "rate_limit"},
                 {"model_provider": "chatgpt-provider", "model": "model", "account_id": "account-1"}
             ])
         );

@@ -187,7 +187,7 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         if aborted {
             assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
         } else {
-            assert!(crate::hook_runtime::quota_recovery::is_quota(&error));
+            assert!(crate::hook_runtime::quota_recovery::recovery_cause(&error).is_some());
             let dispatched = session.dispatched_request().expect("request was sent");
             assert_eq!(dispatched.model, model.slug);
             assert_eq!(

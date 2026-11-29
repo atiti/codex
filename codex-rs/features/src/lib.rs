@@ -596,6 +596,8 @@ pub enum Feature {
     /// Removed compatibility flag retained as a no-op now that workspace owner
     /// usage nudges are always enabled.
     WorkspaceOwnerUsageNudge,
+    /// Allow a guarded continuation of a quota-failed turn.
+    AgentRouteQuotaContinuation,
     /// Legacy rollout flag for Responses API WebSocket transport experiments.
     ResponsesWebsockets,
     /// Legacy rollout flag for Responses API WebSocket transport v2 experiments.
@@ -2492,6 +2494,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         } else {
             Stage::UnderDevelopment
         },
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::AgentRouteQuotaContinuation,
+        key: "agentroute_quota_continuation",
+        stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {

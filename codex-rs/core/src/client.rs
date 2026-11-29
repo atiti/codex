@@ -37,6 +37,8 @@ use std::sync::atomic::Ordering;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
+#[path = "client_tool_namespaces.rs"]
+mod tool_namespaces;
 
 use response_delivery::ResponseDelivery;
 
@@ -1615,6 +1617,14 @@ impl ModelClient {
                 "Encrypted MCP review requires OpenAI Responses".to_owned(),
             ));
         }
+        let tool_declarations = if model_info.use_responses_lite
+            && self.state.provider.capabilities().namespace_tools
+        {
+            create_tools_json_for_responses_lite(prompt.tools.iter())?
+        } else {
+            create_tools_json_for_responses_api(&prompt.tools)?
+        };
+        tool_namespaces::recover(&mut input, &tool_declarations);
         let tools = if model_info.use_responses_lite || replay_tool.is_some() {
             // Responses uses deferred top-level tools to decrypt historical calls.
             // Putting those tools in additional_tools would activate them. An
@@ -1624,11 +1634,7 @@ impl ModelClient {
                     .iter()
                     .any(|item| matches!(item, ResponseItem::AdditionalTools { .. }));
             if !prompt.tools.is_empty() || needs_activation {
-                let tools = if self.state.provider.capabilities().namespace_tools {
-                    create_tools_json_for_responses_lite(prompt.tools.iter())?
-                } else {
-                    create_tools_json_for_responses_api(&prompt.tools)?
-                };
+                let tools = tool_declarations;
                 prefix.push(ResponseItem::AdditionalTools {
                     id: Some(request_ids.id_by_content("at", &serde_json::to_vec(&tools)?)),
                     role: "developer".to_string(),

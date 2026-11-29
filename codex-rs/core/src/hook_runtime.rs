@@ -954,7 +954,7 @@ async fn inspect_routing_request(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     request: UserPromptSubmitRequest,
-    recovery_target: Option<quota_recovery::RecoveryAdmission>,
+    mut recovery_target: Option<quota_recovery::RecoveryAdmission>,
 ) -> HookRuntimeOutcome {
     let is_quota_recovery = request.quota_recovery.is_some();
     let hooks = with_environment_hooks(
@@ -988,6 +988,12 @@ async fn inspect_routing_request(
             })
         })
         .collect::<Vec<_>>();
+    let reviewer_profiles = (outcome.reviewer_profile_name.is_some()
+        || !reviewer_fallbacks.is_empty())
+    .then(|| GuardianReviewerProfiles {
+        current_name: outcome.reviewer_profile_name.clone(),
+        fallbacks: reviewer_fallbacks,
+    });
     // Explicit prompt routing and inherited manual affinity must survive live reviews.
     if !is_quota_recovery
         && (outcome
@@ -1002,13 +1008,10 @@ async fn inspect_routing_request(
             .extension_data
             .insert(crate::progress_review_routing::ManualReviewRouteLock);
     }
-    if outcome.reviewer_profile_name.is_some() || !reviewer_fallbacks.is_empty() {
-        turn_context
-            .extension_data
-            .insert(GuardianReviewerProfiles {
-                current_name: outcome.reviewer_profile_name.clone(),
-                fallbacks: reviewer_fallbacks,
-            });
+    if let Some(admission) = recovery_target.as_mut() {
+        admission.reviewer_profiles = reviewer_profiles;
+    } else if let Some(profiles) = reviewer_profiles {
+        turn_context.extension_data.insert(profiles);
     }
     if !outcome.should_stop
         && (outcome.model.is_some()

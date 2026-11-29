@@ -4,6 +4,7 @@ use super::HookRuntimeOutcome;
 use super::hook_permission_mode;
 use super::inspect_routing_request;
 use super::thread_spawn_subagent_hook_context;
+use crate::guardian::GuardianReviewerProfiles;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_hooks::QuotaRecoveryCause;
@@ -45,6 +46,7 @@ pub(crate) struct RecoveryAdmission {
     pub target: RecoveryTarget,
     pub exhausted: Vec<QuotaRecoveryRoute>,
     pub expected_account_id: Option<String>,
+    pub reviewer_profiles: Option<GuardianReviewerProfiles>,
     pub cancellation: CancellationToken,
     pub commit: Arc<OnceLock<RecoveryCommit>>,
     pub context_rejection: Arc<OnceLock<QuotaRecoveryContextRejection>>,
@@ -257,6 +259,7 @@ impl QuotaRecovery {
                 target: target.clone(),
                 exhausted: self.exhausted.clone(),
                 expected_account_id: None,
+                reviewer_profiles: None,
                 cancellation: cancellation.clone(),
                 commit: Arc::new(OnceLock::new()),
                 context_rejection: Arc::new(OnceLock::new()),

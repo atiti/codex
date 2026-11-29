@@ -318,6 +318,7 @@ impl StepContext {
                 turn.use_model_token_budget_defaults,
                 settings.model_info.as_ref(),
             ),
+            admitted_settings: turn.next_step_settings.load_full(),
             settings: Arc::new(settings),
             session_telemetry: turn.session_telemetry.clone(),
             realtime: RealtimeConversationSnapshot {

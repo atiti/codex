@@ -222,6 +222,10 @@ async fn preserve_initial_input_during<T>(
 /// - If the model sends only an assistant message, we record it in the
 ///   conversation history and consider the turn complete.
 ///
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "sampling and foreground compaction serialize one bounded turn recovery state"
+)]
 pub(crate) async fn run_turn(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,

@@ -7,6 +7,10 @@ use crate::hook_runtime::quota_recovery::RecoveryTarget;
 use crate::hook_runtime::quota_recovery::is_quota;
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "foreground compaction serializes the same bounded turn recovery state as sampling"
+)]
 pub(super) async fn run_auto_compact(
     sess: &Arc<Session>,
     mut step_context: Arc<StepContext>,

@@ -808,6 +808,17 @@ pub(crate) async fn run_turn(
             image_budget_compacted = false;
             continue;
         }
+        // Recovery may have been interrupted while its routing hook was running.
+        // Do not turn a user cancellation into the original quota failure.
+        if sampling_request_result.as_ref().is_err_and(|error| {
+            matches!(
+                error.details(),
+                CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded
+            )
+        }) && cancellation_token.is_cancelled()
+        {
+            return Err(CodexErr::TurnAborted);
+        }
         match sampling_request_result {
             Ok((sampling_request_output, notify_messages, next)) => {
                 guardian_budget_compacted = false;

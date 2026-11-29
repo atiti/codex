@@ -111,6 +111,7 @@ pub struct CodexErr {
     subreason: Option<CodexErrorSubreason>,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
+    quota_account_fingerprint: Option<String>,
 }
 
 enum RetryPolicy {
@@ -353,6 +354,7 @@ impl From<CodexErrorDetails> for CodexErr {
             subreason: None,
             retry_after: None,
             agent_context: None,
+            quota_account_fingerprint: None,
         }
     }
 }
@@ -419,6 +421,7 @@ macro_rules! codex_err_unit_constructors {
                 subreason: None,
                 retry_after: None,
                 agent_context: None,
+            quota_account_fingerprint: None,
             };
         )*
     };
@@ -506,6 +509,15 @@ impl CodexErr {
     pub fn with_subreason(mut self, subreason: Option<CodexErrorSubreason>) -> Self {
         self.subreason = subreason;
         self
+    }
+
+    /// Account proof travels with this exact error and is never rendered or serialized.
+    pub fn set_quota_account_fingerprint(&mut self, fingerprint: Option<String>) {
+        self.quota_account_fingerprint = fingerprint;
+    }
+
+    pub fn quota_account_fingerprint(&self) -> Option<&str> {
+        self.quota_account_fingerprint.as_deref()
     }
 
     /// Whether retrying this request requires switching from WebSocket to HTTP.

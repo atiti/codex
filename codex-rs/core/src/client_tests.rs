@@ -2247,6 +2247,7 @@ async fn untraced_http_stream_releases_completed_output_before_response_ends() {
         &test_model_client(SessionSource::Cli).state,
         /*last_response_tx*/ None,
         super::ResponseDelivery::default(),
+        /*quota_account*/ None,
     );
 
     assert!(matches!(
@@ -2290,6 +2291,7 @@ async fn incomplete_response_traces_attempted_call_without_streaming_it() -> any
             &test_model_client(SessionSource::Cli).state,
             /*last_response_tx*/ None,
             super::ResponseDelivery::default(),
+            /*quota_account*/ None,
         );
         assert!(stream.next().await.is_some_and(|item| item.event.is_err()));
         assert!(stream.next().await.is_none());
@@ -2336,6 +2338,7 @@ async fn dropped_response_stream_traces_cancelled_partial_output() -> anyhow::Re
         &test_model_client(SessionSource::Cli).state,
         /*last_response_tx*/ None,
         super::ResponseDelivery::default(),
+        /*quota_account*/ None,
     );
 
     let observed = stream
@@ -2395,6 +2398,7 @@ async fn response_stream_records_last_model_feedback_ids() {
         &test_model_client(SessionSource::Cli).state,
         /*last_response_tx*/ None,
         super::ResponseDelivery::default(),
+        /*quota_account*/ None,
     );
 
     while stream.next().await.is_some() {}
@@ -2620,6 +2624,7 @@ async fn dropped_backpressured_response_stream_traces_cancelled_partial_output()
         &test_model_client(SessionSource::Cli).state,
         /*last_response_tx*/ None,
         super::ResponseDelivery::default(),
+        /*quota_account*/ None,
     );
 
     // Fill the mapper channel with non-terminal events, then yield one output

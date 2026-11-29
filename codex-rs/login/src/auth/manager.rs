@@ -107,6 +107,16 @@ pub use workspace_routing::WorkspaceRoutingRequest;
 pub use workspace_routing::WorkspaceRoutingResolver;
 pub use workspace_routing::WorkspaceRoutingSession;
 
+fn quota_fingerprint(identity: &[u8]) -> String {
+    use sha2::Digest;
+    use sha2::Sha256;
+
+    Sha256::digest(identity)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Authentication mechanism used by the current user.
 #[derive(Debug, Clone)]
 pub enum CodexAuth {
@@ -713,6 +723,31 @@ impl CodexAuth {
             Self::PersonalAccessToken(auth) => Some(auth.account_id().to_string()),
             _ => self.get_current_token_data().and_then(|t| t.account_id),
         }
+    }
+
+    /// Short local fingerprint for quota recovery, using only a subscription account ID.
+    pub fn quota_account_fingerprint(&self) -> Option<String> {
+        if !matches!(self, Self::Chatgpt(_) | Self::ChatgptAuthTokens(_)) {
+            return None;
+        }
+        let account = self.get_account_id().filter(|id| !id.is_empty())?;
+        Some(quota_fingerprint(account.as_bytes()))
+    }
+
+    /// Local identity binding for the verified user within the replacement workspace.
+    pub fn quota_login_fingerprint(&self) -> Option<String> {
+        if !matches!(self, Self::Chatgpt(_) | Self::ChatgptAuthTokens(_)) {
+            return None;
+        }
+        let tokens = self.get_current_token_data()?;
+        let account = tokens
+            .account_id
+            .filter(|id| !id.is_empty() && !id.contains('\0'))?;
+        let user = tokens
+            .id_token
+            .chatgpt_user_id
+            .filter(|id| !id.is_empty() && !id.contains('\0'))?;
+        Some(quota_fingerprint(format!("{account}\0{user}").as_bytes()))
     }
 
     /// Returns whether auth carries a FedRAMP routing hint from a claim or API-key prefix.

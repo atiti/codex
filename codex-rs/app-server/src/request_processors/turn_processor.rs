@@ -675,7 +675,8 @@ impl TurnRequestProcessor {
             .as_deref()
             .and_then(|trigger| trigger.strip_prefix("agentroute_quota_continue:"))
         {
-            use codex_protocol::protocol::{CodexErrorInfo, EventMsg};
+            use codex_protocol::protocol::CodexErrorInfo;
+            use codex_protocol::protocol::EventMsg;
             use codex_rollout::RolloutItem;
 
             if !self
@@ -873,7 +874,23 @@ impl TurnRequestProcessor {
             .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
             .with_trace(self.request_trace_context(&request_id).await);
         let submission = match quota_parent {
-            Some(expected) => thread.route_continuation_if_idle(request, expected).await,
+            Some(expected) => {
+                let _goal_lock = self.thread_state_manager.lock_goal_resume(thread_id).await;
+                let state_db = thread
+                    .state_db()
+                    .ok_or_else(|| invalid_request("quota continuation requires goal state"))?;
+                let goal = state_db
+                    .thread_goals()
+                    .get_thread_goal(thread_id)
+                    .await
+                    .map_err(|_| internal_error("cannot verify goal state".to_owned()))?;
+                if goal.is_some() {
+                    return Err(invalid_request(
+                        "quota continuation cannot admit a goal turn",
+                    ));
+                }
+                thread.route_continuation_if_idle(request, expected).await
+            }
             None => thread.start_or_steer_turn(request).await,
         }
         .map_err(|err| {

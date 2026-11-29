@@ -1207,6 +1207,19 @@ pub(crate) async fn run_turn(
                     ControlFlow::Continue(e) => e,
                 };
                 info!("Turn error: {e:#}");
+                if turn_context
+                    .config
+                    .features
+                    .enabled(Feature::AgentRouteQuotaContinuation)
+                {
+                    crate::quota_recovery::persist(
+                        &turn_context.config.codex_home,
+                        sess.thread_id(),
+                        &turn_context.sub_id,
+                        &e,
+                    )
+                    .await;
+                }
                 if matches!(
                     e.details(),
                     CodexErrorDetails::MisalignmentPolicyViolation { .. }
@@ -1539,7 +1552,10 @@ pub(crate) async fn run_hooks_and_record_input_entries_with_outcomes(
     for (input_item, additional_context, early_outcome) in entries {
         let hook_outcome = match early_outcome {
             Some(outcome) => outcome,
-            None => inspect_pending_input(sess, turn_context, &input_item).await,
+            None => {
+                inspect_pending_input(sess, turn_context, &input_item, /*quota_continuation*/ false)
+                    .await
+            }
         };
         let realtime_handoff_id = match input_item.as_ref() {
             TurnInput::UserInput { metadata, .. } => metadata.realtime_handoff_id,

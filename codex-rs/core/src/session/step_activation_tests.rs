@@ -1963,3 +1963,218 @@ async fn live_review_cannot_override_manual_route_selected_during_lookup() {
     assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
+
+#[test_case(None, false, false; "unknown destination capacity")]
+#[test_case(Some(0), false, false; "destination capacity exhausted")]
+#[test_case(Some(100_000), true, false; "destination already exhausted")]
+#[test_case(Some(100_000), false, true; "eligible destination")]
+#[tokio::test]
+async fn quota_recovery_admits_only_safe_candidate_before_publication(
+    capacity: Option<i64>,
+    exhausted: bool,
+    expected_applied: bool,
+) {
+    use crate::hook_runtime::quota_recovery::RecoveryAdmission;
+    use crate::hook_runtime::quota_recovery::RecoveryTarget;
+
+    let mut models = activation_models();
+    let destination = models
+        .iter_mut()
+        .find(|model| model.slug == MODEL_B)
+        .unwrap();
+    destination.context_window = capacity;
+    destination.max_context_window = capacity;
+    destination.effective_context_window_percent = 100;
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(models).await;
+    let original = turn.next_step_settings.load_full();
+    let original_provider = turn.model_provider();
+    let original_provider_id = turn.model_provider_id();
+    let admission = RecoveryAdmission {
+        target: RecoveryTarget {
+            settings: Arc::clone(&original),
+            sampled_model: original.model_info.slug.clone(),
+            auth_owner: codex_model_provider::request_auth_owner(original_provider.as_ref()),
+            provider: Arc::clone(&original_provider),
+        },
+        exhausted: if exhausted {
+            vec![codex_hooks::QuotaRecoveryRoute {
+                model_provider: "test-compatible".to_string(),
+                model: MODEL_B.to_string(),
+                account_id: None,
+            }]
+        } else {
+            Vec::new()
+        },
+        cancellation: CancellationToken::new(),
+    };
+    lookup.release();
+    let outcome = session
+        .apply_quota_recovery_settings(
+            &turn.sub_id,
+            TurnSettingsUpdate {
+                model: Some(MODEL_B.to_string()),
+                effort: Some(Some(ReasoningEffort::High)),
+                ..Default::default()
+            },
+            Some("test-compatible".to_string()),
+            None,
+            admission,
+        )
+        .await;
+    if expected_applied {
+        assert_eq!(outcome, TurnSettingsUpdateOutcome::Applied);
+        assert_eq!(turn.model_provider_id(), "test-compatible");
+        assert_eq!(turn.next_step_settings.load().model_info.slug, MODEL_B);
+    } else {
+        assert!(matches!(
+            outcome,
+            TurnSettingsUpdateOutcome::Rejected { .. }
+        ));
+        assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
+        assert_eq!(turn.model_provider_id(), original_provider_id);
+        assert!(Arc::ptr_eq(&turn.model_provider(), &original_provider));
+    }
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+#[tokio::test]
+async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
+    use crate::hook_runtime::quota_recovery::RecoveryAdmission;
+    use crate::hook_runtime::quota_recovery::RecoveryTarget;
+
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(activation_models()).await;
+    let original = turn.next_step_settings.load_full();
+    let provider = turn.model_provider();
+    let admission = RecoveryAdmission {
+        target: RecoveryTarget {
+            settings: original,
+            sampled_model: turn.model_info().slug.clone(),
+            auth_owner: codex_model_provider::request_auth_owner(provider.as_ref()),
+            provider,
+        },
+        exhausted: Vec::new(),
+        cancellation: CancellationToken::new(),
+    };
+    let update_session = Arc::clone(&session);
+    let turn_id = turn.sub_id.clone();
+    let update = tokio::spawn(async move {
+        update_session
+            .apply_quota_recovery_settings(
+                &turn_id,
+                TurnSettingsUpdate {
+                    model: Some(MODEL_B.to_string()),
+                    ..Default::default()
+                },
+                Some("test-compatible".to_string()),
+                None,
+                admission,
+            )
+            .await
+    });
+    lookup.wait_until_blocked().await;
+    assert_eq!(
+        session
+            .apply_turn_settings(
+                &turn.sub_id,
+                TurnSettingsUpdate {
+                    effort: Some(Some(ReasoningEffort::High)),
+                    ..Default::default()
+                },
+            )
+            .await,
+        TurnSettingsUpdateOutcome::Applied
+    );
+    let newer = turn.next_step_settings.load_full();
+    let newer_provider = turn.model_provider();
+    lookup.release();
+    assert!(matches!(
+        update.await.unwrap(),
+        TurnSettingsUpdateOutcome::Rejected { .. }
+    ));
+    assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &newer));
+    assert!(Arc::ptr_eq(&turn.model_provider(), &newer_provider));
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+#[test_case(None, 100; "unknown context capacity")]
+#[test_case(Some(99), 100; "insufficient context capacity")]
+#[test_case(Some(100), 100; "equal context capacity")]
+#[test_case(Some(101), 100; "sufficient context capacity")]
+#[tokio::test]
+async fn quota_recovery_uses_candidate_capacity_before_changing_state(
+    capacity: Option<i64>,
+    used: i64,
+) {
+    use crate::hook_runtime::quota_recovery::RecoveryAdmission;
+    use crate::hook_runtime::quota_recovery::RecoveryTarget;
+
+    let ActivationFixture { session, turn, .. } = activation_fixture(activation_models()).await;
+    let mut candidate = turn.next_step_settings.load_full().as_ref().clone();
+    let model = Arc::make_mut(&mut candidate.model_info);
+    let model = Arc::make_mut(&mut model.model);
+    model.context_window = capacity;
+    model.max_context_window = capacity;
+    model.effective_context_window_percent = 100;
+    turn.next_step_settings.store(Arc::new(candidate));
+    session
+        .state
+        .lock()
+        .await
+        .set_token_info(Some(codex_protocol::protocol::TokenUsageInfo {
+            total_token_usage: codex_protocol::protocol::TokenUsage {
+                total_tokens: used,
+                ..Default::default()
+            },
+            last_usage_includes_reasoning: None,
+            last_token_usage: codex_protocol::protocol::TokenUsage {
+                total_tokens: used,
+                ..Default::default()
+            },
+            model_context_window: None,
+        }));
+    let original = turn.next_step_settings.load_full();
+    let provider = turn.model_provider();
+    let admission = RecoveryAdmission {
+        target: RecoveryTarget {
+            settings: Arc::clone(&original),
+            sampled_model: original.model_info.slug.clone(),
+            auth_owner: codex_model_provider::request_auth_owner(provider.as_ref()),
+            provider: Arc::clone(&provider),
+        },
+        exhausted: Vec::new(),
+        cancellation: CancellationToken::new(),
+    };
+    let outcome = session
+        .apply_quota_recovery_settings(
+            &turn.sub_id,
+            TurnSettingsUpdate {
+                effort: Some(Some(ReasoningEffort::High)),
+                ..Default::default()
+            },
+            None,
+            None,
+            admission,
+        )
+        .await;
+    if capacity.is_some_and(|limit| limit > used) {
+        assert_eq!(outcome, TurnSettingsUpdateOutcome::Applied);
+    } else {
+        assert!(matches!(
+            outcome,
+            TurnSettingsUpdateOutcome::Rejected { .. }
+        ));
+        assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
+    }
+    assert!(Arc::ptr_eq(&turn.model_provider(), &provider));
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}

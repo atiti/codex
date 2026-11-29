@@ -258,6 +258,7 @@ impl Session {
             Some(provider),
             /*chatgpt_profile_home*/ None,
             Some(revision),
+            /*recovery_target*/ None,
         )
         .await
     }
@@ -275,6 +276,26 @@ impl Session {
             model_provider,
             chatgpt_profile_home,
             /*review_revision*/ None,
+            /*recovery_target*/ None,
+        )
+        .await
+    }
+
+    pub(crate) async fn apply_quota_recovery_settings(
+        &self,
+        turn_id: &str,
+        update: TurnSettingsUpdate,
+        model_provider: Option<String>,
+        chatgpt_profile_home: Option<String>,
+        target: crate::hook_runtime::quota_recovery::RecoveryAdmission,
+    ) -> TurnSettingsUpdateOutcome {
+        self.apply_guarded_routed_turn_settings(
+            turn_id,
+            update,
+            model_provider,
+            chatgpt_profile_home,
+            /*review_revision*/ None,
+            Some(target),
         )
         .await
     }
@@ -290,6 +311,7 @@ impl Session {
         model_provider: Option<String>,
         chatgpt_profile_home: Option<String>,
         review_revision: Option<u64>,
+        recovery_target: Option<crate::hook_runtime::quota_recovery::RecoveryAdmission>,
     ) -> TurnSettingsUpdateOutcome {
         let updates_model_settings = update.model.is_some()
             || model_provider.is_some()
@@ -465,6 +487,29 @@ impl Session {
             .as_deref()
             .map(|environments| validate_environment_configs(environments, &self.features));
 
+        // Resolve the candidate account before the publication locks. Bind the
+        // selected credential to its owner so a concurrent account change cannot
+        // turn an exhausted route into a different one between validation and use.
+        let candidate_identity = if recovery_target.is_some() {
+            let (provider_id, provider) = requested_provider
+                .as_ref()
+                .map(|(id, _, provider)| (id.clone(), provider.clone()))
+                .unwrap_or_else(|| {
+                    (
+                        turn_context.model_provider_id(),
+                        turn_context.model_provider(),
+                    )
+                });
+            let (account, owner) =
+                match crate::hook_runtime::quota_recovery::request_identity(&provider).await {
+                    Ok(identity) => identity,
+                    Err(reason) => return TurnSettingsUpdateOutcome::Rejected { reason },
+                };
+            Some((provider_id, account, owner))
+        } else {
+            None
+        };
+
         // Confirm the task we originally targeted is still running.
         let active = self.active_turn.lock().await;
         let Some(task) = active.as_ref().and_then(|active| active.task.as_ref()) else {
@@ -489,6 +534,14 @@ impl Session {
         {
             return TurnSettingsUpdateOutcome::Rejected {
                 reason: "review superseded by a route change".into(),
+            };
+        }
+        if recovery_target.as_ref().is_some_and(|admission| {
+            admission.cancellation.is_cancelled()
+                || !admission.target.still_current(&task.turn_context)
+        }) {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: "quota recovery superseded by a route or account change".into(),
             };
         }
         let mut updated_settings = match prepared {
@@ -522,6 +575,40 @@ impl Session {
         // safety checks together with applying the update under state and active_turn; no model
         // lookup or other preparation runs under these locks.
         let state = self.state.lock().await;
+        if let (Some(admission), Some((provider_id, account_id, owner))) =
+            (recovery_target.as_ref(), candidate_identity.as_ref())
+        {
+            if admission.cancellation.is_cancelled()
+                || task.cancellation_token.is_cancelled()
+                || !admission.target.still_current(&task.turn_context)
+                || owner.as_ref().is_some_and(|owner| !owner.is_current())
+            {
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason: "quota recovery superseded by a route, account or cancellation".into(),
+                };
+            }
+            let candidate = codex_hooks::QuotaRecoveryRoute {
+                model_provider: provider_id.clone(),
+                model: candidate_settings.model_info.slug.clone(),
+                account_id: account_id.clone(),
+            };
+            if admission.exhausted.contains(&candidate) {
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason: "quota recovery destination already exhausted".into(),
+                };
+            }
+            if candidate_settings
+                .model_info
+                .usable_context_window()
+                .is_none_or(|limit| state.get_total_token_usage() >= limit)
+            {
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason:
+                        "quota recovery destination context capacity is unknown or insufficient"
+                            .into(),
+                };
+            }
+        }
         if review_revision.is_some_and(|revision| {
             state
                 .history
@@ -570,6 +657,20 @@ impl Session {
         })();
         if let Err(reason) = validation {
             return TurnSettingsUpdateOutcome::Rejected { reason };
+        }
+
+        if recovery_target.as_ref().is_some_and(|admission| {
+            admission.cancellation.is_cancelled()
+                || task.cancellation_token.is_cancelled()
+                || !admission.target.still_current(&task.turn_context)
+                || candidate_identity
+                    .as_ref()
+                    .and_then(|(_, _, owner)| owner.as_ref())
+                    .is_some_and(|owner| !owner.is_current())
+        }) {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: "quota recovery superseded before publication".into(),
+            };
         }
 
         // Save changed settings first. The manager then installs any new environment list before

@@ -410,16 +410,35 @@ pub struct ModelClientSession {
     requires_portable_compaction: bool,
     /// A cap reported by this exact routed turn, never global provider state.
     observed_image_limit: Option<usize>,
-    /// Binds only the first request after an automatic quota route admission.
+    /// Keeps retries and subsequent requests on the account admitted for this session.
     quota_recovery_owner: Option<AuthOwner>,
-    /// Owner used by the last transport attempt, including request repreparation.
-    dispatched_owner: Arc<Mutex<Option<DispatchedRequest>>>,
+    /// Identity used by the last transport attempt, including request repreparation.
+    dispatched_request: Arc<StdMutex<Option<DispatchedRequest>>>,
 }
 
 /// Distinguishes an ownerless bearer request from an attempt that never reached transport.
 #[derive(Clone)]
 pub(crate) struct DispatchedRequest {
+    pub model: String,
     pub auth_owner: Option<AuthOwner>,
+    pub account_id: Option<String>,
+}
+
+impl DispatchedRequest {
+    fn new(model: &str, provider: &SharedModelProvider, setup: &CurrentClientSetup) -> Self {
+        let auth_owner = crate::hook_runtime::quota_recovery::actual_request_owner(
+            provider,
+            setup.auth_owner.clone(),
+        );
+        Self {
+            model: model.to_string(),
+            account_id: auth_owner
+                .as_ref()
+                .and_then(|_| setup.auth.as_ref())
+                .and_then(CodexAuth::get_account_id),
+            auth_owner,
+        }
+    }
 }
 
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
@@ -1092,7 +1111,7 @@ impl ModelClient {
             requires_portable_compaction: false,
             observed_image_limit: None,
             quota_recovery_owner: None,
-            dispatched_owner: Arc::new(Mutex::new(None)),
+            dispatched_request: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -2093,7 +2112,7 @@ impl ModelClientSession {
     }
 
     pub(crate) fn dispatched_request(&self) -> Option<DispatchedRequest> {
-        self.dispatched_owner
+        self.dispatched_request
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -2101,7 +2120,7 @@ impl ModelClientSession {
 
     pub(crate) fn clear_dispatched_request(&self) {
         *self
-            .dispatched_owner
+            .dispatched_request
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
@@ -2178,7 +2197,7 @@ impl ModelClientSession {
         session.turn_state = Arc::clone(&self.turn_state);
         session.observed_image_limit = self.observed_image_limit;
         session.quota_recovery_owner = self.quota_recovery_owner.clone();
-        session.dispatched_owner = Arc::clone(&self.dispatched_owner);
+        session.dispatched_request = Arc::clone(&self.dispatched_request);
         session
     }
 
@@ -2555,7 +2574,7 @@ impl ResponsesHttpExecutor<'_> {
         foreign_provider_state_ids: &HashSet<ResponseItemId>,
         strip_unattributed_provider_state: bool,
         expected_auth_owner: Option<AuthOwner>,
-        dispatched_owner: Option<&Mutex<Option<DispatchedRequest>>>,
+        dispatched_request: Option<&StdMutex<Option<DispatchedRequest>>>,
         event_sender: Option<&Sender<ProtocolEvent>>,
         prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
@@ -2571,8 +2590,8 @@ impl ResponsesHttpExecutor<'_> {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            if let Some(dispatched_owner) = dispatched_owner {
-                *dispatched_owner
+            if let Some(dispatched_request) = dispatched_request {
+                *dispatched_request
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
@@ -2709,6 +2728,9 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
+            let dispatch = dispatched_request.map(|_| {
+                DispatchedRequest::new(&request.model, &self.client.state.provider, &client_setup)
+            });
             let client = ApiResponsesClient::new(
                 transport,
                 client_setup.api_provider,
@@ -2722,17 +2744,10 @@ impl ResponsesHttpExecutor<'_> {
             );
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
-                    if let Some(dispatched_owner) = dispatched_owner {
-                        *dispatched_owner
+                    if let Some(dispatched_request) = dispatched_request {
+                        *dispatched_request
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(DispatchedRequest {
-                                auth_owner:
-                                    crate::hook_runtime::quota_recovery::actual_request_owner(
-                                        &self.client.state.provider,
-                                        client_setup.auth_owner.clone(),
-                                    ),
-                            });
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = dispatch;
                     }
                     inference_trace_attempt.record_started(
                         wire.clone(),
@@ -2842,10 +2857,7 @@ impl ModelClientSession {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            *self
-                .dispatched_owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.clear_dispatched_request();
             crate::model_request::check_budget(&self.client.request_contributors, &thread_id, kind)
                 .await?;
             let client_setup = self
@@ -2917,14 +2929,13 @@ impl ModelClientSession {
                 session_telemetry_for_request(session_telemetry, &request)
             };
             *self
-                .dispatched_owner
+                .dispatched_request
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DispatchedRequest {
-                auth_owner: crate::hook_runtime::quota_recovery::actual_request_owner(
-                    &self.client.state.provider,
-                    client_setup.auth_owner.clone(),
-                ),
-            });
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DispatchedRequest::new(
+                &request.model,
+                &self.client.state.provider,
+                &client_setup,
+            ));
             match self
                 .websocket_connection(WebsocketConnectParams {
                     session_telemetry,
@@ -3399,7 +3410,7 @@ impl ModelClientSession {
         // this single check covers every wire API and transport.
         crate::image_request_budget::validate_input(&prompt.input, self.input_image_limit())?;
         let wire_api = self.client.state.provider.info().wire_api;
-        let opened = match wire_api {
+        match wire_api {
             WireApi::Responses => {
                 if self.client.responses_websocket_enabled() {
                     let request_trace = current_span_w3c_trace_context();
@@ -3416,10 +3427,7 @@ impl ModelClientSession {
                         )
                         .await?
                     {
-                        WebsocketStreamOutcome::Stream(stream) => {
-                            self.quota_recovery_owner = None;
-                            return Ok(*stream);
-                        }
+                        WebsocketStreamOutcome::Stream(stream) => return Ok(*stream),
                         WebsocketStreamOutcome::FallbackToHttp => {
                             self.try_switch_fallback_transport(session_telemetry, model_info);
                         }
@@ -3432,7 +3440,7 @@ impl ModelClientSession {
                         &self.foreign_provider_state_ids,
                         self.strip_unattributed_provider_state,
                         self.quota_recovery_owner.clone(),
-                        Some(self.dispatched_owner.as_ref()),
+                        Some(self.dispatched_request.as_ref()),
                         self.client.event_sender.as_ref(),
                         prompt,
                         model_info,
@@ -3443,11 +3451,7 @@ impl ModelClientSession {
                     )
                     .await
             }
-        };
-        if opened.is_ok() {
-            self.quota_recovery_owner = None;
         }
-        opened
     }
 
     /// Permanently disables WebSockets for this Codex session and resets WebSocket state.

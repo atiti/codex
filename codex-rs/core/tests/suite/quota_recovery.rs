@@ -310,24 +310,28 @@ async fn quota_recovery_after_deployment_throttle(
         responses::ev_assistant_message("answer", "finished"),
         responses::ev_completed("done"),
     ]));
-    let initial = responses::mount_response_sequence(
-        &source,
-        vec![
-            responses::sse_response(responses::sse(vec![
-                responses::ev_response_created("original"),
-                responses::ev_function_call("effect", "exec_command", &args.to_string()),
-                responses::ev_completed("original"),
-            ])),
-            throttled.clone(),
-            if source_recovers {
-                finished.clone()
-            } else {
-                throttled
-            },
-        ],
-    )
-    .await;
-    let replacement = if source_recovers {
+    let same_provider = streamed && !source_recovers;
+    let mut reasoning = responses::ev_reasoning_item("origin-reasoning", &["saved reasoning"], &[]);
+    reasoning["item"]["encrypted_content"] = json!("opaque-source-state");
+    let mut source_replies = vec![
+        responses::sse_response(responses::sse(vec![
+            responses::ev_response_created("original"),
+            reasoning,
+            responses::ev_function_call("effect", "exec_command", &args.to_string()),
+            responses::ev_completed("original"),
+        ])),
+        throttled.clone(),
+        if source_recovers {
+            finished.clone()
+        } else {
+            throttled
+        },
+    ];
+    if same_provider {
+        source_replies.push(finished.clone());
+    }
+    let initial = responses::mount_response_sequence(&source, source_replies).await;
+    let replacement = if source_recovers || same_provider {
         None
     } else {
         Some(responses::mount_response_sequence(&destination, vec![finished]).await)
@@ -338,7 +342,17 @@ async fn quota_recovery_after_deployment_throttle(
     provider.request_max_retries = Some(0);
     let test = test_codex()
         .with_model("gpt-5.5")
-        .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
+        .with_pre_build_hook(move |home| {
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            if same_provider {
+                let path = home.join("route.py");
+                let script = fs::read_to_string(&path).unwrap().replace(
+                    "'model': 'gpt-5.5', 'modelProvider': 'destination-test'",
+                    "'model': 'gpt-5.4', 'modelProvider': p['model_provider']",
+                );
+                fs::write(path, script).unwrap();
+            }
+        })
         .with_config(move |config| {
             trust_discovered_hooks(config);
             config
@@ -357,10 +371,19 @@ async fn quota_recovery_after_deployment_throttle(
     test.submit_turn("Perform the effect, then finish").await?;
     assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
     let requests = initial.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), if same_provider { 4 } else { 3 });
     let final_request = replacement
         .map(|mock| mock.single_request())
-        .unwrap_or_else(|| requests[2].clone());
+        .unwrap_or_else(|| requests.last().unwrap().clone());
+    if same_provider {
+        assert_eq!(final_request.body_json()["model"], "gpt-5.4");
+        assert!(
+            !final_request
+                .body_json()
+                .to_string()
+                .contains("opaque-source-state")
+        );
+    }
     assert!(
         final_request
             .function_call_output_text("effect")
@@ -378,7 +401,7 @@ async fn quota_recovery_after_deployment_throttle(
     }
     assert_eq!(
         destination.received_requests().await.unwrap().len(),
-        usize::from(!source_recovers)
+        usize::from(!source_recovers && !same_provider)
     );
     Ok(())
 }

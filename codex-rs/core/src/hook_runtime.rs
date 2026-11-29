@@ -936,9 +936,13 @@ pub(crate) async fn inspect_pending_input(
     turn_context: &Arc<TurnContext>,
     pending_input_item: &TurnInput,
 ) -> HookRuntimeOutcome {
+    let quota_continuation = turn_context
+        .turn_metadata_state
+        .current_turn_trigger()
+        .is_some_and(|trigger| trigger.starts_with("agentroute_quota_continue:"));
     let Some(prompt) = routing_prompt_for_pending_input(turn_context, pending_input_item) else {
         return HookRuntimeOutcome {
-            should_stop: false,
+            should_stop: quota_continuation,
             additional_contexts: Vec::new(),
             deferred_context_items: Vec::new(),
             model: None,
@@ -1053,6 +1057,11 @@ pub(crate) async fn inspect_pending_input(
                 current_name: outcome.reviewer_profile_name.clone(),
                 fallbacks: reviewer_fallbacks,
             });
+    }
+    if quota_continuation
+        && (!outcome.require_applied_route || outcome.chatgpt_profile_home.is_none())
+    {
+        outcome.should_stop = true;
     }
     if !outcome.should_stop
         && (outcome.model.is_some()

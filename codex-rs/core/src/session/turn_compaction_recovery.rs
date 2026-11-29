@@ -84,6 +84,10 @@ pub(super) async fn run_auto_compact(
                     client_session,
                 )
                 .await;
+                let Some(committed) = outcome.recovery_commit.as_ref() else {
+                    return Err(CodexErr::TurnAborted);
+                };
+                committed.bind(&turn, client_session)?;
                 record_additional_contexts(sess, &turn, outcome.additional_contexts).await;
                 step_context = sess
                     .capture_step_context(Arc::clone(&turn), &cancellation)

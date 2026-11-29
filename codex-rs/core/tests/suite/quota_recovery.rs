@@ -279,7 +279,7 @@ async fn quota_recovery_cancellation_prevents_destination_request(
         .await;
     } else {
         test.codex.submit(Op::Interrupt).await?;
-        wait_for_event(&test.codex, |event| {
+        let aborted = wait_for_event(&test.codex, |event| {
             assert!(
                 !matches!(event, EventMsg::Error(_)),
                 "cancellation must not be reported as a quota error: {event:?}"
@@ -287,6 +287,14 @@ async fn quota_recovery_cancellation_prevents_destination_request(
             matches!(event, EventMsg::TurnAborted(_))
         })
         .await;
+        let EventMsg::TurnAborted(aborted) = aborted else {
+            unreachable!()
+        };
+        assert_eq!(
+            aborted.reason,
+            codex_protocol::protocol::TurnAbortReason::Interrupted
+        );
+        assert!(aborted.error.is_none());
     }
     assert!(
         destination

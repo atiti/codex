@@ -137,6 +137,9 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
     .await;
     assert_eq!(initial.requests().len(), 2);
     assert_eq!(fallback.requests().len(), 2);
+    assert_eq!(initial.requests()[1].body_json()["model"], "gpt-5.4");
+    assert_eq!(fallback.requests()[0].body_json()["model"], "gpt-5.5");
+    assert_eq!(fallback.requests()[1].body_json()["model"], "gpt-5.5");
     let rows: Vec<serde_json::Value> =
         fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
             .lines()
@@ -151,13 +154,15 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
     Ok(())
 }
 
-#[test_case::test_case(false, false; "pre turn continues")]
-#[test_case::test_case(true, false; "mid turn preserves effect")]
-#[test_case::test_case(false, true; "pre turn stops at exhausted destination")]
+#[test_case::test_case(false, false, false; "pre turn continues")]
+#[test_case::test_case(true, false, false; "mid turn preserves effect")]
+#[test_case::test_case(false, true, false; "pre turn stops at exhausted destination")]
+#[test_case::test_case(false, false, true; "remote pre turn continues")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_recovery_during_foreground_compaction(
     mid_turn: bool,
     exhausted: bool,
+    remote: bool,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let source = responses::start_mock_server().await;
@@ -226,7 +231,10 @@ async fn quota_recovery_during_foreground_compaction(
             config.features.enable(Feature::StepModelSwitching).expect("enable quota recovery fixture");
             config.model_provider.request_max_retries=Some(0);
             config.model_provider.stream_max_retries=Some(0);
-            config.model_provider.capabilities=Some(ModelProviderCapabilities {remote_compaction:Some(RemoteCompactionSupport::Unsupported),..Default::default()});
+            config.model_provider.capabilities=Some(ModelProviderCapabilities {
+                remote_compaction:Some(if remote { RemoteCompactionSupport::V2 } else { RemoteCompactionSupport::Unsupported }),
+                ..Default::default()
+            });
             config.model_auto_compact_token_limit=Some(100_000);
             config.model_post_turn_compact_threshold_percent=0;
             config.model_providers.insert("destination-test".into(),provider);

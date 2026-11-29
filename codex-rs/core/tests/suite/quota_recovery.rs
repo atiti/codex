@@ -338,10 +338,38 @@ async fn quota_recovery_tighter_image_cap_preserves_completed_effects() -> Resul
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(input))
         .await?;
-    wait_for_event(&test.codex, |event| {
+    let completed = wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    let EventMsg::TurnComplete(completed) = completed else {
+        unreachable!()
+    };
+    let error = completed.error.expect("tighter image cap must fail closed");
+    assert!(error.message.contains("2 image inputs") && error.message.contains("limit of 1"));
+    assert_eq!(
+        error.codex_error_info,
+        Some(codex_protocol::protocol::CodexErrorInfo::BadRequest)
+    );
+    test.codex.ensure_rollout_materialized().await;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    assert!(history.items.iter().any(|item| matches!(item,
+        codex_history::RolloutItem::ResponseItem(envelope) if matches!(&envelope.item,
+            codex_protocol::models::ResponseItem::FunctionCallOutput { call_id: Some(call), output, .. }
+                if call == "effect" && serde_json::to_string(output).expect("tool result JSON").contains("effect-recorded")))));
+    let routes = fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[1]["turn_id"], routes[0]["turn_id"]);
+    assert_eq!(
+        routes[1]["quota_recovery"]
+            .as_array()
+            .expect("recovery attempts")
+            .len(),
+        1
+    );
     assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
     assert_eq!(
         fs::read_to_string(test.codex_home_path().join("compact-count"))?,

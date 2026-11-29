@@ -74,6 +74,9 @@ pub(super) async fn run_auto_compact(
                 .recover(sess, &turn, target, &cancellation)
                 .await
             {
+                if cancellation.is_cancelled() {
+                    return Err(CodexErr::TurnAborted);
+                }
                 refresh_client_session_after_hooks(
                     sess,
                     &turn,

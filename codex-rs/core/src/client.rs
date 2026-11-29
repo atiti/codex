@@ -1617,14 +1617,18 @@ impl ModelClient {
                 "Encrypted MCP review requires OpenAI Responses".to_owned(),
             ));
         }
-        let tool_declarations = if model_info.use_responses_lite
-            && self.state.provider.capabilities().namespace_tools
-        {
-            create_tools_json_for_responses_lite(prompt.tools.iter())?
-        } else {
-            create_tools_json_for_responses_api(&prompt.tools)?
-        };
-        tool_namespaces::recover(&mut input, &tool_declarations);
+        // Legacy bridge calls are rare; keep the common request path free of an
+        // extra tool serialization and history scan.
+        if tool_namespaces::needs_recovery(&input) {
+            let tool_declarations = if model_info.use_responses_lite
+                && self.state.provider.capabilities().namespace_tools
+            {
+                create_tools_json_for_responses_lite(prompt.tools.iter())?
+            } else {
+                create_tools_json_for_responses_api(&prompt.tools)?
+            };
+            tool_namespaces::recover(&mut input, &tool_declarations);
+        }
         let tools = if model_info.use_responses_lite || replay_tool.is_some() {
             // Responses uses deferred top-level tools to decrypt historical calls.
             // Putting those tools in additional_tools would activate them. An
@@ -1634,7 +1638,11 @@ impl ModelClient {
                     .iter()
                     .any(|item| matches!(item, ResponseItem::AdditionalTools { .. }));
             if !prompt.tools.is_empty() || needs_activation {
-                let tools = tool_declarations;
+                let tools = if self.state.provider.capabilities().namespace_tools {
+                    create_tools_json_for_responses_lite(prompt.tools.iter())?
+                } else {
+                    create_tools_json_for_responses_api(&prompt.tools)?
+                };
                 prefix.push(ResponseItem::AdditionalTools {
                     id: Some(request_ids.id_by_content("at", &serde_json::to_vec(&tools)?)),
                     role: "developer".to_string(),

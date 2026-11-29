@@ -104,7 +104,8 @@ pub(crate) struct HookRuntimeOutcome {
     pub reviewer_profile_name: Option<String>,
     pub reviewer_fallback_profiles: Vec<codex_hooks::ReviewerFallbackProfile>,
     pub settings_updated: bool,
-    pub quota_recovery_handlers: Vec<codex_hooks::QuotaRecoveryHandler>,
+    /// Replace the active handlers when this routing input is recorded.
+    pub quota_recovery_handlers: Option<quota_recovery::RecoveryHandlers>,
     pub recovery_commit: Option<quota_recovery::RecoveryCommit>,
 }
 
@@ -152,7 +153,7 @@ impl From<SessionStartOutcome> for ContextInjectingHookOutcome {
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
                 settings_updated: false,
-                quota_recovery_handlers: Vec::new(),
+                quota_recovery_handlers: None,
                 recovery_commit: None,
             },
         }
@@ -195,7 +196,9 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
                 reviewer_profile_name,
                 reviewer_fallback_profiles,
                 settings_updated: false,
-                quota_recovery_handlers,
+                quota_recovery_handlers: Some(quota_recovery::RecoveryHandlers(
+                    quota_recovery_handlers,
+                )),
                 recovery_commit: None,
             },
         }
@@ -873,24 +876,7 @@ pub(crate) async fn inspect_pending_input(
     pending_input_item: &TurnInput,
 ) -> HookRuntimeOutcome {
     let Some(prompt) = routing_prompt_for_pending_input(turn_context, pending_input_item) else {
-        return HookRuntimeOutcome {
-            should_stop: false,
-            additional_contexts: Vec::new(),
-            deferred_context_items: Vec::new(),
-            model: None,
-            model_provider: None,
-            reasoning_effort: None,
-            route_message: None,
-            strip_prompt_prefix_bytes: None,
-            strip_provider_state: false,
-            require_applied_route: false,
-            chatgpt_profile_home: None,
-            reviewer_profile_name: None,
-            reviewer_fallback_profiles: Vec::new(),
-            settings_updated: false,
-            quota_recovery_handlers: Vec::new(),
-            recovery_commit: None,
-        };
+        return HookRuntimeOutcome::default();
     };
     let task_overlap = if matches!(pending_input_item, TurnInput::UserInput { .. }) {
         crate::tools::handlers::task_work_prompt_overlap(sess, turn_context, &prompt).await
@@ -936,11 +922,6 @@ pub(crate) async fn inspect_pending_input(
         prompt,
     };
     let mut outcome = inspect_routing_request(sess, turn_context, request, None).await;
-    turn_context
-        .extension_data
-        .insert(quota_recovery::RecoveryHandlers(
-            outcome.quota_recovery_handlers.clone(),
-        ));
     if let Some(fragment) = task_overlap {
         emit_agentroute_notice(
             sess,

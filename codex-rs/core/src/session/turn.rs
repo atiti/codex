@@ -1481,8 +1481,11 @@ async fn record_inputs_with_hook_outcomes(
             {
                 // The batch has left the queue. Persist its unrelated siblings before failing.
                 input_error.get_or_insert(error);
-            } else if is_user_input {
-                accepted_user_input = true;
+            } else {
+                if let Some(handlers) = hook_outcome.quota_recovery_handlers {
+                    turn_context.extension_data.insert(handlers);
+                }
+                accepted_user_input |= is_user_input;
             }
         }
     }

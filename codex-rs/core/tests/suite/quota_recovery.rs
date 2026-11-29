@@ -1,10 +1,15 @@
 //! Quota recovery stays inside one turn, after committed tool outputs, and is opt-in.
 use anyhow::Result;
+use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
+use codex_core::TurnInputSubmission;
 use codex_features::Feature;
 use codex_model_provider_info::ModelProviderCapabilities;
 use codex_model_provider_info::RemoteCompactionSupport;
 use codex_model_provider_info::built_in_model_providers;
+use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
+use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::user_input::UserInput;
@@ -14,6 +19,7 @@ use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::fs;
@@ -186,6 +192,147 @@ async fn quota_recovery_preserves_tools_and_bounds_routes(
             1
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_ignores_handlers_from_stopped_steer() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("tool-response"),
+                responses::ev_function_call("held-call", "hold", "{}"),
+                responses::ev_completed("tool-response"),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let fallback = responses::mount_sse_once(
+        &destination,
+        responses::sse(vec![
+            responses::ev_response_created("fallback"),
+            responses::ev_assistant_message("answer", "finished"),
+            responses::ev_completed("fallback"),
+        ]),
+    )
+    .await;
+
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.request_max_retries = Some(0);
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_pre_build_hook(|home| {
+            let script_path = home.join("steer_route.py");
+            fs::write(
+                &script_path,
+                r#"import json, sys
+from pathlib import Path
+
+handler = sys.argv[1]
+p = json.load(sys.stdin)
+if p.get("quota_recovery"):
+    with Path(__file__).with_name("recovery-handlers").open("a") as log:
+        log.write(handler + "\n")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+        "model": "gpt-5.5", "modelProvider": "destination-test", "requireAppliedRoute": True}}))
+elif handler == "accepted" and p["prompt"] == "rejected":
+    print(json.dumps({"continue": False, "stopReason": "stop this steer"}))
+elif p["prompt"] == handler:
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "recoverOnQuota": True}}))
+"#,
+            )
+            .expect("write hook fixture");
+            let script_path = script_path.to_string_lossy();
+            let script = shlex::try_quote(&script_path).expect("quote hook fixture path");
+            fs::write(
+                home.join("hooks.json"),
+                json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+                    {"type": "command", "command": format!("python3 {script} accepted")},
+                    {"type": "command", "command": format!("python3 {script} rejected")}
+                ]}]}})
+                .to_string(),
+            )
+            .expect("configure steer hooks");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.disable(Feature::InstantInterrupt);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("enable model switching");
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config
+                .model_providers
+                .insert("destination-test".into(), provider);
+        })
+        .build_with_auto_env(&source)
+        .await?;
+    let thread = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            dynamic_tools: vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "hold".into(),
+                description: "Wait until both steers are queued.".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+                defer_loading: false,
+            })],
+            ..StartThreadOptions::new(test.config.clone())
+        })
+        .await?
+        .thread;
+    let input = |text: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: text.into(),
+            text_elements: Vec::new(),
+        }])
+    };
+    thread.start_or_steer_turn(input("start the turn")).await?;
+    let EventMsg::DynamicToolCallRequest(call) = wait_for_event(&thread, |event| {
+        matches!(event, EventMsg::DynamicToolCallRequest(request) if request.call_id == "held-call")
+    })
+    .await
+    else {
+        unreachable!("expected the held tool call");
+    };
+
+    for prompt in ["accepted", "rejected"] {
+        assert!(matches!(
+            thread.start_or_steer_turn(input(prompt)).await?,
+            TurnInputSubmission::Steered { turn_id, .. } if turn_id == call.turn_id
+        ));
+    }
+    thread
+        .submit(Op::DynamicToolResponse {
+            id: call.call_id,
+            response: DynamicToolResponse {
+                content_items: Vec::new(),
+                success: true,
+            },
+        })
+        .await?;
+    wait_for_successful_turn(&thread).await;
+
+    let steers = fallback
+        .single_request()
+        .message_input_texts("user")
+        .into_iter()
+        .filter(|text| matches!(text.as_str(), "accepted" | "rejected"))
+        .collect::<Vec<_>>();
+    assert_eq!(steers, ["accepted"]);
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("recovery-handlers"))?,
+        "accepted\n"
+    );
     Ok(())
 }
 

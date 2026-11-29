@@ -63,6 +63,17 @@ impl SamplingRequest {
         send: impl Future<Output = Result<OpenedModelResponse>>,
     ) -> Result<SamplingStream> {
         self.attempts += 1;
+        if matches!(self.kind, SamplingKind::ForegroundCompaction)
+            && let Some(target) = step
+                .turn
+                .extension_data
+                .get::<super::quota_recovery::CompactionRecoveryTarget>()
+        {
+            *target
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(model.to_owned());
+        }
         let sampling_turn = match self.kind {
             SamplingKind::Sampling => Some(Arc::clone(&step.turn)),
             SamplingKind::ForegroundCompaction | SamplingKind::BackgroundCompaction => None,

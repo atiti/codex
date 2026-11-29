@@ -7,6 +7,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+#[path = "turn_compaction_recovery.rs"]
+mod compaction_recovery;
+use compaction_recovery::run_auto_compact;
+
 use crate::client::ModelClientSession;
 use crate::client::SamplingOptions;
 use crate::client_common::Prompt;
@@ -2134,7 +2138,7 @@ async fn maybe_run_previous_model_inline_compact(
     skip_all,
     fields(reason = ?reason, phase = ?phase)
 )]
-async fn run_auto_compact(
+async fn run_auto_compact_once(
     sess: &Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
@@ -2142,6 +2146,7 @@ async fn run_auto_compact(
     reason: CompactionReason,
     phase: CompactionPhase,
     candidate: Option<Box<BackgroundCompactionCandidate>>,
+    attempt: crate::compact::CompactionAttempt,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
     if !sess.inline_compaction_allowed(turn_context)? {
@@ -2228,6 +2233,7 @@ async fn run_auto_compact(
                 phase,
                 candidate,
                 fallback,
+                attempt,
             )
             .await?;
             if has_candidate && installed {
@@ -2253,6 +2259,7 @@ async fn run_auto_compact(
                 world_state,
                 reason,
                 phase,
+                attempt,
             )
             .await
         }

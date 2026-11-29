@@ -318,6 +318,7 @@ impl StepContext {
                 turn.use_model_token_budget_defaults,
                 settings.model_info.as_ref(),
             ),
+            admitted_settings: turn.next_step_settings.load_full(),
             settings: Arc::new(settings),
             session_telemetry: turn.session_telemetry.clone(),
             realtime: RealtimeConversationSnapshot {
@@ -12375,6 +12376,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
         CompactionPhase::PreTurn,
         /*candidate*/ None,
         crate::compact_remote_v2::CompactionFallback::Foreground,
+        crate::compact::CompactionAttempt::Initial,
     )
     .await
     .expect("compaction succeeds");

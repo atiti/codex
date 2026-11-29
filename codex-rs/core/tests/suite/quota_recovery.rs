@@ -581,17 +581,33 @@ async fn quota_recovery_mid_compaction_cancellation_preserves_completed_effect()
         })
         .build_with_auto_env(&source)
         .await?;
+    let (sandbox_policy, permission_profile) =
+        core_test_support::test_codex::turn_permission_fields(
+            codex_protocol::models::PermissionProfile::Disabled,
+            test.config.cwd.as_path(),
+        );
     test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "Perform the effect once".into(),
-            text_elements: Vec::new(),
-        }]))
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Perform the effect once".into(),
+                text_elements: Vec::new(),
+            }])
+            .with_thread_settings(
+                codex_protocol::protocol::ThreadSettingsOverrides {
+                    approval_policy: Some(codex_protocol::protocol::AskForApproval::Never),
+                    sandbox_policy: Some(sandbox_policy),
+                    permission_profile,
+                    ..Default::default()
+                },
+            ),
+        )
         .await?;
     fs_wait::wait_for_path_exists(
         test.codex_home_path().join("recovery-started"),
         std::time::Duration::from_secs(10),
     )
     .await?;
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
     test.codex.submit(Op::Interrupt).await?;
     let aborted = wait_for_event(&test.codex, |event| {
         assert!(

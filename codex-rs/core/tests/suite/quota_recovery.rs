@@ -95,6 +95,7 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model() -> Resu
         .with_model("gpt-5.4")
         .with_model_info_override("gpt-5.4", |info| info.comp_hash = Some("previous".into()))
         .with_model_info_override("gpt-5.2", |info| info.comp_hash = Some("current".into()))
+        .with_model("gpt-5.4")
         .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
         .with_config(move |config| {
             trust_discovered_hooks(config);

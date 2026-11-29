@@ -1173,6 +1173,19 @@ pub(crate) async fn run_turn(
                     ControlFlow::Continue(e) => e,
                 };
                 info!("Turn error: {e:#}");
+                if turn_context
+                    .config
+                    .features
+                    .enabled(Feature::AgentRouteQuotaContinuation)
+                {
+                    crate::quota_recovery::persist(
+                        &turn_context.config.codex_home,
+                        sess.thread_id(),
+                        &turn_context.sub_id,
+                        &e,
+                    )
+                    .await;
+                }
                 if matches!(
                     e.details(),
                     CodexErrorDetails::MisalignmentPolicyViolation { .. }

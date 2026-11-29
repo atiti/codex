@@ -882,6 +882,9 @@ pub(crate) async fn inspect_pending_input(
             settings_updated: false,
         };
     };
+    let destination = quota_continuation
+        .then(|| crate::quota_recovery::Destination::from_prompt(&prompt))
+        .flatten();
     let task_overlap = if matches!(pending_input_item, TurnInput::UserInput { .. }) {
         crate::tools::handlers::task_work_prompt_overlap(sess, turn_context, &prompt).await
     } else {
@@ -983,7 +986,9 @@ pub(crate) async fn inspect_pending_input(
             });
     }
     if quota_continuation
-        && (!outcome.require_applied_route || outcome.chatgpt_profile_home.is_none())
+        && (!outcome.require_applied_route
+            || outcome.chatgpt_profile_home.is_none()
+            || destination.is_none())
     {
         outcome.should_stop = true;
     }
@@ -1027,6 +1032,9 @@ pub(crate) async fn inspect_pending_input(
             .await
         {
             TurnSettingsUpdateOutcome::Applied => {
+                if let Some(destination) = destination {
+                    turn_context.extension_data.insert(destination);
+                }
                 outcome.settings_updated = true;
                 if let Some(message) = route_notice {
                     // Keep routing notices out of the warning channel. The TUI renders this

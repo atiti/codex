@@ -775,6 +775,10 @@ impl Session {
         context_window_id: ContextWindowId,
     ) -> CodexResponsesMetadata {
         CodexResponsesMetadata {
+            quota_destination: turn_context
+                .extension_data
+                .get::<crate::quota_recovery::Destination>()
+                .map(|destination| destination.0.clone()),
             history_initialization: Some(self.history_initialization),
             window_number: Some(window_number),
             context_window_id: Some(context_window_id),

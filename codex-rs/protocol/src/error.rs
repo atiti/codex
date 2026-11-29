@@ -541,6 +541,9 @@ impl CodexErr {
             | CodexErrorDetails::WorkspaceAccessDenied(_)
             | CodexErrorDetails::AccessProgramNotEnabled(_)
             | CodexErrorDetails::MisalignmentPolicyViolation { .. } => RetryPolicy::Never,
+            CodexErrorDetails::RetryLimit(error) if error.deployment_throttled => {
+                RetryPolicy::Backoff
+            }
             CodexErrorDetails::ServerOverloaded
             | CodexErrorDetails::PolicyCapacityUnavailable
             | CodexErrorDetails::RetryLimit(_) => RetryPolicy::ServerDirected,
@@ -857,6 +860,8 @@ fn truncate_text(content: &str, policy: TruncationPolicy) -> String {
 pub struct RetryLimitReachedError {
     pub status: StatusCode,
     pub request_id: Option<String>,
+    /// The HTTP response identified a temporary request or token rate limit.
+    pub deployment_throttled: bool,
 }
 
 impl std::fmt::Display for RetryLimitReachedError {

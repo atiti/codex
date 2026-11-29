@@ -39,6 +39,18 @@ pub(super) fn parse_error_event(
     let error = error?;
     let code = error.get("code")?.as_str()?;
     match code {
+        "rate_limit_exceeded" | "slow_down" => {
+            let details = serde_json::from_value::<Error>(error.clone()).ok()?;
+            let retry_after = retry_after_header(error.get("headers"))
+                .into_iter()
+                .chain(retry_after_header(headers))
+                .max_by_key(|advice| advice.deadline())
+                .or_else(|| try_parse_retry_delay(&details).and_then(RetryAfter::from_delay));
+            Some(ApiError::RateLimitExceeded {
+                message: details.message.unwrap_or_default(),
+                retry_after,
+            })
+        }
         "policy_capacity_unavailable" | "server_is_overloaded" => {
             let retry_after =
                 retry_after_header(error.get("headers")).or_else(|| retry_after_header(headers));
@@ -52,9 +64,16 @@ pub(super) fn parse_error_event(
     }
 }
 
-pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
+pub(super) fn parse_failed_response(response: Option<Value>, headers: Option<&Value>) -> ApiError {
     let error = response.as_ref().and_then(|response| response.get("error"));
-    let retry_after_header = retry_after_header(error.and_then(|error| error.get("headers")));
+    let retry_after_header = [
+        error.and_then(|error| error.get("headers")),
+        response.as_ref().and_then(|r| r.get("headers")),
+        headers,
+    ]
+    .into_iter()
+    .filter_map(retry_after_header)
+    .max_by_key(|advice| advice.deadline());
     if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
         return error;
     }

@@ -459,7 +459,7 @@ struct WebsocketSession {
     continuation_reset_reason: Option<&'static str>,
 }
 
-/// Remove provider-owned state at the final shared request boundary.
+/// Adapt response items at the final shared request boundary.
 ///
 /// Every Responses caller passes through this path, including ordinary turns,
 /// reviews, compaction, and retries. Keeping this normalization here prevents
@@ -470,6 +470,25 @@ pub(crate) fn normalize_response_items_for_provider(
     foreign_provider_state_ids: &HashSet<ResponseItemId>,
     strip_unattributed_provider_state: bool,
 ) {
+    // Codex can retain harness context as assistant input text. Azure requires
+    // output text for that role. Change only the request copy.
+    if codex_api::is_azure_responses_provider(&provider.name, provider.base_url.as_deref()) {
+        for item in input.iter_mut() {
+            if let ResponseItem::Message { role, content, .. } = item
+                && role == "assistant"
+            {
+                for part in content {
+                    if let ContentItem::InputText { text } = part {
+                        *part = ContentItem::OutputText {
+                            text: std::mem::take(text),
+                            annotations: None,
+                            logprobs: None,
+                        };
+                    }
+                }
+            }
+        }
+    }
     if !foreign_provider_state_ids.is_empty() || strip_unattributed_provider_state {
         input.retain(|item| {
             let foreign = item

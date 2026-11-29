@@ -275,7 +275,20 @@ pub(crate) async fn run_turn(
         .await;
         return Ok(None);
     }
-    let mut hook_outcomes = inspect_input_hooks(&sess, &turn_context, &input).await;
+    let quota_continuation = turn_context
+        .turn_metadata_state
+        .current_turn_trigger()
+        .is_some_and(|trigger| trigger.starts_with("agentroute_quota_continue:"));
+    let mut hook_outcomes =
+        inspect_input_hooks(&sess, &turn_context, &input, quota_continuation).await;
+    if quota_continuation
+        && (!hook_outcomes.iter().any(|outcome| outcome.settings_updated)
+            || hook_outcomes.iter().any(|outcome| outcome.should_stop))
+    {
+        return Err(CodexErr::InvalidRequest(
+            "quota continuation did not apply a replacement route".to_string(),
+        ));
+    }
     let strip_provider_state = refresh_client_session_after_hooks(
         &sess,
         &turn_context,
@@ -642,7 +655,8 @@ pub(crate) async fn run_turn(
             Vec::new()
         };
 
-        let pending_hook_outcomes = inspect_input_hooks(&sess, &turn_context, &pending_input).await;
+        let pending_hook_outcomes =
+            inspect_input_hooks(&sess, &turn_context, &pending_input, false).await;
         if !pending_input.is_empty() {
             refresh_client_session_after_hooks(
                 &sess,
@@ -1281,7 +1295,7 @@ pub(crate) async fn run_hooks_and_record_inputs(
     input: &[TurnInput],
     persist_context: PersistContext,
 ) -> CodexResult<bool> {
-    let hook_outcomes = inspect_input_hooks(sess, turn_context, input).await;
+    let hook_outcomes = inspect_input_hooks(sess, turn_context, input, false).await;
     record_inputs_with_hook_outcomes(
         sess,
         turn_context,
@@ -1353,10 +1367,12 @@ async fn inspect_input_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
+    quota_continuation: bool,
 ) -> Vec<HookRuntimeOutcome> {
     let mut outcomes = Vec::with_capacity(input.len());
     for input_item in input {
-        outcomes.push(inspect_pending_input(sess, turn_context, input_item).await);
+        outcomes
+            .push(inspect_pending_input(sess, turn_context, input_item, quota_continuation).await);
     }
     outcomes
 }

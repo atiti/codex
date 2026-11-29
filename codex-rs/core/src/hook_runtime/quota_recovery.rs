@@ -24,13 +24,23 @@ pub(crate) struct RecoveryTarget {
 pub(crate) fn request_owner(
     provider: &codex_model_provider::SharedModelProvider,
 ) -> Option<codex_login::AuthOwner> {
+    actual_request_owner(
+        provider,
+        codex_model_provider::request_auth_owner(provider.as_ref()),
+    )
+}
+
+pub(crate) fn actual_request_owner(
+    provider: &codex_model_provider::SharedModelProvider,
+    owner: Option<codex_login::AuthOwner>,
+) -> Option<codex_login::AuthOwner> {
     if provider.runtime_auth().is_none()
         && (provider.info().env_key.is_some()
             || provider.info().experimental_bearer_token.is_some())
     {
         None
     } else {
-        codex_model_provider::request_auth_owner(provider.as_ref())
+        owner
     }
 }
 
@@ -52,10 +62,12 @@ pub(crate) struct RecoveryCommit {
 impl RecoveryCommit {
     pub(crate) fn bind(
         &self,
-        turn: &TurnContext,
+        step: &crate::session::step_context::StepContext,
         client: &mut crate::client::ModelClientSession,
     ) -> codex_protocol::error::Result<()> {
-        if !turn.has_current_settings(&self.settings)
+        let turn = &step.turn;
+        if !Arc::ptr_eq(&self.settings, &step.admitted_settings)
+            || !turn.has_current_settings(&self.settings)
             || !Arc::ptr_eq(&self.provider, &turn.model_provider())
             || !Arc::ptr_eq(&self.provider, &client.provider())
             || self

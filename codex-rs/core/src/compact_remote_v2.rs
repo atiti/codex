@@ -330,6 +330,7 @@ async fn run_remote_compaction_request_v2(
                 &foreign_provider_state_ids,
                 /*strip_unattributed_provider_state*/ false,
                 auth_owner.clone(),
+                /*dispatched_owner*/ None,
                 /*event_sender*/ None,
                 prompt,
                 &settings.model_info,

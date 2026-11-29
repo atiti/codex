@@ -46,28 +46,39 @@ impl ModelRequestContributor for BudgetGate {
 enum RecoveryScenario {
     OwnerChanged,
     OrdinaryOwnerChanged,
+    OrdinaryOwnerChangedQuota,
+    StaticBearerQuota,
     SameOwner,
 }
 
 #[test_case::test_case(RecoveryScenario::OwnerChanged; "recovery rejects changed owner")]
 #[test_case::test_case(RecoveryScenario::OrdinaryOwnerChanged; "ordinary request reprepares")]
+#[test_case::test_case(RecoveryScenario::OrdinaryOwnerChangedQuota; "quota is attributed to dispatched owner")]
+#[test_case::test_case(RecoveryScenario::StaticBearerQuota; "static bearer is independent of ambient owner")]
 #[test_case::test_case(RecoveryScenario::SameOwner; "successful recovery consumes guard")]
 #[tokio::test]
 async fn quota_recovery_owner_is_checked_after_http_budget_check(
     scenario: RecoveryScenario,
 ) -> anyhow::Result<()> {
     let aborted = scenario == RecoveryScenario::OwnerChanged;
+    let static_bearer = scenario == RecoveryScenario::StaticBearerQuota;
+    let quota = scenario == RecoveryScenario::OrdinaryOwnerChangedQuota || static_bearer;
     let server = MockServer::start().await;
+    let response = if quota {
+        ResponseTemplate::new(/*status*/ 429).set_body_json(serde_json::json!({
+            "error": {"type": "usage_limit_reached", "resets_at": 1800000000}
+        }))
+    } else {
+        ResponseTemplate::new(/*status*/ 200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(concat!(
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"recovery\"}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"recovery\"}}\n\n",
+            ))
+    };
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .respond_with(
-            ResponseTemplate::new(/*status*/ 200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(concat!(
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"recovery\"}}\n\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"recovery\"}}\n\n",
-                )),
-        )
+        .respond_with(response)
         .expect(u64::from(!aborted))
         .mount(&server)
         .await;
@@ -81,6 +92,9 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
     provider.supports_websockets = false;
     provider.request_max_retries = Some(0);
+    if static_bearer {
+        provider.experimental_bearer_token = Some("static-bearer".into());
+    }
     let mut client = test_model_client(SessionSource::Cli);
     Arc::get_mut(&mut client.state)
         .expect("unique client state")
@@ -96,7 +110,12 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         TestCodexResponsesRequestKind::Turn,
     );
     let mut session = client.new_session();
-    if scenario != RecoveryScenario::OrdinaryOwnerChanged {
+    if !matches!(
+        scenario,
+        RecoveryScenario::OrdinaryOwnerChanged
+            | RecoveryScenario::OrdinaryOwnerChangedQuota
+            | RecoveryScenario::StaticBearerQuota
+    ) {
         session.bind_quota_recovery_owner(Some(admitted_owner.clone()));
     }
     let prompt = Arc::new(Prompt::default());
@@ -138,12 +157,26 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
         })
         .await?
     };
-    if aborted {
+    if aborted || quota {
         let error = match result {
             Err(error) => error,
-            Ok(_) => panic!("quota recovery must not use the replacement account"),
+            Ok(_) => panic!("expected the request to fail"),
         };
-        assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
+        if aborted {
+            assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
+        } else {
+            assert!(crate::hook_runtime::quota_recovery::is_quota(&error));
+            let dispatched = session
+                .dispatched_request()
+                .expect("request was sent")
+                .auth_owner;
+            if static_bearer {
+                assert_eq!(dispatched, None);
+            } else {
+                assert_eq!(dispatched, Some(manager.auth_owner()));
+                assert_ne!(dispatched, Some(admitted_owner));
+            }
+        }
     } else {
         let mut stream = result?.into_raw_stream()?;
         let mut completed = false;
@@ -158,7 +191,14 @@ async fn quota_recovery_owner_is_checked_after_http_budget_check(
     if let Some(request) = requests.first() {
         assert_eq!(
             request.headers["authorization"].to_str()?,
-            format!("Bearer {expected_token}"),
+            format!(
+                "Bearer {}",
+                if static_bearer {
+                    "static-bearer"
+                } else {
+                    expected_token
+                }
+            ),
         );
     }
     assert_eq!(

@@ -105,6 +105,7 @@ pub(crate) struct HookRuntimeOutcome {
     pub reviewer_fallback_profiles: Vec<codex_hooks::ReviewerFallbackProfile>,
     pub settings_updated: bool,
     pub quota_recovery_handlers: Vec<codex_hooks::QuotaRecoveryHandler>,
+    pub recovery_commit: Option<quota_recovery::RecoveryCommit>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +153,7 @@ impl From<SessionStartOutcome> for ContextInjectingHookOutcome {
                 reviewer_fallback_profiles: Vec::new(),
                 settings_updated: false,
                 quota_recovery_handlers: Vec::new(),
+                recovery_commit: None,
             },
         }
     }
@@ -194,6 +196,7 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
                 reviewer_fallback_profiles,
                 settings_updated: false,
                 quota_recovery_handlers,
+                recovery_commit: None,
             },
         }
     }
@@ -886,6 +889,7 @@ pub(crate) async fn inspect_pending_input(
             reviewer_fallback_profiles: Vec::new(),
             settings_updated: false,
             quota_recovery_handlers: Vec::new(),
+            recovery_commit: None,
         };
     };
     let task_overlap = if matches!(pending_input_item, TurnInput::UserInput { .. }) {

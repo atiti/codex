@@ -802,6 +802,10 @@ pub(crate) async fn run_turn(
                 &mut client_session,
             )
             .await;
+            let Some(committed) = outcome.recovery_commit.as_ref() else {
+                return Err(CodexErr::TurnAborted);
+            };
+            committed.bind(&turn_context, &mut client_session)?;
             record_additional_contexts(&sess, &turn_context, outcome.additional_contexts).await;
             // Sampling has drained and recorded every completed tool before returning the error.
             // Continue from that history without recording or submitting another user input.

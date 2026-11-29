@@ -38,6 +38,49 @@ impl RecoveryTarget {
     }
 }
 
+/// Resolve the identity used by this provider, never an unrelated ambient login.
+/// A static bearer token does not have a ChatGPT account owner.
+pub(crate) async fn request_identity(
+    provider: &codex_model_provider::SharedModelProvider,
+) -> Result<(Option<String>, Option<codex_login::AuthOwner>), String> {
+    if provider.runtime_auth().is_some()
+        || provider.info().env_key.is_some()
+        || provider.info().experimental_bearer_token.is_some()
+    {
+        let resolved = provider
+            .request_auth(None)
+            .await
+            .map_err(|_| "quota recovery request authentication is unavailable".to_string())?;
+        if provider.runtime_auth().is_some() {
+            let runtime = resolved
+                .runtime
+                .ok_or_else(|| "quota recovery runtime owner is unavailable".to_string())?;
+            return Ok((
+                runtime.auth().get_account_id(),
+                Some(runtime.auth_owner().clone()),
+            ));
+        }
+        return Ok((
+            resolved.credential.and_then(|auth| auth.get_account_id()),
+            None,
+        ));
+    }
+    let auth = provider.auth().await;
+    let owner =
+        if let (Some(manager), Some(auth)) = (provider.auth_manager(), auth.as_ref()) {
+            Some(manager.auth_owner_for(auth).ok_or_else(|| {
+                "quota recovery account changed during authentication".to_string()
+            })?)
+        } else {
+            codex_model_provider::request_auth_owner(provider.as_ref())
+        };
+    Ok((auth.and_then(|auth| auth.get_account_id()), owner))
+}
+
+#[cfg(test)]
+#[path = "quota_recovery_tests.rs"]
+mod tests;
+
 pub(crate) struct RecoveryHandlers(pub Vec<codex_hooks::QuotaRecoveryHandler>);
 
 /// Captures the actual request when a previous-model compactor falls back internally.
@@ -79,30 +122,16 @@ impl QuotaRecovery {
             ).await;
             return None;
         }
-        let failed_account = if target.provider.runtime_auth().is_some() {
-            let resolved = target
-                .provider
-                .request_auth(None)
-                .or_cancel(cancellation)
-                .await
-                .ok()?
-                .ok()?;
-            let runtime = resolved.runtime?;
-            if Some(runtime.auth_owner()) != target.auth_owner.as_ref()
-                || !runtime.auth_owner().is_current()
-            {
-                return None;
-            }
-            runtime.auth().get_account_id()
-        } else {
-            target
-                .provider
-                .auth()
-                .or_cancel(cancellation)
-                .await
-                .ok()?
-                .and_then(|auth| auth.get_account_id())
-        };
+        let (failed_account, owner) = request_identity(&target.provider)
+            .or_cancel(cancellation)
+            .await
+            .ok()?
+            .ok()?;
+        if owner.as_ref().is_some_and(|owner| !owner.is_current())
+            || (owner.is_some() && owner != target.auth_owner)
+        {
+            return None;
+        }
         if cancellation.is_cancelled() || !target.still_current(turn) {
             return None;
         }

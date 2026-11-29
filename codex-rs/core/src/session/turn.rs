@@ -735,7 +735,7 @@ pub(crate) async fn run_turn(
         let sampled_route = crate::hook_runtime::quota_recovery::RecoveryTarget {
             settings: Arc::clone(&step_context.admitted_settings),
             sampled_model: step_context.settings.model_info.slug.clone(),
-            auth_owner: codex_model_provider::request_auth_owner(sampled_provider.as_ref()),
+            auth_owner: crate::hook_runtime::quota_recovery::request_owner(&sampled_provider),
             provider: sampled_provider,
         };
         let sampling_request_result: CodexResult<_> = async {

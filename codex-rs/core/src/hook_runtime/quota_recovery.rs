@@ -20,6 +20,19 @@ pub(crate) struct RecoveryTarget {
     pub auth_owner: Option<codex_login::AuthOwner>,
 }
 
+pub(crate) fn request_owner(
+    provider: &codex_model_provider::SharedModelProvider,
+) -> Option<codex_login::AuthOwner> {
+    if provider.runtime_auth().is_none()
+        && (provider.info().env_key.is_some()
+            || provider.info().experimental_bearer_token.is_some())
+    {
+        None
+    } else {
+        codex_model_provider::request_auth_owner(provider.as_ref())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RecoveryAdmission {
     pub target: RecoveryTarget,

@@ -292,7 +292,7 @@ async fn run_compact_task_inner(
         && !matches!(err.details(), CodexErrorDetails::Interrupted)
         && !crate::tasks::ends_turn_as_interrupted(err)
         && !(matches!(trigger, CompactionTrigger::Auto)
-            && crate::hook_runtime::quota_recovery::is_quota(err))
+            && crate::hook_runtime::quota_recovery::recovery_cause(err).is_some())
     {
         sess.track_turn_codex_error(turn_context.as_ref(), err);
         // Pre-turn failures are reported after preserving the incoming prompt.

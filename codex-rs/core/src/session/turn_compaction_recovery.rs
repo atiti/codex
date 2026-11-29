@@ -3,7 +3,7 @@ use super::*;
 use crate::compact::CompactionAttempt;
 use crate::hook_runtime::quota_recovery::QuotaRecovery;
 use crate::hook_runtime::quota_recovery::RecoveryTarget;
-use crate::hook_runtime::quota_recovery::is_quota;
+use crate::hook_runtime::quota_recovery::recovery_cause;
 
 #[allow(clippy::too_many_arguments)]
 #[expect(
@@ -43,9 +43,9 @@ pub(super) async fn run_auto_compact(
         let Err(error) = &result else {
             return result;
         };
-        if !is_quota(error) {
+        let Some(cause) = recovery_cause(error) else {
             return result;
-        }
+        };
         if let Some(dispatched) = client_session.dispatched_request() {
             // The compactor can use a previous model. Guard against changes to
             // the real active turn, while charging the model actually sampled.
@@ -59,7 +59,7 @@ pub(super) async fn run_auto_compact(
             if let Some(outcome) = recovery
                 .lock()
                 .await
-                .recover(sess, &turn, target, &cancellation)
+                .recover(sess, &turn, target, cause, &cancellation)
                 .await
             {
                 if cancellation.is_cancelled() {

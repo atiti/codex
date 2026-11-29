@@ -290,7 +290,7 @@ async fn run_remote_compact_task_inner(
             if crate::tasks::ends_turn_as_interrupted(&err)
                 || matches!(phase, CompactionPhase::PostTurn)
                 || (matches!(trigger, CompactionTrigger::Auto)
-                    && crate::hook_runtime::quota_recovery::is_quota(&err)) =>
+                    && crate::hook_runtime::quota_recovery::recovery_cause(&err).is_some()) =>
         {
             Err(err)
         }

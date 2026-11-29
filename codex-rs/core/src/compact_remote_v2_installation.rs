@@ -6,7 +6,7 @@ use super::*;
 use crate::compact::build_compaction_replacement_history;
 use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::updates::merge_world_state_updates;
-use crate::hook_runtime::quota_recovery::is_quota;
+use crate::hook_runtime::quota_recovery::recovery_cause;
 use crate::hook_runtime::quota_recovery::recovery_handlers;
 use crate::session::CompactedHistoryInstallation;
 use crate::session::PrefixCompactionInstallation;
@@ -137,7 +137,7 @@ async fn build_and_install_compaction(
             && recovery_handlers(&replacement_step_context.turn).is_some();
         let can_recover_quota = |error: &CodexErr, client: Option<&ModelClientSession>| {
             has_quota_recovery
-                && is_quota(error)
+                && recovery_cause(error).is_some()
                 && client
                     .and_then(ModelClientSession::dispatched_request)
                     .is_some()

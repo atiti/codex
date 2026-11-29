@@ -158,14 +158,13 @@ async fn build_and_install_compaction(
         let (attempt, compaction_turn_context) = match attempt {
             Ok(attempt) => (attempt, turn_context),
             Err(error) => {
-                // Keep the failure paired with its dispatch for same-turn quota recovery.
-                if can_recover_quota(&error, client_session.as_deref()) {
-                    return Err(error);
-                }
                 let fallback_turn_context = &replacement_step_context.turn;
                 if !should_retry_with_current_model(&error, turn_context, fallback_turn_context) {
                     return Err(error);
                 }
+                let previous_dispatch = client_session
+                    .as_deref()
+                    .and_then(ModelClientSession::dispatched_request);
                 if let Some(client_session) = client_session.as_deref() {
                     client_session.clear_dispatched_request();
                 }
@@ -201,13 +200,19 @@ async fn build_and_install_compaction(
                     Err(fallback_error)
                         if crate::responses_retry::is_terminal_sampling_outcome(
                             &fallback_error,
-                        ) || can_recover_quota(&fallback_error, client_session.as_deref()) =>
+                        ) || (has_quota_recovery
+                            && matches!(
+                                fallback_error.details(),
+                                CodexErrorDetails::TurnAborted
+                            ))
+                            || can_recover_quota(&fallback_error, client_session.as_deref()) =>
                     {
                         return Err(fallback_error);
                     }
                     Err(_) => {
+                        // This branch returns the previous model's error.
                         if let Some(client_session) = client_session.as_deref() {
-                            client_session.clear_dispatched_request();
+                            client_session.set_dispatched_request(previous_dispatch);
                         }
                         return Err(error);
                     }

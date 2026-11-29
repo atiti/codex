@@ -140,10 +140,6 @@ pub(crate) fn recovery_handlers(turn: &TurnContext) -> Option<Arc<RecoveryHandle
     .filter(|handlers| !handlers.0.is_empty())
 }
 
-/// Captures the actual request when a previous-model compactor falls back internally.
-#[derive(Default)]
-pub(crate) struct CompactionRecoveryTarget(pub std::sync::Mutex<Option<String>>);
-
 pub(crate) fn is_quota(error: &codex_protocol::error::CodexErr) -> bool {
     matches!(
         error.details(),

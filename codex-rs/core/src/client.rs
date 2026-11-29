@@ -2119,10 +2119,14 @@ impl ModelClientSession {
     }
 
     pub(crate) fn clear_dispatched_request(&self) {
+        self.set_dispatched_request(/*request*/ None);
+    }
+
+    pub(crate) fn set_dispatched_request(&self, request: Option<DispatchedRequest>) {
         *self
             .dispatched_request
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = request;
     }
 
     pub(crate) fn provider(&self) -> SharedModelProvider {
@@ -2196,7 +2200,10 @@ impl ModelClientSession {
             .new_session_for_provider(Arc::clone(&self.client.state.provider));
         session.turn_state = Arc::clone(&self.turn_state);
         session.observed_image_limit = self.observed_image_limit;
-        session.quota_recovery_owner = self.quota_recovery_owner.clone();
+        session.quota_recovery_owner = self
+            .dispatched_request()
+            .and_then(|request| request.auth_owner)
+            .or_else(|| self.quota_recovery_owner.clone());
         session.dispatched_request = Arc::clone(&self.dispatched_request);
         session
     }

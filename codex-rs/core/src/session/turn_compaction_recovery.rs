@@ -1,7 +1,6 @@
 //! Retry a foreground checkpoint inside its turn, without replaying tools or pre-compact hooks.
 use super::*;
 use crate::compact::CompactionAttempt;
-use crate::hook_runtime::quota_recovery::CompactionRecoveryTarget;
 use crate::hook_runtime::quota_recovery::QuotaRecovery;
 use crate::hook_runtime::quota_recovery::RecoveryTarget;
 use crate::hook_runtime::quota_recovery::is_quota;
@@ -25,18 +24,11 @@ pub(super) async fn run_auto_compact(
     let recovery = turn
         .extension_data
         .get_or_init(|| tokio::sync::Mutex::new(QuotaRecovery::default()));
-    let sampled = turn
-        .extension_data
-        .get_or_init(CompactionRecoveryTarget::default);
     let mut attempt = CompactionAttempt::Initial;
     loop {
         let admitted_settings = Arc::clone(&replacement_step_context.admitted_settings);
         let provider = client_session.provider();
         client_session.clear_dispatched_request();
-        *sampled
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let result = run_auto_compact_once(
             sess,
             Arc::clone(&step_context),
@@ -54,23 +46,14 @@ pub(super) async fn run_auto_compact(
         if !is_quota(error) {
             return result;
         }
-        let target = sampled
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let (Some(sampled_model), Some(dispatched)) =
-            (target, client_session.dispatched_request())
-        {
+        if let Some(dispatched) = client_session.dispatched_request() {
             // The compactor can use a previous model. Guard against changes to
             // the real active turn, while charging the model actually sampled.
             let target = RecoveryTarget {
                 settings: admitted_settings,
-                sampled_model,
-                auth_owner: crate::hook_runtime::quota_recovery::actual_request_owner(
-                    &provider,
-                    dispatched.auth_owner,
-                ),
+                sampled_model: dispatched.model,
+                account_id: dispatched.account_id,
+                auth_owner: dispatched.auth_owner,
                 provider,
             };
             if let Some(outcome) = recovery

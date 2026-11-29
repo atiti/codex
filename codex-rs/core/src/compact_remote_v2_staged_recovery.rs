@@ -155,6 +155,11 @@ pub(super) async fn recover_oversized_history(
             .await
             {
                 Ok(output) => {
+                    // A local size check can start staging before any request was sent.
+                    // Keep its first successful checkpoint on the credential that made it.
+                    if let Some(dispatch) = recovery_client.dispatched_request() {
+                        recovery_client.bind_quota_recovery_owner(dispatch.auth_owner);
+                    }
                     if let Some(usage) = output.token_usage.as_ref() {
                         sess.record_token_usage_info(
                             &step_context.turn,

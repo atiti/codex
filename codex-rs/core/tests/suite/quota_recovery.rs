@@ -150,13 +150,15 @@ if p.get("prompt") == "stop":
 #[derive(Clone, Copy)]
 enum CompactorQuota {
     LocalPreviousModel,
-    RemotePreviousModel,
-    RemoteCurrentModel,
+    RemotePreviousQuotaFallbackSucceeds,
+    RemotePreviousQuotaFallbackFails,
+    RemoteCurrentQuota,
 }
 
 #[test_case::test_case(CompactorQuota::LocalPreviousModel; "local previous model reaches quota")]
-#[test_case::test_case(CompactorQuota::RemotePreviousModel; "remote previous model reaches quota before current model retry")]
-#[test_case::test_case(CompactorQuota::RemoteCurrentModel; "remote current model reaches quota after previous model fails")]
+#[test_case::test_case(CompactorQuota::RemotePreviousQuotaFallbackSucceeds; "remote previous quota preserves successful current model retry")]
+#[test_case::test_case(CompactorQuota::RemotePreviousQuotaFallbackFails; "remote previous quota survives ordinary current model failure")]
+#[test_case::test_case(CompactorQuota::RemoteCurrentQuota; "remote current model quota after previous model fails")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_recovery_previous_compactor_reports_active_policy_model(
     quota: CompactorQuota,
@@ -171,44 +173,69 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model(
         responses::ev_completed_with_tokens("before", 500),
     ]))];
     let mut expected_source_models = vec![previous_model, previous_model];
-    let exhausted_model = if matches!(quota, CompactorQuota::RemoteCurrentModel) {
-        source_responses.push(ResponseTemplate::new(/*status*/ 404).set_body_json(json!({
-            "error": {
-                "type": "invalid_request_error",
-                "param": "model",
-                "message": "Previous model no longer available"
-            }
-        })));
-        expected_source_models.push(current_model);
-        current_model
-    } else {
-        previous_model
+    let ordinary_error = || {
+        ResponseTemplate::new(/*status*/ 404).set_body_json(json!({
+            "error": {"type": "invalid_request_error", "param": "model", "message": "Model unavailable"}
+        }))
     };
-    source_responses.push(denial());
+    let exhausted_model = match quota {
+        CompactorQuota::LocalPreviousModel => {
+            source_responses.push(denial());
+            Some(previous_model)
+        }
+        CompactorQuota::RemotePreviousQuotaFallbackSucceeds => {
+            source_responses.extend([
+                denial(),
+                responses::sse_response(responses::sse(vec![
+                    json!({"type": "response.output_item.done", "item": {"type": "compaction", "encrypted_content": "saved-progress"}}),
+                    responses::ev_completed_with_tokens("compact", 100),
+                ])),
+                responses::sse_response(responses::sse_completed("finished")),
+            ]);
+            expected_source_models.extend([current_model, current_model]);
+            None
+        }
+        CompactorQuota::RemotePreviousQuotaFallbackFails => {
+            source_responses.extend([denial(), ordinary_error()]);
+            expected_source_models.push(current_model);
+            Some(previous_model)
+        }
+        CompactorQuota::RemoteCurrentQuota => {
+            source_responses.extend([ordinary_error(), denial()]);
+            expected_source_models.push(current_model);
+            Some(current_model)
+        }
+    };
     let initial = responses::mount_response_sequence(&source, source_responses).await;
-    let fallback = responses::mount_response_sequence(
-        &destination,
-        vec![
-            responses::sse_response(responses::sse(vec![
-                responses::ev_assistant_message("summary", "saved progress summarized"),
-                responses::ev_completed_with_tokens("compact", 100),
-            ])),
-            responses::sse_response(responses::sse_completed("finished")),
-        ],
-    )
-    .await;
+    let fallback = if exhausted_model.is_some() {
+        Some(
+            responses::mount_response_sequence(
+                &destination,
+                vec![
+                    responses::sse_response(responses::sse(vec![
+                        responses::ev_assistant_message("summary", "saved progress summarized"),
+                        responses::ev_completed_with_tokens("compact", 100),
+                    ])),
+                    responses::sse_response(responses::sse_completed("finished")),
+                ],
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
     provider.base_url = Some(format!("{}/v1", destination.uri()));
     provider.supports_websockets = false;
     let remote = !matches!(quota, CompactorQuota::LocalPreviousModel);
     let test = test_codex()
-        .with_model(previous_model)
         .with_model_info_override(previous_model, |info| {
             info.comp_hash = Some("previous".into())
         })
         .with_model_info_override(current_model, |info| {
             info.comp_hash = Some("current".into())
         })
+        .with_model(previous_model)
         .with_pre_build_hook(|home| install_hooks(home, /*opt_in*/ true, /*gated*/ false))
         .with_config(move |config| {
             trust_discovered_hooks(config);
@@ -268,17 +295,9 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model(
         requests[1].inputs_of_type("compaction_trigger").len(),
         usize::from(remote)
     );
-    assert_eq!(
-        fallback
-            .requests()
-            .iter()
-            .map(|request| request.body_json()["model"]
-                .as_str()
-                .expect("fallback model")
-                .to_owned())
-            .collect::<Vec<_>>(),
-        ["gpt-5.5", "gpt-5.5"]
-    );
+    if remote {
+        assert_eq!(requests[2].inputs_of_type("compaction_trigger").len(), 1);
+    }
     let rows: Vec<serde_json::Value> =
         fs::read_to_string(test.codex_home_path().join("routing.jsonl"))?
             .lines()
@@ -286,11 +305,39 @@ async fn quota_recovery_previous_compactor_reports_active_policy_model(
             .collect::<Result<_, _>>()?;
     let recovery = rows
         .iter()
-        .find(|row| row["quota_recovery"].is_array())
-        .expect("recovery route");
-    assert_eq!(recovery["model"], exhausted_model);
-    assert_eq!(recovery["quota_recovery_active_model"], current_model);
-    assert_eq!(recovery["quota_recovery"][0]["model"], exhausted_model);
+        .filter(|row| row["quota_recovery"].is_array())
+        .collect::<Vec<_>>();
+    if let Some(exhausted_model) = exhausted_model {
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0]["model"], exhausted_model);
+        assert_eq!(recovery[0]["quota_recovery_active_model"], current_model);
+        assert_eq!(
+            recovery[0]["quota_recovery"],
+            json!([{ "model_provider": "openai", "model": exhausted_model }])
+        );
+        assert_eq!(
+            fallback
+                .expect("recovery destination mock")
+                .requests()
+                .iter()
+                .map(|request| request.body_json()["model"]
+                    .as_str()
+                    .expect("recovery model")
+                    .to_owned())
+                .collect::<Vec<_>>(),
+            ["gpt-5.5", "gpt-5.5"]
+        );
+    } else {
+        assert!(recovery.is_empty());
+        assert!(
+            destination
+                .received_requests()
+                .await
+                .expect("request capture")
+                .is_empty()
+        );
+        assert!(requests[3].body_contains_text("saved-progress"));
+    }
     Ok(())
 }
 

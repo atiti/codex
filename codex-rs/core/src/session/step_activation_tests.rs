@@ -2000,14 +2000,16 @@ async fn live_review_cannot_override_manual_route_selected_during_lookup() {
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
-#[test_case(None, false, false; "unknown destination capacity")]
-#[test_case(Some(0), false, false; "destination capacity exhausted")]
-#[test_case(Some(100_000), true, false; "destination already exhausted")]
-#[test_case(Some(100_000), false, true; "eligible destination")]
+#[test_case(None, false, true, false; "unknown destination capacity")]
+#[test_case(Some(0), false, true, false; "destination capacity exhausted")]
+#[test_case(Some(100_000), true, true, false; "destination already exhausted")]
+#[test_case(Some(100_000), false, true, true; "eligible destination with reviewer")]
+#[test_case(Some(100_000), false, false, true; "eligible destination without reviewer")]
 #[tokio::test]
 async fn quota_recovery_admits_only_safe_candidate_before_publication(
     capacity: Option<i64>,
     exhausted: bool,
+    has_reviewer: bool,
     expected_applied: bool,
 ) {
     let mut models = activation_models();
@@ -2027,6 +2029,12 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
     let original = turn.next_step_settings.load_full();
     let original_provider = turn.model_provider();
     let original_provider_id = turn.model_provider_id();
+    let original_profiles = Arc::new(GuardianReviewerProfiles {
+        current_name: Some("source".to_string()),
+        fallbacks: Vec::new(),
+    });
+    turn.extension_data
+        .insert_arc(Arc::clone(&original_profiles));
     let admission = RecoveryAdmission {
         target: RecoveryTarget {
             settings: Arc::clone(&original),
@@ -2046,11 +2054,16 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
             Vec::new()
         },
         expected_account_id: None,
+        reviewer_profiles: has_reviewer.then(|| GuardianReviewerProfiles {
+            current_name: Some("destination".to_string()),
+            fallbacks: Vec::new(),
+        }),
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
         context_rejection: Arc::new(std::sync::OnceLock::new()),
     };
     let committed = Arc::clone(&admission.commit);
+    let rejected = Arc::clone(&admission.context_rejection);
     lookup.release();
     let outcome = session
         .apply_quota_recovery_settings(
@@ -2085,6 +2098,25 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
         assert_eq!(turn.model_provider_id(), original_provider_id);
         assert!(Arc::ptr_eq(&turn.model_provider(), &original_provider));
     }
+    let profiles = turn.extension_data.get::<GuardianReviewerProfiles>();
+    match (expected_applied, has_reviewer) {
+        (true, true) => {
+            let profiles = profiles.expect("publish the admitted reviewer profile");
+            assert_eq!(profiles.current_name.as_deref(), Some("destination"));
+        }
+        (true, false) => assert!(profiles.is_none()),
+        (false, _) => assert!(Arc::ptr_eq(
+            &profiles.expect("retain the previous reviewer profiles"),
+            &original_profiles,
+        )),
+    }
+    assert_eq!(
+        rejected.get().cloned(),
+        (!expected_applied && !exhausted).then(|| codex_hooks::QuotaRecoveryContextRejection {
+            model_provider: "test-compatible".to_string(),
+            model: MODEL_B.to_string(),
+        }),
+    );
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
@@ -2108,6 +2140,7 @@ async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
         },
         exhausted: Vec::new(),
         expected_account_id: None,
+        reviewer_profiles: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
         context_rejection: Arc::new(std::sync::OnceLock::new()),
@@ -2186,6 +2219,7 @@ async fn quota_recovery_cancels_while_destination_credentials_are_pending() {
         },
         exhausted: Vec::new(),
         expected_account_id: None,
+        reviewer_profiles: None,
         cancellation: cancellation.clone(),
         commit: Arc::new(std::sync::OnceLock::new()),
         context_rejection: Arc::new(std::sync::OnceLock::new()),
@@ -2257,6 +2291,7 @@ async fn quota_recovery_binds_only_the_admitted_step_after_same_provider_model_c
         },
         exhausted: Vec::new(),
         expected_account_id: None,
+        reviewer_profiles: None,
         cancellation: cancellation.clone(),
         commit: Arc::new(std::sync::OnceLock::new()),
         context_rejection: Arc::new(std::sync::OnceLock::new()),
@@ -2374,6 +2409,7 @@ async fn quota_recovery_uses_candidate_capacity_before_changing_state(
         },
         exhausted: Vec::new(),
         expected_account_id: None,
+        reviewer_profiles: None,
         cancellation: CancellationToken::new(),
         commit: Arc::new(std::sync::OnceLock::new()),
         context_rejection: Arc::new(std::sync::OnceLock::new()),

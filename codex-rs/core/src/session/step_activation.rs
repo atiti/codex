@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::config::ConstraintResult;
 use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::exec_policy::AllowPrefixRules;
+use crate::guardian::GuardianReviewerProfiles;
 use codex_async_utils::OrCancelExt;
 use codex_features::Feature;
 use codex_login::AuthManager;
@@ -743,6 +744,15 @@ impl Session {
             task.turn_context.set_model_provider(provider_id, provider);
         }
         if let Some(admission) = recovery_target {
+            // Reviewer profiles belong to the accepted route. An admitted
+            // destination without profiles uses its ordinary reviewer identity.
+            if let Some(profiles) = admission.reviewer_profiles {
+                task.turn_context.extension_data.insert(profiles);
+            } else {
+                task.turn_context
+                    .extension_data
+                    .remove::<GuardianReviewerProfiles>();
+            }
             let receipt = crate::hook_runtime::quota_recovery::RecoveryCommit {
                 settings: task.turn_context.next_step_settings.load_full(),
                 provider: task.turn_context.model_provider(),

@@ -86,6 +86,7 @@ use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::sandboxing::PermissionRequestPayload;
 use crate::turn_metadata::ExecutionMetadata;
+use codex_async_utils::OrCancelExt;
 
 #[derive(Default)]
 pub(crate) struct HookRuntimeOutcome {
@@ -958,7 +959,7 @@ async fn inspect_routing_request(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     request: UserPromptSubmitRequest,
-    recovery_target: Option<quota_recovery::RecoveryTarget>,
+    recovery_target: Option<quota_recovery::RecoveryAdmission>,
 ) -> HookRuntimeOutcome {
     let is_quota_recovery = request.quota_recovery.is_some();
     let hooks = with_environment_hooks(
@@ -967,13 +968,20 @@ async fn inspect_routing_request(
         &turn_context.initial_environments.refresh_readiness(),
     );
     let preview_runs = hooks.preview_user_prompt_submit(&request);
-    let mut outcome = run_context_injecting_hook(
+    let hook = run_context_injecting_hook(
         sess,
         turn_context,
         preview_runs,
         hooks.run_user_prompt_submit(request),
-    )
-    .await;
+    );
+    let mut outcome = if let Some(admission) = recovery_target.as_ref() {
+        match hook.or_cancel(&admission.cancellation).await {
+            Ok(outcome) => outcome,
+            Err(_) => return HookRuntimeOutcome::default(),
+        }
+    } else {
+        hook.await
+    };
     let reviewer_fallbacks = outcome
         .reviewer_fallback_profiles
         .iter()

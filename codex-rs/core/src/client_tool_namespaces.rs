@@ -38,7 +38,24 @@ fn declarations(identities: &mut Identities, tools: &[Value], namespace: Option<
     }
 }
 
+fn is_unresolved_bridge_call(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::FunctionCall { namespace: None, call_id, .. }
+            | ResponseItem::CustomToolCall { namespace: None, call_id, .. }
+            if call_id.starts_with("toolu_")
+    )
+}
+
+/// Allocation-free check so ordinary requests skip recovery entirely.
+pub(super) fn needs_recovery(input: &[ResponseItem]) -> bool {
+    input.iter().any(is_unresolved_bridge_call)
+}
+
 pub(super) fn recover(input: &mut [ResponseItem], tools: &[Value]) {
+    if !needs_recovery(input) {
+        return;
+    }
     let mut identities = Identities::new();
     declarations(&mut identities, tools, /*namespace*/ None);
     for item in input.iter() {

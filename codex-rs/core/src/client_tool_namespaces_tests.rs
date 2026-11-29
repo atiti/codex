@@ -1,3 +1,4 @@
+use super::needs_recovery;
 use super::recover;
 use codex_protocol::models::ResponseItem;
 use pretty_assertions::assert_eq;
@@ -123,4 +124,17 @@ fn resumes_observed_collaboration_history_with_default_namespace_aliases() {
         &[json!({"type":"function","name":"exec_command"})],
     );
     assert_eq!(input, expected);
+}
+
+#[test]
+fn only_unresolved_claude_bridge_calls_need_recovery() {
+    let items = |value| serde_json::from_value::<Vec<ResponseItem>>(value).unwrap();
+    assert!(!needs_recovery(&items(json!([
+        {"type":"function_call","name":"run","call_id":"call_bare","arguments":"{}"},
+        {"type":"function_call","name":"run","namespace":"tools","call_id":"toolu_named","arguments":"{}"},
+        {"type":"function_call_output","call_id":"toolu_missing","output":"done"}
+    ]))));
+    assert!(needs_recovery(&items(json!([
+        {"type":"custom_tool_call","name":"patch","call_id":"toolu_missing","input":"x"}
+    ]))));
 }

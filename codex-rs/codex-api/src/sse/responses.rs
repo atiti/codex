@@ -1687,12 +1687,19 @@ mod tests {
                 /*telemetry*/ None,
                 /*turn_state*/ None,
             );
-            let Some(Err(ApiError::RateLimitExceeded {
-                retry_after: Some(advice),
-                ..
-            })) = response.rx_event.recv().await
+            let mut events = Vec::new();
+            while let Some(event) = response.rx_event.recv().await {
+                events.push(event);
+            }
+            let [
+                Ok(ResponseEvent::RateLimits(_)),
+                Err(ApiError::RateLimitExceeded {
+                    retry_after: Some(advice),
+                    ..
+                }),
+            ] = events.as_slice()
             else {
-                panic!("expected a typed throttle");
+                panic!("expected rate-limit metadata followed by a typed throttle: {events:?}");
             };
             assert_eq!(advice.remaining_delay(), Duration::from_millis(expected));
         }

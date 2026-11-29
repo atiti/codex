@@ -2,7 +2,10 @@
 use anyhow::Result;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
+use codex_model_provider_info::ModelProviderCapabilities;
+use codex_model_provider_info::RemoteCompactionSupport;
 use codex_model_provider_info::built_in_model_providers;
+use codex_protocol::models::ImageReference;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::user_input::UserInput;
@@ -267,6 +270,106 @@ async fn quota_recovery_cancellation_prevents_destination_request(
             .await
             .expect("quota recovery test fixture")
             .is_empty()
+    );
+    Ok(())
+}
+
+/// A portable turn may legitimately hit a tighter image cap on its quota fallback.
+/// The fallback gets one guarded image-recovery attempt; protected input is never
+/// stripped merely to make that attempt or the provider switch succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_recovery_tighter_image_cap_preserves_completed_effects() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = responses::start_mock_server().await;
+    let destination = responses::start_mock_server().await;
+    let args = json!({"cmd": "printf x >> effect.txt; printf effect-recorded"});
+    let source_requests = responses::mount_response_sequence(
+        &source,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("image-tool"),
+                responses::ev_function_call("effect", "exec_command", &args.to_string()),
+                responses::ev_completed("image-tool"),
+            ])),
+            denial(),
+        ],
+    )
+    .await;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
+    provider.base_url = Some(format!("{}/v1", destination.uri()));
+    provider.supports_websockets = false;
+    provider.capabilities = Some(ModelProviderCapabilities {
+        max_input_images: Some(1),
+        remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+        ..Default::default()
+    });
+    let test = test_codex().with_model("gpt-5.5")
+        .with_pre_build_hook(|home| {
+            install_hooks(home, /*opt_in*/ true, /*gated*/ false);
+            fs::write(home.join("compact-count.py"), format!(
+                "from pathlib import Path\np=Path({:?})\np.write_text(p.read_text()+'x' if p.exists() else 'x')\n",
+                home.join("compact-count").to_string_lossy(),
+            )).expect("write compaction receipt hook");
+            let path=home.join("hooks.json");
+            let mut hooks:serde_json::Value=serde_json::from_slice(&fs::read(&path).expect("read hooks")).expect("parse hooks");
+            hooks["hooks"]["PreCompact"]=json!([{"hooks":[{"type":"command",
+                "command":format!("python3 {}",home.join("compact-count.py").display())}]}]);
+            fs::write(path,hooks.to_string()).expect("write compaction hook");
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.features.enable(Feature::StepModelSwitching).expect("enable routing");
+            config.model_provider.request_max_retries=Some(0);
+            config.model_provider.stream_max_retries=Some(0);
+            config.model_post_turn_compact_threshold_percent=0;
+            config.model_providers.insert("destination-test".into(),provider);
+        }).build_with_auto_env(&source).await?;
+    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+    let mut input = vec![UserInput::Text {
+        text: "Perform effect with both images".into(),
+        text_elements: Vec::new(),
+    }];
+    input.extend((0..2).map(|_| UserInput::Image {
+        image: ImageReference::Inline {
+            image_url: image.into(),
+        },
+        detail: None,
+    }));
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(input))
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("compact-count"))?,
+        "x"
+    );
+    assert_eq!(source_requests.requests().len(), 2);
+    assert!(
+        source_requests.requests()[1]
+            .function_call_output_text("effect")
+            .expect("recorded tool result")
+            .contains("effect-recorded")
+    );
+    assert_eq!(
+        source_requests.requests()[1]
+            .message_input_image_urls("user")
+            .len(),
+        2
+    );
+    assert!(
+        destination
+            .received_requests()
+            .await
+            .expect("destination receipts")
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(test.codex_home_path().join("unrelated-count"))?,
+        "x"
     );
     Ok(())
 }

@@ -799,6 +799,9 @@ pub(crate) async fn run_turn(
             // Sampling has drained and recorded every completed tool before returning the error.
             // Continue from that history without recording or submitting another user input.
             can_drain_pending_input = true;
+            // The next client owns a different provider/account image budget. Its
+            // bounded image recovery must not inherit the exhausted route's attempt.
+            image_budget_compacted = false;
             continue;
         }
         match sampling_request_result {

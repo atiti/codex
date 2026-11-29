@@ -610,7 +610,13 @@ async fn quota_recovery_mid_compaction_cancellation_preserves_completed_effect()
     );
     assert!(aborted.error.is_none());
     assert_eq!(fs::read_to_string(test.cwd_path().join("effect.txt"))?, "x");
-    assert!(destination.received_requests().await?.is_empty());
+    assert!(
+        destination
+            .received_requests()
+            .await
+            .expect("recorded destination requests")
+            .is_empty()
+    );
     Ok(())
 }
 

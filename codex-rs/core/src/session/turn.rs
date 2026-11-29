@@ -286,7 +286,20 @@ pub(crate) async fn run_turn(
         .await;
         return Ok(None);
     }
-    let mut hook_outcomes = inspect_input_hooks(&sess, &turn_context, &input).await;
+    let quota_continuation = turn_context
+        .turn_metadata_state
+        .current_turn_trigger()
+        .is_some_and(|trigger| trigger.starts_with("agentroute_quota_continue:"));
+    let mut hook_outcomes =
+        inspect_input_hooks(&sess, &turn_context, &input, quota_continuation).await;
+    if quota_continuation
+        && (!hook_outcomes.iter().any(|outcome| outcome.settings_updated)
+            || hook_outcomes.iter().any(|outcome| outcome.should_stop))
+    {
+        return Err(CodexErr::InvalidRequest(
+            "quota continuation did not apply a replacement route".to_string(),
+        ));
+    }
     let strip_provider_state = refresh_client_session_after_hooks(
         &sess,
         &turn_context,
@@ -647,6 +660,7 @@ pub(crate) async fn run_turn(
             &sess,
             &turn_context,
             pending_input.iter().map(|entry| &entry.input),
+            /*quota_continuation*/ false,
         )
         .await;
         if !pending_input.is_empty() {
@@ -1386,10 +1400,12 @@ async fn inspect_input_hooks<'a>(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: impl IntoIterator<Item = &'a TurnInput>,
+    quota_continuation: bool,
 ) -> Vec<HookRuntimeOutcome> {
     let mut outcomes = Vec::new();
     for input_item in input {
-        outcomes.push(inspect_pending_input(sess, turn_context, input_item).await);
+        outcomes
+            .push(inspect_pending_input(sess, turn_context, input_item, quota_continuation).await);
     }
     outcomes
 }

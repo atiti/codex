@@ -691,14 +691,20 @@ impl TurnRequestProcessor {
             {
                 return Err(invalid_request("invalid quota continuation request"));
             }
-            let history = thread
-                .load_history(/*include_archived*/ false)
+            let path = thread
+                .rollout_path()
+                .ok_or_else(|| invalid_request("quota continuation requires persisted history"))?;
+            let history = codex_rollout::RolloutRecorder::get_rollout_history(&path)
                 .await
                 .map_err(|err| internal_error(format!("cannot verify quota failure: {err}")))?;
-            let failed = history.items.iter().rev().find_map(|item| match item {
-                RolloutItem::EventMsg(EventMsg::TurnComplete(turn)) => Some(turn),
-                _ => None,
-            });
+            let failed = history
+                .get_rollout_items()
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    RolloutItem::EventMsg(EventMsg::TurnComplete(turn)) => Some(turn),
+                    _ => None,
+                });
             if !failed.is_some_and(|turn| {
                 turn.turn_id == expected
                     && turn.error.as_ref().is_some_and(|err| {

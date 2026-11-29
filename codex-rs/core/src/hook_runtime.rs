@@ -935,11 +935,8 @@ pub(crate) async fn inspect_pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     pending_input_item: &TurnInput,
+    quota_continuation: bool,
 ) -> HookRuntimeOutcome {
-    let quota_continuation = turn_context
-        .turn_metadata_state
-        .current_turn_trigger()
-        .is_some_and(|trigger| trigger.starts_with("agentroute_quota_continue:"));
     let Some(prompt) = routing_prompt_for_pending_input(turn_context, pending_input_item) else {
         return HookRuntimeOutcome {
             should_stop: quota_continuation,

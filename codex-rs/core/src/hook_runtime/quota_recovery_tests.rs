@@ -1,4 +1,5 @@
 use super::request_identity;
+use super::request_owner;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_model_provider::create_model_provider;
@@ -27,4 +28,5 @@ async fn quota_recovery_bearer_identity_does_not_use_ambient_chatgpt_account() {
         .expect("provider identity");
     assert_eq!(account, None);
     assert!(owner.is_none());
+    assert!(request_owner(&provider).is_none());
 }

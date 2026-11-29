@@ -127,7 +127,7 @@ impl QuotaRecovery {
             cancellation: cancellation.clone(),
         };
         let outcome = inspect_routing_request(sess, turn, request, Some(admission)).await;
-        if outcome.should_stop || !outcome.settings_updated || cancellation.is_cancelled() {
+        if outcome.should_stop || !outcome.settings_updated {
             return None;
         }
         Some(outcome)

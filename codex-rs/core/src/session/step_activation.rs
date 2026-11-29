@@ -500,9 +500,33 @@ impl Session {
                         turn_context.model_provider(),
                     )
                 });
-            let auth = provider.auth().await;
-            let owner =
-                if let (Some(manager), Some(auth)) = (provider.auth_manager(), auth.as_ref()) {
+            let (auth, owner) = if provider.runtime_auth().is_some() {
+                // Runtime inference can bind a credential source different from
+                // the ambient manager. Ask the provider for its actual request
+                // auth so the admitted account and owner are the ones it uses.
+                let resolved = match provider.request_auth(None).await {
+                    Ok(resolved) => resolved,
+                    Err(_) => {
+                        return TurnSettingsUpdateOutcome::Rejected {
+                            reason: "quota recovery destination authentication is unavailable"
+                                .into(),
+                        };
+                    }
+                };
+                let Some(runtime) = resolved.runtime else {
+                    return TurnSettingsUpdateOutcome::Rejected {
+                        reason: "quota recovery destination runtime owner is unavailable".into(),
+                    };
+                };
+                (
+                    Some(runtime.auth().clone()),
+                    Some(runtime.auth_owner().clone()),
+                )
+            } else {
+                let auth = provider.auth().await;
+                let owner = if let (Some(manager), Some(auth)) =
+                    (provider.auth_manager(), auth.as_ref())
+                {
                     let Some(owner) = manager.auth_owner_for(auth) else {
                         return TurnSettingsUpdateOutcome::Rejected {
                             reason: "quota recovery destination account changed during admission"
@@ -513,6 +537,8 @@ impl Session {
                 } else {
                     codex_model_provider::request_auth_owner(provider.as_ref())
                 };
+                (auth, owner)
+            };
             Some((
                 provider_id,
                 auth.and_then(|auth| auth.get_account_id()),

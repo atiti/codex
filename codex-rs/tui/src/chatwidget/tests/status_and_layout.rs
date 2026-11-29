@@ -1846,6 +1846,7 @@ async fn rate_limit_switch_prompt_clears_when_account_usage_recovers() {
 async fn rate_limit_recovery_prompt_can_be_dismissed_manually() {
     for key in [KeyCode::Enter, KeyCode::Esc] {
         let (mut chat, _, _) = make_chatwidget_manual(Some("gpt-5")).await;
+        set_chatgpt_auth(&mut chat);
         chat.on_rate_limit_snapshot(Some(snapshot(/*percent*/ 95.0)));
         chat.maybe_show_pending_rate_limit_prompt();
         chat.on_rate_limit_snapshot(Some(snapshot(/*percent*/ 0.0)));

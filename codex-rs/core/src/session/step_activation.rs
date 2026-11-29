@@ -12,10 +12,12 @@ use crate::config::Config;
 use crate::config::ConstraintResult;
 use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::exec_policy::AllowPrefixRules;
+use codex_async_utils::OrCancelExt;
 use codex_features::Feature;
 use codex_login::AuthManager;
 use codex_model_provider::create_model_provider;
 use codex_model_provider_info::ToolCompatibility;
+use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::CatalogModel;
@@ -29,8 +31,10 @@ use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Temporary restrictions while approvals and Guardian still read the admitted
 /// `TurnContext`. Ordinary live authorization is validated separately. Remove
@@ -227,6 +231,32 @@ fn check_legacy_model_safety(
     Ok(())
 }
 
+async fn resolve_route_credentials<T>(
+    resolve: impl Future<Output = Result<T, String>> + Send + 'static,
+    recovery_cancellation: Option<&CancellationToken>,
+) -> Result<T, TurnSettingsUpdateOutcome>
+where
+    T: Send + 'static,
+{
+    let result = if let Some(cancellation) = recovery_cancellation {
+        if cancellation.is_cancelled() {
+            return Err(TurnSettingsUpdateOutcome::TargetUnavailable);
+        }
+        // Let an in-flight token refresh finish saving when recovery stops waiting.
+        // This task only resolves credentials. Settings publication stays with the caller.
+        tokio::spawn(AuthStorageOriginator::current().scope(resolve))
+            .or_cancel(cancellation)
+            .await
+            .map_err(|_| TurnSettingsUpdateOutcome::TargetUnavailable)?
+            .map_err(|_| TurnSettingsUpdateOutcome::Rejected {
+                reason: "quota recovery credential resolution task failed".into(),
+            })?
+    } else {
+        resolve.await
+    };
+    result.map_err(|reason| TurnSettingsUpdateOutcome::Rejected { reason })
+}
+
 impl Session {
     /// Publishes settings to the named, originally captured live task, regardless
     /// of task kind. Publication does not propagate to child sessions or require
@@ -383,6 +413,7 @@ impl Session {
         });
         let updates_step_settings =
             updates_model_settings || approvals_reviewer.is_some() || request_country.is_some();
+        let recovery_cancellation = recovery_target.as_ref().map(|target| &target.cancellation);
         let requested_provider_id = model_provider.or_else(|| {
             chatgpt_profile_home
                 .as_ref()
@@ -418,30 +449,34 @@ impl Session {
                         reason: "ChatGPT profile home must be an absolute path".to_string(),
                     };
                 }
-                let auth_manager = match AuthManager::shared_from_config_for_codex_home(
-                    turn_context.config.as_ref(),
-                    profile_home,
-                    /*enable_codex_api_key_env*/ false,
-                )
-                .await
-                {
-                    Ok(auth_manager) => auth_manager,
-                    Err(error) => {
-                        return TurnSettingsUpdateOutcome::Rejected {
-                            reason: format!("could not load ChatGPT profile: {error}"),
-                        };
-                    }
-                };
-                if auth_manager
-                    .auth()
+                let config = Arc::clone(&turn_context.config);
+                let profile_credentials = async move {
+                    let auth_manager = AuthManager::shared_from_config_for_codex_home(
+                        config.as_ref(),
+                        profile_home,
+                        /*enable_codex_api_key_env*/ false,
+                    )
                     .await
-                    .is_none_or(|auth| !auth.is_chatgpt_auth())
-                {
-                    return TurnSettingsUpdateOutcome::Rejected {
-                        reason: "ChatGPT profile is not signed in or is disallowed by policy"
-                            .to_string(),
+                    .map_err(|error| format!("could not load ChatGPT profile: {error}"))?;
+                    if auth_manager
+                        .auth()
+                        .await
+                        .is_none_or(|auth| !auth.is_chatgpt_auth())
+                    {
+                        return Err(
+                            "ChatGPT profile is not signed in or is disallowed by policy"
+                                .to_string(),
+                        );
+                    }
+                    Ok(auth_manager)
+                };
+                let auth_manager =
+                    match resolve_route_credentials(profile_credentials, recovery_cancellation)
+                        .await
+                    {
+                        Ok(auth_manager) => auth_manager,
+                        Err(outcome) => return outcome,
                     };
-                }
                 Some(auth_manager)
             } else {
                 turn_context.auth_manager.clone()
@@ -490,7 +525,7 @@ impl Session {
         // Resolve the candidate account before the publication locks. Bind the
         // selected credential to its owner so a concurrent account change cannot
         // turn an exhausted route into a different one between validation and use.
-        let candidate_identity = if recovery_target.is_some() {
+        let candidate_identity = if let Some(cancellation) = recovery_cancellation {
             let (provider_id, provider) = requested_provider
                 .as_ref()
                 .map(|(id, _, provider)| (id.clone(), provider.clone()))
@@ -500,10 +535,13 @@ impl Session {
                         turn_context.model_provider(),
                     )
                 });
+            let resolve = async move {
+                crate::hook_runtime::quota_recovery::request_identity(&provider).await
+            };
             let (account, owner) =
-                match crate::hook_runtime::quota_recovery::request_identity(&provider).await {
+                match resolve_route_credentials(resolve, Some(cancellation)).await {
                     Ok(identity) => identity,
-                    Err(reason) => return TurnSettingsUpdateOutcome::Rejected { reason },
+                    Err(outcome) => return outcome,
                 };
             Some((provider_id, account, owner))
         } else {

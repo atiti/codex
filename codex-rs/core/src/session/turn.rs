@@ -634,6 +634,7 @@ pub(crate) async fn run_turn(
     let quota_recovery = turn_context.extension_data.get_or_init(|| {
         tokio::sync::Mutex::new(crate::hook_runtime::quota_recovery::QuotaRecovery::default())
     });
+    let mut recovery_commit: Option<crate::hook_runtime::quota_recovery::RecoveryCommit> = None;
     let mut image_budget_compacted = false;
     let mut unfinished_plan_id = None;
     loop {
@@ -732,12 +733,13 @@ pub(crate) async fn run_turn(
             }
         };
         let sampled_provider = client_session.provider();
-        let sampled_route = crate::hook_runtime::quota_recovery::RecoveryTarget {
+        let mut sampled_route = crate::hook_runtime::quota_recovery::RecoveryTarget {
             settings: Arc::clone(&step_context.admitted_settings),
             sampled_model: step_context.settings.model_info.slug.clone(),
             auth_owner: crate::hook_runtime::quota_recovery::request_owner(&sampled_provider),
             provider: sampled_provider,
         };
+        client_session.clear_dispatched_request();
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -769,6 +771,9 @@ pub(crate) async fn run_turn(
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
                 .await;
 
+            if let Some(committed) = recovery_commit.take() {
+                committed.bind(&step_context, &mut client_session)?;
+            }
             run_sampling_request(
                 Arc::clone(&sess),
                 Arc::clone(&step_context),
@@ -782,6 +787,10 @@ pub(crate) async fn run_turn(
             .await
         }
         .await;
+        let dispatched = client_session.dispatched_request();
+        if let Some(request) = &dispatched {
+            sampled_route.auth_owner = request.auth_owner.clone();
+        }
         let sampling_request_result =
             sampling_request_result.and_then(|(output, notifications)| {
                 let has_final_answer =
@@ -790,6 +799,7 @@ pub(crate) async fn run_turn(
                 Ok((output, notifications, next))
             });
         if let Err(error) = &sampling_request_result
+            && dispatched.is_some()
             && matches!(
                 error.details(),
                 CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::QuotaExceeded
@@ -810,10 +820,10 @@ pub(crate) async fn run_turn(
                 &mut client_session,
             )
             .await;
-            let Some(committed) = outcome.recovery_commit.as_ref() else {
+            let Some(committed) = outcome.recovery_commit.clone() else {
                 return Err(CodexErr::TurnAborted);
             };
-            committed.bind(&turn_context, &mut client_session)?;
+            recovery_commit = Some(committed);
             record_additional_contexts(&sess, &turn_context, outcome.additional_contexts).await;
             // Sampling has drained and recorded every completed tool before returning the error.
             // Continue from that history without recording or submitting another user input.
@@ -1489,8 +1499,11 @@ async fn record_inputs_with_hook_outcomes(
             {
                 // The batch has left the queue. Persist its unrelated siblings before failing.
                 input_error.get_or_insert(error);
-            } else if is_user_input {
-                accepted_user_input = true;
+            } else {
+                if let Some(handlers) = hook_outcome.quota_recovery_handlers {
+                    turn_context.extension_data.insert(handlers);
+                }
+                accepted_user_input |= is_user_input;
             }
         }
     }

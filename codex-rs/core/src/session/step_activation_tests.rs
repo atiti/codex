@@ -2,6 +2,8 @@ use super::*;
 use crate::McpRefreshReason;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
+use crate::hook_runtime::quota_recovery::RecoveryAdmission;
+use crate::hook_runtime::quota_recovery::RecoveryTarget;
 use crate::session::Submission;
 use crate::session::handlers::submission_loop;
 use crate::session::step_context::StepContext;
@@ -26,6 +28,10 @@ use codex_extension_api::ThreadInstructionsProvider;
 use codex_extension_api::UserInstructionsProvider;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
+use codex_login::CodexAuth;
+use codex_login::ExternalAuth;
+use codex_login::ExternalAuthFuture;
+use codex_login::ExternalAuthRefreshContext;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::bundled_models_response;
@@ -39,6 +45,7 @@ use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::openai_models::AsyncClassifierMode;
 use codex_protocol::openai_models::AutoReviewMessages;
 use codex_protocol::openai_models::CatalogModel;
@@ -424,6 +431,34 @@ struct ActivationFixture {
     turn: Arc<TurnContext>,
     finish: Arc<Notify>,
     lookup: Arc<ModelLookupGate>,
+}
+
+#[derive(Default)]
+struct GatedCredentials {
+    block_next_resolution: AtomicBool,
+    started: Notify,
+    resume: Notify,
+    resolved: Notify,
+}
+
+impl ExternalAuth for GatedCredentials {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async {
+            if self
+                .block_next_resolution
+                .swap(/*val*/ false, Ordering::SeqCst)
+            {
+                self.started.notify_one();
+                self.resume.notified().await;
+                self.resolved.notify_one();
+            }
+            Ok(CodexAuth::from_api_key("step-activation-test"))
+        })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        self.resolve()
+    }
 }
 
 async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
@@ -1974,9 +2009,6 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
     exhausted: bool,
     expected_applied: bool,
 ) {
-    use crate::hook_runtime::quota_recovery::RecoveryAdmission;
-    use crate::hook_runtime::quota_recovery::RecoveryTarget;
-
     let mut models = activation_models();
     let destination = models
         .iter_mut()
@@ -2053,9 +2085,6 @@ async fn quota_recovery_admits_only_safe_candidate_before_publication(
 
 #[tokio::test]
 async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
-    use crate::hook_runtime::quota_recovery::RecoveryAdmission;
-    use crate::hook_runtime::quota_recovery::RecoveryTarget;
-
     let ActivationFixture {
         session,
         turn,
@@ -2116,6 +2145,176 @@ async fn quota_recovery_does_not_overwrite_settings_changed_during_lookup() {
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
+#[tokio::test]
+async fn quota_recovery_cancels_while_destination_credentials_are_pending() {
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(activation_models()).await;
+    let credentials = Arc::new(GatedCredentials::default());
+    turn.auth_manager
+        .as_ref()
+        .expect("test auth manager")
+        .set_external_auth(credentials.clone())
+        .await
+        .expect("install test credentials");
+    credentials
+        .block_next_resolution
+        .store(/*val*/ true, Ordering::SeqCst);
+
+    let original = turn.next_step_settings.load_full();
+    let original_provider = turn.model_provider();
+    let original_provider_id = turn.model_provider_id();
+    let cancellation = CancellationToken::new();
+    let admission = RecoveryAdmission {
+        target: RecoveryTarget {
+            settings: Arc::clone(&original),
+            sampled_model: MODEL_A.to_string(),
+            auth_owner: codex_model_provider::request_auth_owner(original_provider.as_ref()),
+            provider: Arc::clone(&original_provider),
+        },
+        exhausted: Vec::new(),
+        cancellation: cancellation.clone(),
+        commit: Arc::new(std::sync::OnceLock::new()),
+    };
+    let committed = Arc::clone(&admission.commit);
+    lookup.release();
+    let update = session.apply_quota_recovery_settings(
+        &turn.sub_id,
+        TurnSettingsUpdate {
+            model: Some(MODEL_B.to_string()),
+            ..Default::default()
+        },
+        Some("test-compatible".to_string()),
+        /*chatgpt_profile_home*/ None,
+        admission,
+    );
+    tokio::pin!(update);
+    timeout(Duration::from_secs(/*secs*/ 10), async {
+        tokio::select! {
+            _ = credentials.started.notified() => {}
+            _ = &mut update => panic!("recovery returned before resolving destination credentials"),
+        }
+    })
+    .await
+    .expect("destination credential resolution started");
+
+    cancellation.cancel();
+    let outcome = timeout(Duration::from_secs(/*secs*/ 10), &mut update).await;
+    credentials.resume.notify_one();
+    assert_eq!(
+        outcome.expect("cancelled recovery returned while credentials were pending"),
+        TurnSettingsUpdateOutcome::TargetUnavailable
+    );
+    assert!(committed.get().is_none());
+    assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
+    assert_eq!(turn.model_provider_id(), original_provider_id);
+    assert!(Arc::ptr_eq(&turn.model_provider(), &original_provider));
+    timeout(
+        Duration::from_secs(/*secs*/ 10),
+        credentials.resolved.notified(),
+    )
+    .await
+    .expect("credential resolution completes independently of the cancelled recovery");
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+#[tokio::test]
+async fn quota_recovery_binds_only_the_admitted_step_after_same_provider_model_changes() {
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(activation_models()).await;
+    let cancellation = CancellationToken::new();
+    let before = session
+        .capture_step_context(Arc::clone(&turn), &cancellation)
+        .await
+        .expect("capture originally sampled step");
+    let provider = turn.model_provider();
+    let provider_id = turn.model_provider_id();
+    let admission = RecoveryAdmission {
+        target: RecoveryTarget {
+            settings: Arc::clone(&before.admitted_settings),
+            sampled_model: before.settings.model_info.slug.clone(),
+            auth_owner: codex_model_provider::request_auth_owner(provider.as_ref()),
+            provider: Arc::clone(&provider),
+        },
+        exhausted: Vec::new(),
+        cancellation: cancellation.clone(),
+        commit: Arc::new(std::sync::OnceLock::new()),
+    };
+    let committed = Arc::clone(&admission.commit);
+    lookup.release();
+    assert_eq!(
+        session
+            .apply_quota_recovery_settings(
+                &turn.sub_id,
+                TurnSettingsUpdate {
+                    model: Some(MODEL_B.to_string()),
+                    ..Default::default()
+                },
+                /*model_provider*/ None,
+                /*chatgpt_profile_home*/ None,
+                admission,
+            )
+            .await,
+        TurnSettingsUpdateOutcome::Applied
+    );
+    let receipt = committed.get().expect("published recovery receipt");
+    let mut client = session
+        .services
+        .model_client
+        .new_session_for_provider(Arc::clone(&provider));
+    assert!(matches!(
+        receipt
+            .bind(&before, &mut client)
+            .expect_err("reject the captured exhausted route")
+            .details(),
+        CodexErrorDetails::TurnAborted
+    ));
+    let admitted = session
+        .capture_step_context(Arc::clone(&turn), &cancellation)
+        .await
+        .expect("capture admitted fallback");
+    assert_eq!(admitted.settings.model_info.slug, MODEL_B);
+    receipt
+        .bind(&admitted, &mut client)
+        .expect("bind admitted fallback");
+
+    assert_eq!(
+        session
+            .apply_turn_settings(
+                &turn.sub_id,
+                TurnSettingsUpdate {
+                    model: Some(MODEL_A.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await,
+        TurnSettingsUpdateOutcome::Applied
+    );
+    let superseded = session
+        .capture_step_context(Arc::clone(&turn), &cancellation)
+        .await
+        .expect("capture latest same-provider step");
+    assert_eq!(superseded.settings.model_info.slug, MODEL_A);
+    assert!(matches!(
+        receipt
+            .bind(&superseded, &mut client)
+            .expect_err("reject the superseded recovery")
+            .details(),
+        CodexErrorDetails::TurnAborted
+    ));
+    assert!(turn.has_current_settings(&superseded.admitted_settings));
+    assert_eq!(turn.model_provider_id(), provider_id);
+    assert!(Arc::ptr_eq(&turn.model_provider(), &provider));
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
 #[test_case(None, 100; "unknown context capacity")]
 #[test_case(Some(99), 100; "insufficient context capacity")]
 #[test_case(Some(100), 100; "equal context capacity")]
@@ -2125,9 +2324,6 @@ async fn quota_recovery_uses_candidate_capacity_before_changing_state(
     capacity: Option<i64>,
     used: i64,
 ) {
-    use crate::hook_runtime::quota_recovery::RecoveryAdmission;
-    use crate::hook_runtime::quota_recovery::RecoveryTarget;
-
     let ActivationFixture { session, turn, .. } = activation_fixture(activation_models()).await;
     let mut candidate = turn.next_step_settings.load_full().as_ref().clone();
     let model = Arc::make_mut(&mut candidate.model_info);

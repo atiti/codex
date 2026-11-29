@@ -51,6 +51,7 @@ pub struct UserPromptSubmitRequest {
 pub struct QuotaRecoveryRoute {
     pub model_provider: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }
 
@@ -481,6 +482,7 @@ mod tests {
     use codex_utils_absolute_path::test_support::test_path_buf;
     use pretty_assertions::assert_eq;
 
+    use super::QuotaRecoveryRoute;
     use super::ReviewerFallbackProfile;
     use super::UserPromptSubmitHandlerData;
     use super::parse_completed;
@@ -720,6 +722,29 @@ mod tests {
                 name: "personal".to_string(),
                 codex_home: "/tmp/codex-personal".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn quota_recovery_route_serializes_account_id_only_if_known() {
+        let routes = [
+            QuotaRecoveryRoute {
+                model_provider: "bearer-provider".into(),
+                model: "model".into(),
+                account_id: None,
+            },
+            QuotaRecoveryRoute {
+                model_provider: "chatgpt-provider".into(),
+                model: "model".into(),
+                account_id: Some("account-1".into()),
+            },
+        ];
+        assert_eq!(
+            serde_json::to_value(routes).expect("serialize recovery routes"),
+            serde_json::json!([
+                {"model_provider": "bearer-provider", "model": "model"},
+                {"model_provider": "chatgpt-provider", "model": "model", "account_id": "account-1"}
+            ])
         );
     }
 

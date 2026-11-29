@@ -177,7 +177,13 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
             item["role"] == "assistant" && item.to_string().contains("<task_work_overlap>")
         })
         .expect("overlap in the Azure request");
-    assert_eq!(overlap["content"][0]["type"], "output_text");
+    let overlap_text = overlap["content"][0]["text"]
+        .as_str()
+        .expect("overlap text");
+    assert_eq!(
+        overlap["content"],
+        json!([{"type": "output_text", "text": overlap_text, "annotations": [], "logprobs": []}])
+    );
     assert_eq!(
         db.task_work_owners(prompt_task.session_configured.session_id.into(), &[])
             .await?,
@@ -197,7 +203,7 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
         entry["type"] == "response_item"
             && message["role"] == "assistant"
             && message["content"][0]["type"] == "input_text"
-            && message["content"][0]["text"] == overlap["content"][0]["text"]
+            && message["content"][0]["text"] == overlap_text
     }));
     let resumed = test_codex()
         .with_model("gpt-5.5")

@@ -44,6 +44,7 @@ pub fn spawn_response_stream(
     telemetry: Option<Arc<dyn SseTelemetry>>,
     turn_state: Option<Arc<OnceLock<String>>>,
 ) -> ResponseStream {
+    let retry_after = codex_http_client::RetryAfter::from_headers(&stream_response.headers);
     let rate_limit_snapshots = parse_all_rate_limits(&stream_response.headers);
     let models_etag = stream_response
         .headers
@@ -96,6 +97,7 @@ pub fn spawn_response_stream(
             idle_timeout,
             telemetry,
             safety_buffering_treatment,
+            retry_after,
         )
         .await;
     });
@@ -469,6 +471,7 @@ pub fn process_responses_event(
         "response.failed" => {
             return Err(ResponsesEventError::Api(parse_failed_response(
                 event.response,
+                event.headers.as_ref(),
             )));
         }
         "response.completed" | "response.incomplete" => {
@@ -600,6 +603,7 @@ pub async fn process_sse(
         idle_timeout,
         telemetry,
         SafetyBufferingTreatment::default(),
+        /*http_retry_after*/ None,
     )
     .await;
 }
@@ -610,6 +614,7 @@ async fn process_sse_with_treatment(
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
+    http_retry_after: Option<codex_http_client::RetryAfter>,
 ) {
     let mut stream = stream.eventsource();
     let mut last_server_model: Option<String> = None;
@@ -698,7 +703,14 @@ async fn process_sse_with_treatment(
             }
             Ok(None) => {}
             Err(error) => {
-                let _ = tx_event.send(Err(error.into_api_error())).await;
+                let mut error = error.into_api_error();
+                if let ApiError::RateLimitExceeded { retry_after, .. } = &mut error
+                    && let Some(http) = http_retry_after
+                    && retry_after.is_none_or(|event| event.deadline() < http.deadline())
+                {
+                    *retry_after = Some(http);
+                }
+                let _ = tx_event.send(Err(error)).await;
                 return;
             }
         };
@@ -1635,6 +1647,37 @@ mod tests {
                 "first event mismatch in case {}",
                 case.name
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quota_recovery_uses_longest_throttle_deadline_from_stream() {
+        let event = json!({"type":"error", "headers":{"retry-after-ms":"50"},
+            "error":{"code":"rate_limit_exceeded", "headers":{"retry-after-ms":"10"}}});
+        for (outer, expected) in [(25, 50), (150, 150)] {
+            let headers = HeaderMap::from_iter([(
+                http::HeaderName::from_static("retry-after-ms"),
+                HeaderValue::from_str(&outer.to_string()).unwrap(),
+            )]);
+            let bytes = stream::iter([Ok(Bytes::from(format!("data: {event}\n\n")))]);
+            let mut response = spawn_response_stream(
+                StreamResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    bytes: Box::pin(bytes),
+                },
+                idle_timeout(),
+                /*telemetry*/ None,
+                /*turn_state*/ None,
+            );
+            let Some(Err(ApiError::RateLimitExceeded {
+                retry_after: Some(advice),
+                ..
+            })) = response.rx_event.recv().await
+            else {
+                panic!("expected a typed throttle");
+            };
+            assert_eq!(advice.remaining_delay(), Duration::from_millis(expected));
         }
     }
 

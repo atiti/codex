@@ -16,9 +16,22 @@ impl RetryAfter {
         Instant::now().checked_add(delay).map(Self)
     }
 
-    /// Reads either nonnegative delay seconds or an HTTP date from `Retry-After`.
+    /// Reads standard or millisecond retry advice and honors the later valid deadline.
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        Self::from_header(headers.get(RETRY_AFTER)?.to_str().ok()?)
+        let standard = headers
+            .get(RETRY_AFTER)
+            .and_then(|value| Self::from_header(value.to_str().ok()?));
+        let milliseconds = headers.get("retry-after-ms").and_then(|value| {
+            let value = value.to_str().ok()?.trim();
+            if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Self::from_delay(Duration::from_millis(value.parse().ok()?))
+        });
+        standard
+            .into_iter()
+            .chain(milliseconds)
+            .max_by_key(|advice| advice.deadline())
     }
 
     /// Reads a `Retry-After` value, including values carried inside a streamed error.

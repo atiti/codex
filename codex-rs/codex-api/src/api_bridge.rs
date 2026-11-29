@@ -282,7 +282,29 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                         }
                     }
 
+                    let code = provider_error
+                        .and_then(|error| error.get("code"))
+                        .and_then(Value::as_str);
+                    let deployment_throttled = match code {
+                        Some(
+                            "rate_limit_exceeded"
+                            | "slow_down"
+                            | "RateLimitReached"
+                            | "RateLimitExceeded",
+                        ) => true,
+                        // Some deployments expose only the status code and a token/request window.
+                        Some("429" | "TooManyRequests") | None => provider_error
+                            .and_then(|error| error.get("message"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|message| {
+                                let text = message.to_ascii_lowercase();
+                                text.contains("token rate limit")
+                                    || text.contains("request rate limit")
+                            }),
+                        _ => false,
+                    };
                     CodexErr::RetryLimit(RetryLimitReachedError {
+                        deployment_throttled,
                         status,
                         request_id: extract_request_tracking_id(headers.as_ref()),
                     })
@@ -322,6 +344,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                 }
             }
             TransportError::RetryLimit => CodexErr::RetryLimit(RetryLimitReachedError {
+                deployment_throttled: false,
                 status: http::StatusCode::INTERNAL_SERVER_ERROR,
                 request_id: None,
             }),

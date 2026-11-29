@@ -43,3 +43,31 @@ async fn http_dates_and_invalid_advice() {
         assert_eq!(RetryAfter::from_header(value), None, "{value}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn millisecond_and_standard_advice_honor_valid_deadlines() {
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after-ms", HeaderValue::from_static("125"));
+    assert_eq!(
+        RetryAfter::from_headers(&headers)
+            .unwrap()
+            .remaining_delay(),
+        Duration::from_millis(125)
+    );
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+    assert_eq!(
+        RetryAfter::from_headers(&headers)
+            .unwrap()
+            .remaining_delay(),
+        Duration::from_secs(2)
+    );
+    headers.insert("retry-after-ms", HeaderValue::from_static("-1"));
+    assert_eq!(
+        RetryAfter::from_headers(&headers)
+            .unwrap()
+            .remaining_delay(),
+        Duration::from_secs(2)
+    );
+    headers.remove(RETRY_AFTER);
+    assert_eq!(RetryAfter::from_headers(&headers), None);
+}

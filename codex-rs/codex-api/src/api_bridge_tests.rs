@@ -1114,3 +1114,28 @@ fn map_api_error_ignores_unrelated_bad_requests_mentioning_images() {
         CodexErrorDetails::InvalidRequest(_)
     ));
 }
+
+#[test]
+fn quota_recovery_only_classifies_confirmed_http_throttles() {
+    for (status, code, message, expected) in [
+        (429, "429", "Requests have exceeded token rate limit.", true),
+        (429, "rate_limit_exceeded", "Try again", true),
+        (429, "policy_capacity_unavailable", "Try again", false),
+        (429, "usage_not_included", "Try again", false),
+        (429, "unrecognized", "Try again", false),
+        (500, "rate_limit_exceeded", "Try again", false),
+    ] {
+        let error = map_api_error(ApiError::Transport(TransportError::Http {
+            status: http::StatusCode::from_u16(status).unwrap(),
+            url: None,
+            headers: None,
+            body: Some(serde_json::json!({"error":{"code":code,"message":message}}).to_string()),
+            retry_after: None,
+        }));
+        let typed = matches!(error.details(), codex_protocol::error::CodexErrorDetails::RetryLimit(limit) if limit.deployment_throttled);
+        assert_eq!(typed, expected, "{status} {code}");
+        if expected {
+            assert!(error.retry_delay(1).is_some());
+        }
+    }
+}

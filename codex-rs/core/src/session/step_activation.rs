@@ -625,24 +625,23 @@ impl Session {
                     reason: "quota recovery superseded by a route, account or cancellation".into(),
                 };
             }
-            let candidate = codex_hooks::QuotaRecoveryRoute {
-                model_provider: provider_id.clone(),
-                model: candidate_settings.model_info.slug.clone(),
-                account_id: account_id.clone(),
-            };
             if admission
                 .expected_account_id
                 .as_ref()
-                .is_some_and(|expected| {
-                    Some(expected) != candidate.account_id.as_ref() || owner.is_none()
-                })
+                .is_some_and(|expected| Some(expected) != account_id.as_ref() || owner.is_none())
             {
                 return TurnSettingsUpdateOutcome::Rejected {
                     reason: "quota recovery destination account changed after its capacity check"
                         .into(),
                 };
             }
-            if admission.exhausted.contains(&candidate) {
+            if admission.exhausted.iter().any(|route| {
+                route.matches_route(
+                    provider_id,
+                    &candidate_settings.model_info.slug,
+                    account_id.as_deref(),
+                )
+            }) {
                 return TurnSettingsUpdateOutcome::Rejected {
                     reason: "quota recovery destination already exhausted".into(),
                 };

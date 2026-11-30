@@ -2557,6 +2557,13 @@ impl ResponsesHttpExecutor<'_> {
             }) {
                 return Err(CodexErr::TurnAborted);
             }
+            let quota_account = crate::quota_recovery::check_request_auth(
+                client_setup.auth.as_ref(),
+                client_setup.agent_identity_telemetry.is_none()
+                    && client_setup.runtime_id.is_none()
+                    && self.client.uses_codex_backend(client_setup.auth.as_ref()),
+                responses_metadata.quota_destination.as_deref(),
+            )?;
             let include_internal = self
                 .client
                 .state
@@ -2713,6 +2720,7 @@ impl ResponsesHttpExecutor<'_> {
                         client: Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
+                        quota_account,
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2746,7 +2754,10 @@ impl ResponsesHttpExecutor<'_> {
                 Err(err) => {
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
-                    let err = self.client.state.provider.map_api_error(err);
+                    let err = crate::quota_recovery::tag_error(
+                        self.client.state.provider.map_api_error(err),
+                        quota_account.as_deref(),
+                    );
                     inference_trace_attempt.record_failed(
                         &err,
                         response_debug_context.request_id.as_deref(),
@@ -2808,6 +2819,14 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            let quota_account = crate::quota_recovery::check_request_auth(
+                client_setup.auth.as_ref(),
+                client_setup.agent_identity_telemetry.is_none()
+                    && client_setup.runtime_id.is_none()
+                    && self.client.uses_codex_backend(client_setup.auth.as_ref()),
+                responses_metadata.quota_destination.as_deref(),
+            )?;
+            let quota_account = if warmup { None } else { quota_account };
             let include_internal = self
                 .client
                 .state
@@ -2906,7 +2925,12 @@ impl ModelClientSession {
                     );
                     continue;
                 }
-                Err(err) => return Err(provider.map_api_error(err)),
+                Err(err) => {
+                    return Err(crate::quota_recovery::tag_error(
+                        provider.map_api_error(err),
+                        quota_account.as_deref(),
+                    ));
+                }
             }
 
             // The budget can be exhausted while the connection is being established.
@@ -3147,7 +3171,10 @@ impl ModelClientSession {
             self.websocket_session.last_response_from_untraced_warmup = warmup;
             let stream_result = stream_result.map_err(|err| {
                 let response_debug_context = extract_response_debug_context_from_api_error(&err);
-                let err = self.client.state.provider.map_api_error(err);
+                let err = crate::quota_recovery::tag_error(
+                    self.client.state.provider.map_api_error(err),
+                    quota_account.as_deref(),
+                );
                 inference_trace_attempt.record_failed(
                     &err,
                     response_debug_context.request_id.as_deref(),
@@ -3163,6 +3190,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: Some(last_response_tx),
+                quota_account,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
@@ -3465,6 +3493,7 @@ pub(crate) struct OpenedModelResponse {
     client: Arc<ModelClientState>,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     continuation: Option<oneshot::Sender<LastResponse>>,
+    quota_account: Option<String>,
 }
 
 impl OpenedModelResponse {
@@ -3508,6 +3537,7 @@ impl OpenedModelResponse {
             &self.client,
             self.continuation,
             delivery,
+            self.quota_account,
         );
         stream.interrupt = interrupt;
         stream.routing_affinity = routing_affinity;
@@ -3523,6 +3553,7 @@ fn map_response_events<S>(
     client: &ModelClientState,
     mut last_response_tx: Option<oneshot::Sender<LastResponse>>,
     mut delivery: ResponseDelivery,
+    quota_account: Option<String>,
 ) -> SamplingStream
 where
     S: futures::Stream<Item = std::result::Result<ResponseEvent, ApiError>>
@@ -3645,7 +3676,10 @@ where
                     if let Some(upstream_request_id) = upstream_request_id {
                         feedback_tags!(last_model_request_id = upstream_request_id);
                     }
-                    let mapped = provider.map_api_error(err);
+                    let mapped = crate::quota_recovery::tag_error(
+                        provider.map_api_error(err),
+                        quota_account.as_deref(),
+                    );
                     // Terminal response output is trace evidence. Only streamed done items
                     // belong to the continuation cache or reach tool dispatch.
                     let completed_item_count = items_added.len();

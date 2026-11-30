@@ -862,10 +862,11 @@ pub(crate) async fn inspect_pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     pending_input_item: &TurnInput,
+    quota_continuation: bool,
 ) -> HookRuntimeOutcome {
     let Some(prompt) = routing_prompt_for_pending_input(turn_context, pending_input_item) else {
         return HookRuntimeOutcome {
-            should_stop: false,
+            should_stop: quota_continuation,
             additional_contexts: Vec::new(),
             deferred_context_items: Vec::new(),
             model: None,
@@ -881,6 +882,9 @@ pub(crate) async fn inspect_pending_input(
             settings_updated: false,
         };
     };
+    let destination = quota_continuation
+        .then(|| crate::quota_recovery::Destination::from_prompt(&prompt))
+        .flatten();
     let task_overlap = if matches!(pending_input_item, TurnInput::UserInput { .. }) {
         crate::tools::handlers::task_work_prompt_overlap(sess, turn_context, &prompt).await
     } else {
@@ -981,6 +985,13 @@ pub(crate) async fn inspect_pending_input(
                 fallbacks: reviewer_fallbacks,
             });
     }
+    if quota_continuation
+        && (!outcome.require_applied_route
+            || outcome.chatgpt_profile_home.is_none()
+            || destination.is_none())
+    {
+        outcome.should_stop = true;
+    }
     if !outcome.should_stop
         && (outcome.model.is_some()
             || outcome.model_provider.is_some()
@@ -1021,6 +1032,9 @@ pub(crate) async fn inspect_pending_input(
             .await
         {
             TurnSettingsUpdateOutcome::Applied => {
+                if let Some(destination) = destination {
+                    turn_context.extension_data.insert(destination);
+                }
                 outcome.settings_updated = true;
                 if let Some(message) = route_notice {
                     // Keep routing notices out of the warning channel. The TUI renders this

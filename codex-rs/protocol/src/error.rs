@@ -87,6 +87,7 @@ pub struct CodexErr {
     details: CodexErrorDetails,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
+    quota_account_fingerprint: Option<String>,
 }
 
 enum RetryPolicy {
@@ -329,6 +330,7 @@ impl From<CodexErrorDetails> for CodexErr {
             details,
             retry_after: None,
             agent_context: None,
+            quota_account_fingerprint: None,
         }
     }
 }
@@ -394,6 +396,7 @@ macro_rules! codex_err_unit_constructors {
                 details: CodexErrorDetails::$variant,
                 retry_after: None,
                 agent_context: None,
+            quota_account_fingerprint: None,
             };
         )*
     };
@@ -472,6 +475,15 @@ impl CodexErr {
     /// Returns the semantic failure and its diagnostic payload.
     pub fn details(&self) -> &CodexErrorDetails {
         &self.details
+    }
+
+    /// Account proof travels with this exact error and is never rendered or serialized.
+    pub fn set_quota_account_fingerprint(&mut self, fingerprint: Option<String>) {
+        self.quota_account_fingerprint = fingerprint;
+    }
+
+    pub fn quota_account_fingerprint(&self) -> Option<&str> {
+        self.quota_account_fingerprint.as_deref()
     }
 
     /// Whether retrying this request requires switching from WebSocket to HTTP.

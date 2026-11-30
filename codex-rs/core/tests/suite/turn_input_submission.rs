@@ -1151,6 +1151,20 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
                         "Continue."
                     ),
                 ))),
+                previous_turn_id.clone(),
+            )
+            .await
+            .unwrap(),
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::Superseded
+        }
+    );
+    // A routed recovery carries ordinary input for the routing hook, but it
+    // must reject the same stale parent rather than starting or steering.
+    assert_eq!(
+        test.codex
+            .route_continuation_if_idle(
+                user_message_request("Continue after quota exhaustion"),
                 previous_turn_id,
             )
             .await

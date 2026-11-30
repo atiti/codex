@@ -374,6 +374,19 @@ async fn handle_inner(
             )
             .await
         }
+        TurnInputMode::RouteContinuationIfIdle {
+            expected_previous_turn_id,
+        } => {
+            start_if_idle(
+                session,
+                request,
+                submission_id,
+                TurnStartKind::User,
+                Some(expected_previous_turn_id),
+                realtime_handoff_id,
+            )
+            .await
+        }
         TurnInputMode::Steer { expected_turn_id } => {
             steer(
                 session,

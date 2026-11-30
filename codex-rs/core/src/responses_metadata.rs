@@ -266,6 +266,8 @@ pub struct CodexResponsesMetadata {
     pub(crate) subagent_kind: Option<String>,
     pub(crate) thread_source: Option<ThreadSource>,
     pub(crate) turn_trigger: Option<String>,
+    /// Local request-auth check for quota recovery. Never sent to the provider.
+    pub(crate) quota_destination: Option<String>,
     pub(crate) sandbox: Option<String>,
     pub(crate) sandbox_mode: Option<String>,
     pub(crate) auto_review_enabled: Option<bool>,
@@ -340,6 +342,7 @@ impl CodexResponsesMetadata {
             subagent_kind: None,
             thread_source: None,
             turn_trigger: None,
+            quota_destination: None,
             sandbox: None,
             sandbox_mode: None,
             auto_review_enabled: None,

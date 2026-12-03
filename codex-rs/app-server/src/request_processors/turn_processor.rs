@@ -597,35 +597,75 @@ impl TurnRequestProcessor {
             .check_thread_model_provider(thread.config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
-        let quota_parent = if let Some(expected) = params
-            .turn_trigger
-            .as_deref()
-            .and_then(|trigger| trigger.strip_prefix("agentroute_quota_continue:"))
-        {
+        let guarded_continuation = params.turn_trigger.as_deref().and_then(|trigger| {
+            trigger
+                .strip_prefix("agentroute_quota_continue:")
+                .map(|parent| {
+                    (
+                        parent.to_owned(),
+                        codex_features::Feature::AgentRouteQuotaContinuation,
+                    )
+                })
+                .or_else(|| {
+                    trigger
+                        .strip_prefix("agentroute_model_upgrade:")
+                        .map(|parent| {
+                            (
+                                parent.to_owned(),
+                                codex_features::Feature::AgentRouteModelUpgrade,
+                            )
+                        })
+                })
+        });
+        if let Some((expected, feature)) = guarded_continuation.as_ref() {
             use codex_protocol::protocol::CodexErrorInfo;
             use codex_protocol::protocol::EventMsg;
             use codex_rollout::RolloutItem;
 
-            if !self
-                .config
-                .features
-                .enabled(codex_features::Feature::AgentRouteQuotaContinuation)
-            {
-                return Err(invalid_request("AgentRoute quota continuation is disabled"));
+            let quota = *feature == codex_features::Feature::AgentRouteQuotaContinuation;
+            if !self.config.features.enabled(*feature) {
+                return Err(invalid_request(if quota {
+                    "AgentRoute quota continuation is disabled"
+                } else {
+                    "AgentRoute model upgrade is disabled"
+                }));
             }
             if uuid::Uuid::parse_str(expected).is_err()
                 || params.tool_output.is_some()
                 || params.input.is_empty()
+                || (!quota
+                    && (params.parent_turn_id.as_deref() != Some(expected.as_str())
+                        || !matches!(params.input.as_slice(), [V2UserInput::Text { .. }])))
             {
-                return Err(invalid_request("invalid quota continuation request"));
+                return Err(invalid_request(if quota {
+                    "invalid quota continuation request"
+                } else {
+                    "invalid model upgrade continuation request"
+                }));
             }
-            let path = thread
-                .rollout_path()
-                .ok_or_else(|| invalid_request("quota continuation requires persisted history"))?;
+            let path = thread.rollout_path().ok_or_else(|| {
+                invalid_request(if quota {
+                    "quota continuation requires persisted history"
+                } else {
+                    "model upgrade requires persisted history"
+                })
+            })?;
+            if !quota {
+                // turn/completed can reach the caller before the rollout writer drains.
+                thread.flush_rollout().await.map_err(|err| {
+                    internal_error(format!("cannot persist model upgrade source: {err}"))
+                })?;
+            }
             let history = codex_rollout::RolloutRecorder::get_rollout_history(&path)
                 .await
-                .map_err(|err| internal_error(format!("cannot verify quota failure: {err}")))?;
-            let failed = history
+                .map_err(|err| {
+                    if quota {
+                        internal_error(format!("cannot verify quota failure: {err}"))
+                    } else {
+                        internal_error(format!("cannot verify model upgrade source: {err}"))
+                    }
+                })?;
+            let completed = history
                 .get_rollout_items()
                 .iter()
                 .rev()
@@ -633,20 +673,23 @@ impl TurnRequestProcessor {
                     RolloutItem::EventMsg(EventMsg::TurnComplete(turn)) => Some(turn),
                     _ => None,
                 });
-            if !failed.is_some_and(|turn| {
-                turn.turn_id == expected
-                    && turn.error.as_ref().is_some_and(|err| {
-                        err.codex_error_info == Some(CodexErrorInfo::UsageLimitExceeded)
-                    })
+            if !completed.is_some_and(|turn| {
+                turn.turn_id == *expected
+                    && if quota {
+                        turn.error.as_ref().is_some_and(|err| {
+                            err.codex_error_info == Some(CodexErrorInfo::UsageLimitExceeded)
+                        })
+                    } else {
+                        turn.error.is_none()
+                    }
             }) {
-                return Err(invalid_request(
-                    "expected quota-failed turn is no longer current",
-                ));
+                return Err(invalid_request(if quota {
+                    "expected quota-failed turn is no longer current"
+                } else {
+                    "expected successful model upgrade source is no longer current"
+                }));
             }
-            Some(expected.to_owned())
-        } else {
-            None
-        };
+        }
         if let Some(tool_output) = &params.tool_output {
             if !params.input.is_empty() {
                 return Err(invalid_request(
@@ -789,21 +832,30 @@ impl TurnRequestProcessor {
             .with_responses_metadata(params.responsesapi_client_metadata)
             .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
             .with_trace(self.request_trace_context(&request_id).await);
-        let submission = match quota_parent {
-            Some(expected) => {
+        let submission = match guarded_continuation {
+            Some((expected, feature)) => {
+                let quota = feature == codex_features::Feature::AgentRouteQuotaContinuation;
                 let _goal_lock = self.thread_state_manager.lock_goal_resume(thread_id).await;
-                let state_db = thread
-                    .state_db()
-                    .ok_or_else(|| invalid_request("quota continuation requires goal state"))?;
+                let state_db = thread.state_db().ok_or_else(|| {
+                    invalid_request(if quota {
+                        "quota continuation requires goal state"
+                    } else {
+                        "model upgrade requires goal state"
+                    })
+                })?;
                 let goal = state_db
                     .thread_goals()
                     .get_thread_goal(thread_id)
                     .await
                     .map_err(|_| internal_error("cannot verify goal state".to_owned()))?;
-                if goal.is_some() {
-                    return Err(invalid_request(
-                        "quota continuation cannot admit a goal turn",
-                    ));
+                if goal.is_some_and(|goal| {
+                    quota || goal.status != codex_state::ThreadGoalStatus::Complete
+                }) {
+                    return Err(invalid_request(if quota {
+                        "quota continuation cannot admit a goal turn"
+                    } else {
+                        "model upgrade cannot admit a goal turn"
+                    }));
                 }
                 thread.route_continuation_if_idle(request, expected).await
             }

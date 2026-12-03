@@ -651,6 +651,114 @@ async fn turn_start_with_empty_input_runs_model_request() -> Result<()> {
 }
 
 #[tokio::test]
+async fn turn_start_model_upgrade_checks_source_goal_and_applied_route() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .enable_feature(Feature::AgentRouteModelUpgrade)
+        .enable_feature(Feature::Goals)
+        .write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let ThreadStartResponse { thread, .. } = mcp.start_thread(ThreadStartParams::default()).await?;
+    let input = |text: &str| V2UserInput::Text {
+        text: text.to_string(),
+        text_elements: Vec::new(),
+    };
+    let source = mcp
+        .start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![input("Initial request")],
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(source.turn.status, TurnStatus::Completed);
+    let params = TurnStartParams {
+        thread_id: thread.id.clone(),
+        input: vec![input("Automatic upgrade")],
+        turn_trigger: Some(format!("agentroute_model_upgrade:{}", source.turn.id)),
+        parent_turn_id: Some(source.turn.id.clone()),
+        ..Default::default()
+    };
+
+    let paused_goal = mcp
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({
+                "threadId": thread.id,
+                "objective": "A separate paused goal",
+                "status": "paused",
+            })),
+        )
+        .await?;
+    let _: Value = mcp.read_response(paused_goal).await?;
+    let blocked = mcp.send_turn_start_request(params.clone()).await?;
+    let error = mcp
+        .read_stream_until_error_message(RequestId::Integer(blocked))
+        .await?;
+    assert_eq!(
+        error.error.message,
+        "model upgrade cannot admit a goal turn"
+    );
+    let completed_goal = mcp
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({
+                "threadId": thread.id,
+                "status": "complete",
+            })),
+        )
+        .await?;
+    let _: Value = mcp.read_response(completed_goal).await?;
+
+    let wrong_parent = mcp
+        .send_turn_start_request(TurnStartParams {
+            parent_turn_id: None,
+            ..params.clone()
+        })
+        .await?;
+    let error = mcp
+        .read_stream_until_error_message(RequestId::Integer(wrong_parent))
+        .await?;
+    assert_eq!(
+        error.error.message,
+        "invalid model upgrade continuation request"
+    );
+
+    let followup = mcp
+        .start_turn_and_wait_for_completion(params.clone())
+        .await?;
+    assert_eq!(followup.turn.status, TurnStatus::Failed);
+    assert!(followup.turn.error.is_some_and(|error| {
+        error
+            .message
+            .contains("model upgrade did not apply the requested route")
+    }));
+    assert_ne!(followup.turn.id, source.turn.id);
+    let duplicates = server
+        .received_requests()
+        .await
+        .context("mock provider recorded requests")?
+        .into_iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .count();
+    assert_eq!(duplicates, 1, "unrouted follow-up must not sample");
+    let duplicate = mcp.send_turn_start_request(params).await?;
+    let error = mcp
+        .read_stream_until_error_message(RequestId::Integer(duplicate))
+        .await?;
+    assert_eq!(
+        error.error.message,
+        "expected successful model upgrade source is no longer current"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn turn_start_steers_active_turn_and_returns_active_turn_id() -> Result<()> {
     let (release_response, response_gate) = oneshot::channel();
     let (server, _completions) = start_streaming_sse_server(vec![

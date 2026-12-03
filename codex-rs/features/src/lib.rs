@@ -598,6 +598,8 @@ pub enum Feature {
     WorkspaceOwnerUsageNudge,
     /// Allow a guarded continuation of a quota-failed turn.
     AgentRouteQuotaContinuation,
+    /// Allow a guarded continuation to apply an AgentRoute model upgrade.
+    AgentRouteModelUpgrade,
     /// Legacy rollout flag for Responses API WebSocket transport experiments.
     ResponsesWebsockets,
     /// Legacy rollout flag for Responses API WebSocket transport v2 experiments.
@@ -2499,6 +2501,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::AgentRouteQuotaContinuation,
         key: "agentroute_quota_continuation",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::AgentRouteModelUpgrade,
+        key: "agentroute_model_upgrade",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

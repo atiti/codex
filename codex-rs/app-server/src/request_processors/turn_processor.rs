@@ -650,6 +650,12 @@ impl TurnRequestProcessor {
                     "model upgrade requires persisted history"
                 })
             })?;
+            if !quota {
+                // turn/completed can reach the caller before the rollout writer drains.
+                thread.flush_rollout().await.map_err(|err| {
+                    internal_error(format!("cannot persist model upgrade source: {err}"))
+                })?;
+            }
             let history = codex_rollout::RolloutRecorder::get_rollout_history(&path)
                 .await
                 .map_err(|err| {

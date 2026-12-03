@@ -651,7 +651,7 @@ async fn turn_start_with_empty_input_runs_model_request() -> Result<()> {
 }
 
 #[tokio::test]
-async fn turn_start_model_upgrade_admits_one_successful_source() -> Result<()> {
+async fn turn_start_model_upgrade_checks_source_goal_and_applied_route() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = create_mock_responses_server_repeating_assistant("Done").await;
@@ -732,8 +732,21 @@ async fn turn_start_model_upgrade_admits_one_successful_source() -> Result<()> {
     let followup = mcp
         .start_turn_and_wait_for_completion(params.clone())
         .await?;
-    assert_eq!(followup.turn.status, TurnStatus::Completed);
+    assert_eq!(followup.turn.status, TurnStatus::Failed);
+    assert!(followup.turn.error.is_some_and(|error| {
+        error
+            .message
+            .contains("model upgrade did not apply the requested route")
+    }));
     assert_ne!(followup.turn.id, source.turn.id);
+    let duplicates = server
+        .received_requests()
+        .await
+        .context("mock provider recorded requests")?
+        .into_iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .count();
+    assert_eq!(duplicates, 1, "unrouted follow-up must not sample");
     let duplicate = mcp.send_turn_start_request(params).await?;
     let error = mcp
         .read_stream_until_error_message(RequestId::Integer(duplicate))

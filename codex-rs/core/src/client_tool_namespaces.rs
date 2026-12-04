@@ -166,6 +166,39 @@ pub(super) fn recover(input: &mut [ResponseItem], tools: &[Value]) {
     }
 }
 
+/// Decode the legacy MCP `namespace::name` spelling in replayed Responses history.
+pub(super) fn normalize_legacy_mcp_names(input: &mut [ResponseItem]) {
+    fn valid(part: &str) -> bool {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    }
+
+    for item in input {
+        let (name, namespace) = match item {
+            ResponseItem::FunctionCall {
+                name, namespace, ..
+            }
+            | ResponseItem::FunctionCallOutput {
+                name: Some(name),
+                namespace,
+                ..
+            } => (name, namespace),
+            _ => continue,
+        };
+        if namespace.is_none()
+            && let Some((prefix, tool)) = name.split_once("::")
+            && prefix.starts_with("mcp__")
+            && valid(prefix)
+            && valid(tool)
+        {
+            *namespace = Some(prefix.to_string());
+            *name = tool.to_string();
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "client_tool_namespaces_tests.rs"]
 mod tests;

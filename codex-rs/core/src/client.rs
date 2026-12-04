@@ -574,6 +574,7 @@ pub(crate) fn normalize_response_items_for_provider(
             }
         }
         None if provider.is_openai() => {
+            tool_namespaces::normalize_legacy_mcp_names(input);
             input.retain(|item| match item {
                 ResponseItem::Reasoning { id, content, .. } => {
                     id.as_ref()

@@ -104,6 +104,31 @@ async fn resumed_provider_switch_compacts_to_portable_plaintext_summary(
         .clone()
         .context("rollout path")?;
     initial.codex.shutdown_and_wait().await?;
+    let saved_call = json!({
+        "type": "function_call", "name": "mcp__demo__search::_find",
+        "call_id": "call_legacy_search", "arguments": "{}"
+    });
+    let saved_result = json!({
+        "type": "function_call_output", "call_id": "call_legacy_search",
+        "output": "saved search result"
+    });
+    let original = std::fs::read_to_string(&path)?;
+    let mut rollout = std::fs::OpenOptions::new().append(true).open(&path)?;
+    for payload in [&saved_call, &saved_result] {
+        std::io::Write::write_all(
+            &mut rollout,
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": "2026-01-01T00:00:00.000Z",
+                    "type": "response_item",
+                    "payload": payload,
+                })
+            )
+            .as_bytes(),
+        )?;
+    }
+    drop(rollout);
     let resumed = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
@@ -111,7 +136,7 @@ async fn resumed_provider_switch_compacts_to_portable_plaintext_summary(
                 config.model_auto_compact_token_limit = Some(200);
             }
         })
-        .resume(&server, home, path)
+        .resume(&server, home, path.clone())
         .await?;
     if manual {
         resumed.codex.submit(Op::Compact).await?;
@@ -140,6 +165,21 @@ async fn resumed_provider_switch_compacts_to_portable_plaintext_summary(
     third.codex.shutdown_and_wait().await?;
     let requests = mock.requests();
     assert_eq!(requests.len(), 4);
+    let compact_input = requests[1].input();
+    assert!(compact_input.iter().any(|item| {
+        item["type"] == "function_call"
+            && item["name"] == "_find"
+            && item["namespace"] == "mcp__demo__search"
+            && item["call_id"] == "call_legacy_search"
+    }));
+    assert!(compact_input.iter().any(|item| {
+        item["type"] == "function_call_output"
+            && item["call_id"] == "call_legacy_search"
+            && item["output"] == "saved search result"
+    }));
+    let final_rollout = std::fs::read_to_string(&path)?;
+    assert!(final_rollout.starts_with(&original));
+    assert!(final_rollout.contains("mcp__demo__search::_find"));
     for request in &requests[1..] {
         assert!(!request.input().iter().any(|item| {
             item.get("encrypted_content") == Some(&json!("AZURE_ONLY_CIPHERTEXT"))

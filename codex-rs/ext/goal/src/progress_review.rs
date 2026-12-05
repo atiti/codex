@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::progress_evidence::OVERSIZED_REASON;
 use crate::progress_evidence::evidence_packet;
 use crate::progress_evidence::finish_packet;
 use crate::progress_evidence::next_review_decision;
@@ -44,6 +45,62 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsageInfo;
 
 const INTERVAL: Duration = Duration::from_secs(600);
+
+type ReviewerResponse = (
+    String,
+    Option<codex_protocol::protocol::TokenUsage>,
+    String,
+    String,
+);
+type ParsedReview = Result<crate::progress_evidence::Verdict, (&'static str, usize)>;
+
+async fn review_with_reason_retry<R, C>(
+    evidence: &str,
+    checkpoint: Option<&str>,
+    current_model: Option<&str>,
+    mut review: impl FnMut(String) -> R,
+    still_current: impl FnOnce() -> C,
+) -> Result<
+    (
+        ParsedReview,
+        Option<codex_protocol::protocol::TokenUsage>,
+        String,
+        String,
+    ),
+    String,
+>
+where
+    R: Future<Output = Result<ReviewerResponse, String>>,
+    C: Future<Output = bool>,
+{
+    let (mut raw, mut usage, mut model, mut provider) =
+        review(finish_packet(evidence, checkpoint, current_model)).await?;
+    let mut verdict = parse_verdict(&raw);
+    if matches!(verdict, Err(OVERSIZED_REASON)) && still_current().await {
+        let retry_evidence = format!(
+            "The first review exceeded the reason byte limit. Return a fresh JSON verdict with a reason of at most 500 UTF-8 bytes. Prioritize specific evidence and the next action.\n{evidence}"
+        );
+        let (retry_raw, retry_usage, retry_model, retry_provider) =
+            review(finish_packet(&retry_evidence, checkpoint, current_model)).await?;
+        usage = match (usage, retry_usage) {
+            (Some(first), Some(mut second))
+                if model == retry_model && provider == retry_provider =>
+            {
+                second.add_assign(&first);
+                Some(second)
+            }
+            _ => None,
+        };
+        (raw, model, provider) = (retry_raw, retry_model, retry_provider);
+        verdict = parse_verdict(&raw);
+    }
+    Ok((
+        verdict.map_err(|error| (error, raw.len())),
+        usage,
+        model,
+        provider,
+    ))
+}
 
 type EnableCheck<C> = dyn Fn(&C) -> Option<PathBuf> + Send + Sync;
 
@@ -483,10 +540,21 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                         )
                         .await;
                     let current_model = thread.current_turn_model(&turn_id).await;
-                    let prompt =
-                        finish_packet(&prompt, checkpoint.as_deref(), current_model.as_deref());
-                    let result = thread.review_progress(&turn_id, prompt).await;
-                    let Ok((raw, usage, model, provider)) = result else {
+                    let review = review_with_reason_retry(
+                        &prompt,
+                        checkpoint.as_deref(),
+                        current_model.as_deref(),
+                        |packet| thread.review_progress(&turn_id, packet),
+                        || async {
+                            thread
+                                .conversation_history_snapshot()
+                                .await
+                                .user_message_revision()
+                                == revision
+                        },
+                    )
+                    .await;
+                    let Ok((parsed, usage, model, provider)) = review else {
                         thread
                             .report_goal_completion_review(
                                 &turn_id,
@@ -495,15 +563,11 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                             .await;
                         continue;
                     };
-                    let verdict = match parse_verdict(&raw) {
+                    let verdict = match parsed {
                         Ok(verdict) => verdict,
-                        Err(error) => {
+                        Err((error, response_bytes)) => {
                             // Keep private reviewer output out of diagnostics and rollouts.
-                            tracing::warn!(
-                                error,
-                                response_bytes = raw.len(),
-                                "invalid progress verdict"
-                            );
+                            tracing::warn!(error, response_bytes, "invalid progress verdict");
                             thread
                                 .report_goal_completion_review(
                                     &turn_id,

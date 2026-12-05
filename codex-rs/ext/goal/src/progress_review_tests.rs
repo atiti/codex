@@ -389,3 +389,81 @@ fn saved_review_rebases_only_for_matching_durable_input() {
     rebase_review_revision(&previous, &identity, 1, Some("same"));
     assert_eq!(previous.0.lock().unwrap().as_ref().unwrap().0, 2);
 }
+
+#[tokio::test]
+async fn oversized_reason_retries_once_and_uses_the_second_verdict() {
+    let oversized = serde_json::json!({"decision":"continue", "reason":"é".repeat(501)});
+    let shorter = serde_json::json!({"decision":"adjust", "reason":"Verify the live result."});
+    let mut responses = [oversized, shorter].into_iter();
+    let mut packets = Vec::new();
+
+    let (verdict, _, _, _) = super::review_with_reason_retry(
+        "Observed that the test passed.",
+        Some("Check production acceptance."),
+        Some("working-model"),
+        |packet| {
+            packets.push(packet);
+            std::future::ready(Ok((
+                responses.next().unwrap().to_string(),
+                None,
+                "reviewer".into(),
+                "provider".into(),
+            )))
+        },
+        || std::future::ready(true),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        verdict.unwrap(),
+        Verdict {
+            decision: "adjust".into(),
+            reason: "Verify the live result.".into(),
+            model_tier: None,
+        }
+    );
+    let [first, retry] = packets.as_slice() else {
+        panic!("expected exactly two reviewer calls");
+    };
+    assert!(!first.contains("500 UTF-8 bytes"));
+    assert!(retry.contains("500 UTF-8 bytes"));
+    assert!(retry.contains("Observed that the test passed."));
+    assert!(retry.contains("Check production acceptance."));
+}
+
+#[tokio::test]
+async fn retry_is_bounded_and_skips_stale_or_other_invalid_verdicts() {
+    let oversized = serde_json::json!({"decision":"continue", "reason":"x".repeat(1001)});
+    let malformed = serde_json::json!({"decision":"unknown", "reason":"x".repeat(1001)});
+    for (response, current, expected_calls, expected_error) in [
+        (&oversized, true, 2, super::OVERSIZED_REASON),
+        (&oversized, false, 1, super::OVERSIZED_REASON),
+        (&malformed, true, 1, "unknown decision"),
+    ] {
+        let mut calls = 0;
+        let raw = response.to_string();
+        let (verdict, _, _, _) = super::review_with_reason_retry(
+            "Evidence",
+            None,
+            None,
+            |_| {
+                calls += 1;
+                std::future::ready(Ok((
+                    raw.clone(),
+                    None,
+                    "reviewer".into(),
+                    "provider".into(),
+                )))
+            },
+            || std::future::ready(current),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (calls, verdict),
+            (expected_calls, Err((expected_error, raw.len())))
+        );
+    }
+}

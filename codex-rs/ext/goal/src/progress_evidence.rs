@@ -11,6 +11,8 @@ const RENDERED_REVIEW_LIMIT: usize = 36_000;
 const REVIEW_MARKERS: usize =
     "<progress_review_evidence>".len() + "</progress_review_evidence>".len();
 
+pub(crate) const OVERSIZED_REASON: &str = "reason exceeds 1000 UTF-8 bytes";
+
 pub(crate) const REPEATED_ADJUST_NOTICE: &str = "The same adjust reason repeated on this user revision. Replan or ask the user before continuing the same approach.";
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -57,7 +59,7 @@ pub(crate) fn parse_verdict(raw: &str) -> Result<Verdict, &'static str> {
         return Err("empty reason");
     }
     if verdict.reason.len() > 1000 {
-        return Err("reason exceeds 1000 UTF-8 bytes");
+        return Err(OVERSIZED_REASON);
     }
     Ok(verdict)
 }

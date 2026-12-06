@@ -58,7 +58,7 @@ async fn review_with_reason_retry<R, C>(
     evidence: &str,
     checkpoint: Option<&str>,
     current_model: Option<&str>,
-    mut review: impl FnMut(String) -> R,
+    mut review: impl FnMut(String, bool) -> R,
     still_current: impl FnOnce() -> C,
 ) -> Result<
     (
@@ -74,14 +74,11 @@ where
     C: Future<Output = bool>,
 {
     let (mut raw, mut usage, mut model, mut provider) =
-        review(finish_packet(evidence, checkpoint, current_model)).await?;
+        review(finish_packet(evidence, checkpoint, current_model), false).await?;
     let mut verdict = parse_verdict(&raw);
     if matches!(verdict, Err(OVERSIZED_REASON)) && still_current().await {
-        let retry_evidence = format!(
-            "The first review exceeded the reason byte limit. Return a fresh JSON verdict with a reason of at most 500 UTF-8 bytes. Prioritize specific evidence and the next action.\n{evidence}"
-        );
         let (retry_raw, retry_usage, retry_model, retry_provider) =
-            review(finish_packet(&retry_evidence, checkpoint, current_model)).await?;
+            review(finish_packet(evidence, checkpoint, current_model), true).await?;
         usage = match (usage, retry_usage) {
             (Some(first), Some(mut second))
                 if model == retry_model && provider == retry_provider =>
@@ -544,7 +541,7 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                         &prompt,
                         checkpoint.as_deref(),
                         current_model.as_deref(),
-                        |packet| thread.review_progress(&turn_id, packet),
+                        |packet, shorter| thread.review_progress(&turn_id, packet, shorter),
                         || async {
                             thread
                                 .conversation_history_snapshot()
@@ -554,6 +551,25 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                         },
                     )
                     .await;
+                    if thread.current_turn_model(&turn_id).await.is_none() {
+                        break;
+                    }
+                    if thread
+                        .conversation_history_snapshot()
+                        .await
+                        .user_message_revision()
+                        != revision
+                    {
+                        thread
+                            .report_goal_completion_review(
+                                &turn_id,
+                                "Progress review superseded by new user input; it will be retried."
+                                    .to_string(),
+                            )
+                            .await;
+                        signals.notify.notify_one();
+                        continue;
+                    }
                     let Ok((parsed, usage, model, provider)) = review else {
                         thread
                             .report_goal_completion_review(
@@ -577,25 +593,6 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                             continue;
                         }
                     };
-                    if thread.current_turn_model(&turn_id).await.is_none() {
-                        break;
-                    }
-                    if thread
-                        .conversation_history_snapshot()
-                        .await
-                        .user_message_revision()
-                        != revision
-                    {
-                        thread
-                            .report_goal_completion_review(
-                                &turn_id,
-                                "Progress review superseded by new user input; it will be retried."
-                                    .to_string(),
-                            )
-                            .await;
-                        signals.notify.notify_one();
-                        continue;
-                    }
                     if let Some(db) = &state_db {
                         let current_goal = db.thread_goals().get_thread_goal(thread_id).await;
                         let Ok(current_goal) = current_goal else {

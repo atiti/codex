@@ -150,7 +150,7 @@ async fn progress_reviewer_runs_for_an_ordinary_active_turn() -> Result<()> {
                 "decision",
                 r#"{"decision":"adjust","reason":"Return to the requested feature"}"#,
             ),
-            ev_completed_with_tokens("retry", 123),
+            ev_completed_with_tokens("retry", /*total_tokens*/ 123),
         ])),
     )
     .await;
@@ -193,13 +193,21 @@ async fn progress_reviewer_runs_for_an_ordinary_active_turn() -> Result<()> {
     .await;
     let (result, usage, model, provider) = test
         .codex
-        .review_progress(&turn_id, "review recent trajectory".into(), false)
+        .review_progress(
+            &turn_id,
+            "review recent trajectory".into(),
+            /*shorter_reason*/ false,
+        )
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(result.contains("adjust"));
     let (retry_result, retry_usage, _, _) = test
         .codex
-        .review_progress(&turn_id, "review recent trajectory".into(), true)
+        .review_progress(
+            &turn_id,
+            "review recent trajectory".into(),
+            /*shorter_reason*/ true,
+        )
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(retry_result.contains("adjust"));
@@ -429,7 +437,11 @@ async fn reviewer_github_tool_test(scenario: ReviewerGitHubScenario) -> Result<(
     })
     .await;
     test.codex
-        .review_progress(&turn_id, "inspect PR 136".into(), false)
+        .review_progress(
+            &turn_id,
+            "inspect PR 136".into(),
+            /*shorter_reason*/ false,
+        )
         .await
         .map_err(anyhow::Error::msg)?;
     let requests = reviewer.requests();

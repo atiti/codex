@@ -139,6 +139,21 @@ async fn progress_reviewer_runs_for_an_ordinary_active_turn() -> Result<()> {
         ])),
     )
     .await;
+    let retry_reviewer = mount_response_once_match(
+        &review_server,
+        |request: &wiremock::Request| {
+            String::from_utf8_lossy(&request.body).contains("500 UTF-8 bytes")
+        },
+        sse_response(sse(vec![
+            ev_response_created("retry"),
+            ev_assistant_message(
+                "decision",
+                r#"{"decision":"adjust","reason":"Return to the requested feature"}"#,
+            ),
+            ev_completed_with_tokens("retry", 123),
+        ])),
+    )
+    .await;
     let review_url = format!("{}/v1", review_server.uri());
     let test = test_codex()
         .with_pre_build_hook(|home| {
@@ -178,10 +193,24 @@ async fn progress_reviewer_runs_for_an_ordinary_active_turn() -> Result<()> {
     .await;
     let (result, usage, model, provider) = test
         .codex
-        .review_progress(&turn_id, "review recent trajectory".into())
+        .review_progress(&turn_id, "review recent trajectory".into(), false)
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(result.contains("adjust"));
+    let (retry_result, retry_usage, _, _) = test
+        .codex
+        .review_progress(&turn_id, "review recent trajectory".into(), true)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(retry_result.contains("adjust"));
+    assert_eq!(retry_usage.map(|usage| usage.input_tokens), Some(123));
+    let retry_request = retry_reviewer.single_request();
+    assert!(
+        retry_request
+            .instructions_text()
+            .contains("500 UTF-8 bytes")
+    );
+    assert!(retry_request.body_contains_text("review recent trajectory"));
     assert_eq!(model, "independent-review-model");
     assert_eq!(provider, "review-provider");
     let hook_log = std::fs::read_to_string(test.codex_home_path().join("review_hook.log"))?;
@@ -400,7 +429,7 @@ async fn reviewer_github_tool_test(scenario: ReviewerGitHubScenario) -> Result<(
     })
     .await;
     test.codex
-        .review_progress(&turn_id, "inspect PR 136".into())
+        .review_progress(&turn_id, "inspect PR 136".into(), false)
         .await
         .map_err(anyhow::Error::msg)?;
     let requests = reviewer.requests();

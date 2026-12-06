@@ -401,8 +401,8 @@ async fn oversized_reason_retries_once_and_uses_the_second_verdict() {
         "Observed that the test passed.",
         Some("Check production acceptance."),
         Some("working-model"),
-        |packet| {
-            packets.push(packet);
+        |packet, shorter| {
+            packets.push((packet, shorter));
             std::future::ready(Ok((
                 responses.next().unwrap().to_string(),
                 None,
@@ -426,10 +426,11 @@ async fn oversized_reason_retries_once_and_uses_the_second_verdict() {
     let [first, retry] = packets.as_slice() else {
         panic!("expected exactly two reviewer calls");
     };
-    assert!(!first.contains("500 UTF-8 bytes"));
-    assert!(retry.contains("500 UTF-8 bytes"));
-    assert!(retry.contains("Observed that the test passed."));
-    assert!(retry.contains("Check production acceptance."));
+    assert!(!first.1);
+    assert!(retry.1);
+    assert_eq!(first.0, retry.0);
+    assert!(retry.0.contains("Observed that the test passed."));
+    assert!(retry.0.contains("Check production acceptance."));
 }
 
 #[tokio::test]
@@ -447,7 +448,7 @@ async fn retry_is_bounded_and_skips_stale_or_other_invalid_verdicts() {
             "Evidence",
             None,
             None,
-            |_| {
+            |_, _| {
                 calls += 1;
                 std::future::ready(Ok((
                     raw.clone(),
@@ -465,5 +466,46 @@ async fn retry_is_bounded_and_skips_stale_or_other_invalid_verdicts() {
             (calls, verdict),
             (expected_calls, Err((expected_error, raw.len())))
         );
+    }
+}
+
+#[tokio::test]
+async fn retry_usage_is_combined_only_when_both_attempts_have_same_route() {
+    use codex_protocol::protocol::TokenUsage;
+    let oversized =
+        serde_json::json!({"decision":"continue", "reason":"x".repeat(1001)}).to_string();
+    let valid = serde_json::json!({"decision":"continue", "reason":"Proceed"}).to_string();
+    for (first, second, second_provider, expected) in [
+        (Some(3), Some(5), "provider", Some(8)),
+        (None, Some(5), "provider", None),
+        (Some(3), None, "provider", None),
+        (Some(3), Some(5), "other", None),
+    ] {
+        let mut results = [
+            (oversized.clone(), first, "provider"),
+            (valid.clone(), second, second_provider),
+        ]
+        .into_iter();
+        let (_, usage, _, _) = super::review_with_reason_retry(
+            "evidence",
+            None,
+            None,
+            |_, _| {
+                let (raw, count, provider) = results.next().unwrap();
+                std::future::ready(Ok((
+                    raw,
+                    count.map(|input_tokens| TokenUsage {
+                        input_tokens,
+                        ..Default::default()
+                    }),
+                    "model".into(),
+                    provider.into(),
+                )))
+            },
+            || std::future::ready(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.map(|u| u.input_tokens), expected);
     }
 }

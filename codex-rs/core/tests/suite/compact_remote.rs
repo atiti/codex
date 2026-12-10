@@ -729,6 +729,76 @@ async fn provider_automatic_compaction_uses_v2_responses_endpoint(
     Ok(())
 }
 
+#[test_case(false; "without_compact_prompt_keeps_the_opaque_checkpoint")]
+#[test_case(true; "compact_prompt_installs_a_plaintext_summary")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_compaction_follows_compact_prompt(plaintext: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let test = test_codex()
+        .with_config(move |config| {
+            config.model_auto_compact_token_limit = Some(200);
+            if plaintext {
+                config.compact_prompt = Some("Write a portable handoff summary.".to_string());
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let compaction_events = if plaintext {
+        vec![
+            responses::ev_assistant_message("summary", "PLAINTEXT_AUTOMATIC_SUMMARY"),
+            responses::ev_completed("response-compact"),
+        ]
+    } else {
+        vec![
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "compaction",
+                    "encrypted_content": "OPAQUE_AUTOMATIC_SUMMARY",
+                }
+            }),
+            responses::ev_completed("response-compact"),
+        ]
+    };
+    let response_mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                responses::ev_assistant_message("message-1", "before automatic compaction"),
+                responses::ev_completed_with_tokens("response-1", /*total_tokens*/ 500),
+            ]),
+            sse(compaction_events),
+            sse(vec![
+                responses::ev_assistant_message("message-2", "after automatic compaction"),
+                responses::ev_completed("response-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    test.submit_turn("before automatic compact").await?;
+    test.submit_turn("after automatic compact").await?;
+
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 3);
+    let triggers = requests[1].inputs_of_type("compaction_trigger").len();
+    let opaque_checkpoint = requests[2]
+        .input()
+        .iter()
+        .any(|item| item["type"] == "compaction");
+    if plaintext {
+        assert_eq!(triggers, 0);
+        assert!(requests[2].body_contains_text("PLAINTEXT_AUTOMATIC_SUMMARY"));
+        assert!(!opaque_checkpoint);
+    } else {
+        assert_eq!(triggers, 1);
+        assert!(opaque_checkpoint);
+    }
+    Ok(())
+}
+
 #[test_case(None, "image_url"; "default_trims_images")]
 #[test_case(Some(false), "image_url"; "disabled_preserves_images")]
 #[test_case(None, "file_id"; "default_trims_file_images")]

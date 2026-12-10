@@ -94,10 +94,10 @@ jobs:
           just test --locked --target '${{ matrix.target }}' \
             -p codex-goal-extension -p codex-thread-store \
             -p codex-protocol -p codex-code-mode-protocol
-      - name: Run remote compaction attempt regression
+      - name: Run remote compaction and progress reviewer regressions
         run: |
           just test --locked --target '${{ matrix.target }}' \
-            -p codex-core -E 'test(staged_recovery) | test(staged_compaction) | test(oversized_compaction) | test(oversized_remote_compaction)'
+            -p codex-core -E 'test(staged_recovery) | test(staged_compaction) | test(oversized_compaction) | test(oversized_remote_compaction) | test(progress_reviewer_runs_for_an_ordinary_active_turn)'
       # Explicit saves run even when a build/test failed, retaining useful work.
       # Run/attempt suffixes allow warmed caches to advance without overwriting keys.
       - name: Save Cargo registry and Git sources

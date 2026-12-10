@@ -87,7 +87,8 @@ pub(super) async fn maybe_start(
         return;
     }
 
-    if crate::client_provider_history::requires_portable_compaction(
+    if crate::client_provider_history::auto_compaction_is_portable(
+        turn_context.config.compact_prompt.as_deref(),
         sess.clone_history().await.annotated_items(),
         &turn_context.model_provider_id(),
     ) {

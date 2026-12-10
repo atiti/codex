@@ -51,6 +51,11 @@ async fn exact_active_pr_prompt_shows_overlap_without_claiming_it() -> Result<()
                 ev_completed("prompt"),
             ]),
             sse(vec![
+                ev_response_created("resumed"),
+                ev_assistant_message("resumed-done", "I still have the other task's claim"),
+                ev_completed("resumed"),
+            ]),
+            sse(vec![
                 ev_response_created("feature-disabled"),
                 ev_assistant_message("feature-disabled-done", "Task awareness is disabled"),
                 ev_completed("feature-disabled"),
@@ -100,6 +105,7 @@ async fn exact_active_pr_prompt_shows_overlap_without_claiming_it() -> Result<()
     let prompt_task = test_codex()
         .with_home(home.clone())
         .with_model("gpt-5.5")
+        .with_model_info_override("gpt-5.5", |model| model.use_responses_lite = true)
         .with_pre_build_hook(|home| {
             let script = home.join("task-route.py");
             std::fs::write(
@@ -116,6 +122,8 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
             .expect("write hook configuration");
         })
         .with_config(|config| {
+            config.model_provider.name = "Azure".into();
+            config.model_provider_id = "agentroute-azure".into();
             core_test_support::hooks::trust_discovered_hooks(config);
             config
                 .features
@@ -162,14 +170,68 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
     );
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
-    assert!(requests[2].input().iter().any(|item| {
-        item["role"] == "assistant" && item.to_string().contains("task_work_overlap")
-    }));
+    let overlap = requests[2]
+        .input()
+        .into_iter()
+        .find(|item| {
+            item["role"] == "assistant" && item.to_string().contains("<task_work_overlap>")
+        })
+        .expect("overlap in the Azure request");
+    let overlap_text = overlap["content"][0]["text"]
+        .as_str()
+        .expect("overlap text");
+    assert_eq!(overlap["status"], "completed");
+    assert_eq!(
+        overlap["content"],
+        json!([{"type": "output_text", "text": overlap_text, "annotations": [], "logprobs": []}])
+    );
     assert_eq!(
         db.task_work_owners(prompt_task.session_configured.session_id.into(), &[])
             .await?,
         owners
     );
+
+    let rollout = prompt_task
+        .session_configured
+        .rollout_path
+        .clone()
+        .expect("saved overlap rollout");
+    prompt_task.codex.shutdown_and_wait().await?;
+    let saved = std::fs::read_to_string(&rollout)?;
+    assert!(saved.lines().any(|line| {
+        let entry: serde_json::Value = serde_json::from_str(line).expect("saved rollout row");
+        let message = &entry["payload"];
+        entry["type"] == "response_item"
+            && message["role"] == "assistant"
+            && message.get("status").is_none()
+            && message["content"][0]["type"] == "input_text"
+            && message["content"][0]["text"] == overlap_text
+    }));
+    let resumed = test_codex()
+        .with_model("gpt-5.5")
+        .with_model_info_override("gpt-5.5", |model| model.use_responses_lite = true)
+        .with_config(|config| {
+            config.model_provider.name = "Azure".into();
+            config.model_provider_id = "agentroute-azure".into();
+        })
+        .resume(&server, home.clone(), rollout.clone())
+        .await?;
+    resumed
+        .submit_turn("Continue from the saved context")
+        .await?;
+    resumed.codex.shutdown_and_wait().await?;
+    assert!(std::fs::read(rollout)?.starts_with(saved.as_bytes()));
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    let retained_overlap = requests[3]
+        .input()
+        .into_iter()
+        .find(|item| {
+            item["role"] == "assistant" && item.to_string().contains("<task_work_overlap>")
+        })
+        .expect("retained overlap in the Azure request");
+    assert_eq!(retained_overlap["status"], overlap["status"]);
+    assert_eq!(retained_overlap["content"], overlap["content"]);
 
     let task_awareness_disabled = test_codex()
         .with_home(home)
@@ -222,8 +284,8 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","mode
     .await;
     assert!(disabled_notice_ids.is_empty());
     let requests = mock.requests();
-    assert_eq!(requests.len(), 4);
-    assert!(!requests[3].input().iter().any(|item| {
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[4].input().iter().any(|item| {
         item["role"] == "assistant" && item.to_string().contains("task_work_overlap")
     }));
     Ok(())

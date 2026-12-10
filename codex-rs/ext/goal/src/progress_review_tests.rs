@@ -389,3 +389,123 @@ fn saved_review_rebases_only_for_matching_durable_input() {
     rebase_review_revision(&previous, &identity, 1, Some("same"));
     assert_eq!(previous.0.lock().unwrap().as_ref().unwrap().0, 2);
 }
+
+#[tokio::test]
+async fn oversized_reason_retries_once_and_uses_the_second_verdict() {
+    let oversized = serde_json::json!({"decision":"continue", "reason":"é".repeat(501)});
+    let shorter = serde_json::json!({"decision":"adjust", "reason":"Verify the live result."});
+    let mut responses = [oversized, shorter].into_iter();
+    let mut packets = Vec::new();
+
+    let (verdict, _, _, _) = super::review_with_reason_retry(
+        "Observed that the test passed.",
+        Some("Check production acceptance."),
+        Some("working-model"),
+        |packet, shorter| {
+            packets.push((packet, shorter));
+            std::future::ready(Ok((
+                responses.next().unwrap().to_string(),
+                None,
+                "reviewer".into(),
+                "provider".into(),
+            )))
+        },
+        || std::future::ready(true),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        verdict.unwrap(),
+        Verdict {
+            decision: "adjust".into(),
+            reason: "Verify the live result.".into(),
+            model_tier: None,
+        }
+    );
+    let [first, retry] = packets.as_slice() else {
+        panic!("expected exactly two reviewer calls");
+    };
+    assert!(!first.1);
+    assert!(retry.1);
+    assert_eq!(first.0, retry.0);
+    assert!(retry.0.contains("Observed that the test passed."));
+    assert!(retry.0.contains("Check production acceptance."));
+}
+
+#[tokio::test]
+async fn retry_is_bounded_and_skips_stale_or_other_invalid_verdicts() {
+    let oversized = serde_json::json!({"decision":"continue", "reason":"x".repeat(1001)});
+    let malformed = serde_json::json!({"decision":"unknown", "reason":"x".repeat(1001)});
+    for (response, current, expected_calls, expected_error) in [
+        (&oversized, true, 2, super::OVERSIZED_REASON),
+        (&oversized, false, 1, super::OVERSIZED_REASON),
+        (&malformed, true, 1, "unknown decision"),
+    ] {
+        let mut calls = 0;
+        let raw = response.to_string();
+        let (verdict, _, _, _) = super::review_with_reason_retry(
+            "Evidence",
+            None,
+            None,
+            |_, _| {
+                calls += 1;
+                std::future::ready(Ok((
+                    raw.clone(),
+                    None,
+                    "reviewer".into(),
+                    "provider".into(),
+                )))
+            },
+            || std::future::ready(current),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (calls, verdict),
+            (expected_calls, Err((expected_error, raw.len())))
+        );
+    }
+}
+
+#[tokio::test]
+async fn retry_usage_is_combined_only_when_both_attempts_have_same_route() {
+    use codex_protocol::protocol::TokenUsage;
+    let oversized =
+        serde_json::json!({"decision":"continue", "reason":"x".repeat(1001)}).to_string();
+    let valid = serde_json::json!({"decision":"continue", "reason":"Proceed"}).to_string();
+    for (first, second, second_provider, expected) in [
+        (Some(3), Some(5), "provider", Some(8)),
+        (None, Some(5), "provider", None),
+        (Some(3), None, "provider", None),
+        (Some(3), Some(5), "other", None),
+    ] {
+        let mut results = [
+            (oversized.clone(), first, "provider"),
+            (valid.clone(), second, second_provider),
+        ]
+        .into_iter();
+        let (_, usage, _, _) = super::review_with_reason_retry(
+            "evidence",
+            None,
+            None,
+            |_, _| {
+                let (raw, count, provider) = results.next().unwrap();
+                std::future::ready(Ok((
+                    raw,
+                    count.map(|input_tokens| TokenUsage {
+                        input_tokens,
+                        ..Default::default()
+                    }),
+                    "model".into(),
+                    provider.into(),
+                )))
+            },
+            || std::future::ready(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.map(|u| u.input_tokens), expected);
+    }
+}

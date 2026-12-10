@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::progress_evidence::OVERSIZED_REASON;
 use crate::progress_evidence::evidence_packet;
 use crate::progress_evidence::finish_packet;
 use crate::progress_evidence::next_review_decision;
@@ -44,6 +45,59 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsageInfo;
 
 const INTERVAL: Duration = Duration::from_secs(600);
+
+type ReviewerResponse = (
+    String,
+    Option<codex_protocol::protocol::TokenUsage>,
+    String,
+    String,
+);
+type ParsedReview = Result<crate::progress_evidence::Verdict, (&'static str, usize)>;
+
+async fn review_with_reason_retry<R, C>(
+    evidence: &str,
+    checkpoint: Option<&str>,
+    current_model: Option<&str>,
+    mut review: impl FnMut(String, bool) -> R,
+    still_current: impl FnOnce() -> C,
+) -> Result<
+    (
+        ParsedReview,
+        Option<codex_protocol::protocol::TokenUsage>,
+        String,
+        String,
+    ),
+    String,
+>
+where
+    R: Future<Output = Result<ReviewerResponse, String>>,
+    C: Future<Output = bool>,
+{
+    let (mut raw, mut usage, mut model, mut provider) =
+        review(finish_packet(evidence, checkpoint, current_model), false).await?;
+    let mut verdict = parse_verdict(&raw);
+    if matches!(verdict, Err(OVERSIZED_REASON)) && still_current().await {
+        let (retry_raw, retry_usage, retry_model, retry_provider) =
+            review(finish_packet(evidence, checkpoint, current_model), true).await?;
+        usage = match (usage, retry_usage) {
+            (Some(first), Some(mut second))
+                if model == retry_model && provider == retry_provider =>
+            {
+                second.add_assign(&first);
+                Some(second)
+            }
+            _ => None,
+        };
+        (raw, model, provider) = (retry_raw, retry_model, retry_provider);
+        verdict = parse_verdict(&raw);
+    }
+    Ok((
+        verdict.map_err(|error| (error, raw.len())),
+        usage,
+        model,
+        provider,
+    ))
+}
 
 type EnableCheck<C> = dyn Fn(&C) -> Option<PathBuf> + Send + Sync;
 
@@ -483,36 +537,20 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                         )
                         .await;
                     let current_model = thread.current_turn_model(&turn_id).await;
-                    let prompt =
-                        finish_packet(&prompt, checkpoint.as_deref(), current_model.as_deref());
-                    let result = thread.review_progress(&turn_id, prompt).await;
-                    let Ok((raw, usage, model, provider)) = result else {
-                        thread
-                            .report_goal_completion_review(
-                                &turn_id,
-                                "Progress review unavailable; work continues.".to_string(),
-                            )
-                            .await;
-                        continue;
-                    };
-                    let verdict = match parse_verdict(&raw) {
-                        Ok(verdict) => verdict,
-                        Err(error) => {
-                            // Keep private reviewer output out of diagnostics and rollouts.
-                            tracing::warn!(
-                                error,
-                                response_bytes = raw.len(),
-                                "invalid progress verdict"
-                            );
+                    let review = review_with_reason_retry(
+                        &prompt,
+                        checkpoint.as_deref(),
+                        current_model.as_deref(),
+                        |packet, shorter| thread.review_progress(&turn_id, packet, shorter),
+                        || async {
                             thread
-                                .report_goal_completion_review(
-                                    &turn_id,
-                                    format!("Progress review returned an invalid verdict ({error}); work continues."),
-                                )
-                                .await;
-                            continue;
-                        }
-                    };
+                                .conversation_history_snapshot()
+                                .await
+                                .user_message_revision()
+                                == revision
+                        },
+                    )
+                    .await;
                     if thread.current_turn_model(&turn_id).await.is_none() {
                         break;
                     }
@@ -532,6 +570,29 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                         signals.notify.notify_one();
                         continue;
                     }
+                    let Ok((parsed, usage, model, provider)) = review else {
+                        thread
+                            .report_goal_completion_review(
+                                &turn_id,
+                                "Progress review unavailable; work continues.".to_string(),
+                            )
+                            .await;
+                        continue;
+                    };
+                    let verdict = match parsed {
+                        Ok(verdict) => verdict,
+                        Err((error, response_bytes)) => {
+                            // Keep private reviewer output out of diagnostics and rollouts.
+                            tracing::warn!(error, response_bytes, "invalid progress verdict");
+                            thread
+                                .report_goal_completion_review(
+                                    &turn_id,
+                                    format!("Progress review returned an invalid verdict ({error}); work continues."),
+                                )
+                                .await;
+                            continue;
+                        }
+                    };
                     if let Some(db) = &state_db {
                         let current_goal = db.thread_goals().get_thread_goal(thread_id).await;
                         let Ok(current_goal) = current_goal else {

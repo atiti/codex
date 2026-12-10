@@ -110,6 +110,18 @@ pub(crate) fn explicit_plaintext_compaction(prompt: Option<&str>) -> bool {
     prompt.is_some_and(|prompt| !prompt.trim().is_empty())
 }
 
+/// Automatic compaction follows the manual rule. A non-empty compact_prompt asks for a
+/// portable plaintext summary instead of the provider's opaque checkpoint, so the
+/// conversation can later move to another provider or account.
+pub(crate) fn auto_compaction_is_portable(
+    compact_prompt: Option<&str>,
+    history: &[ResponseItemEnvelope],
+    provider_id: &str,
+) -> bool {
+    explicit_plaintext_compaction(compact_prompt)
+        || requires_portable_compaction(history, provider_id)
+}
+
 /// Mixed and legacy model outputs need a portable summary. Homogeneous owned
 /// checkpoints retain native compaction; an explicit compact_prompt can recover them.
 pub(crate) fn requires_portable_compaction(
@@ -140,3 +152,7 @@ pub(crate) fn requires_portable_compaction(
             }
     })
 }
+
+#[cfg(test)]
+#[path = "client_provider_history_tests.rs"]
+mod tests;

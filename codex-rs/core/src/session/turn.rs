@@ -275,10 +275,13 @@ pub(crate) async fn run_turn(
         .await;
         return Ok(None);
     }
-    let quota_continuation = turn_context
-        .turn_metadata_state
-        .current_turn_trigger()
+    let turn_trigger = turn_context.turn_metadata_state.current_turn_trigger();
+    let quota_continuation = turn_trigger
+        .as_deref()
         .is_some_and(|trigger| trigger.starts_with("agentroute_quota_continue:"));
+    let model_upgrade = turn_trigger
+        .as_deref()
+        .is_some_and(|trigger| trigger.starts_with("agentroute_model_upgrade:"));
     let mut hook_outcomes =
         inspect_input_hooks(&sess, &turn_context, &input, quota_continuation).await;
     if quota_continuation
@@ -287,6 +290,16 @@ pub(crate) async fn run_turn(
     {
         return Err(CodexErr::InvalidRequest(
             "quota continuation did not apply a replacement route".to_string(),
+        ));
+    }
+    if model_upgrade
+        && (!hook_outcomes
+            .iter()
+            .any(|outcome| outcome.require_applied_route && outcome.settings_updated)
+            || hook_outcomes.iter().any(|outcome| outcome.should_stop))
+    {
+        return Err(CodexErr::InvalidRequest(
+            "model upgrade did not apply the requested route".to_string(),
         ));
     }
     let strip_provider_state = refresh_client_session_after_hooks(

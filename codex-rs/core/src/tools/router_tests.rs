@@ -120,7 +120,7 @@ fn plaintext_v2_custom_namespace_calls_are_redacted_without_encryption_metadata(
                     crate::config::DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE,
                     tool_name,
                 ),
-                call_id: format!("call-{tool_name}"),
+                call_id: format!("call-{tool_name}").into(),
                 payload: ToolPayload::Function {
                     arguments: json!({"message": "portable task"}).to_string(),
                 },
@@ -137,7 +137,7 @@ fn plaintext_v2_custom_namespace_calls_are_redacted_without_encryption_metadata(
 fn encrypted_v2_collaboration_calls_remain_encrypted() {
     let call = ToolCall {
         tool_name: ToolName::namespaced("collaboration", "spawn_agent"),
-        call_id: "call-encrypted-spawn".to_string(),
+        call_id: "call-encrypted-spawn".into(),
         payload: ToolPayload::Function {
             arguments: json!({"message": "gAAAA-provider-bound"}).to_string(),
         },
@@ -152,7 +152,7 @@ fn encrypted_v2_collaboration_calls_remain_encrypted() {
 fn reserved_collaboration_calls_without_metadata_remain_provider_managed() {
     let call = ToolCall {
         tool_name: ToolName::namespaced("collaboration", "spawn_agent"),
-        call_id: "call-reserved-spawn".to_string(),
+        call_id: "call-reserved-spawn".into(),
         payload: ToolPayload::Function {
             arguments: json!({"message": "provider-managed"}).to_string(),
         },

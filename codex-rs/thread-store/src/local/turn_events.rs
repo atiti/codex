@@ -66,12 +66,14 @@ fn read(
                 continue;
             }
             match &line.item {
-                RolloutItem::EventMsg(EventMsg::TurnStarted(turn))
-                    if turn
-                        .turn_attribution
-                        .as_ref()
-                        .and_then(|a| a.turn_trigger.as_deref())
-                        == Some(trigger) =>
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnStarted(turn),
+                    ..
+                } if turn
+                    .turn_attribution
+                    .as_ref()
+                    .and_then(|a| a.turn_trigger.as_deref())
+                    == Some(trigger) =>
                 {
                     if admitted.is_some() {
                         return Err(ThreadStoreError::InvalidRequest {
@@ -83,15 +85,17 @@ fn read(
                     admitted = Some(turn.turn_id.clone());
                     result.push(line.item);
                 }
-                RolloutItem::EventMsg(EventMsg::TurnComplete(turn))
-                    if admitted.as_deref() == Some(turn.turn_id.as_str()) =>
-                {
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnComplete(turn),
+                    ..
+                } if admitted.as_deref() == Some(turn.turn_id.as_str()) => {
                     result.truncate(1);
                     result.push(line.item);
                 }
-                RolloutItem::EventMsg(EventMsg::TurnAborted(turn))
-                    if admitted.is_some() && turn.turn_id.as_deref() == admitted.as_deref() =>
-                {
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnAborted(turn),
+                    ..
+                } if admitted.is_some() && turn.turn_id.as_deref() == admitted.as_deref() => {
                     result.truncate(1);
                     result.push(line.item);
                 }

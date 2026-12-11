@@ -48,9 +48,10 @@ fn complete_neutralized_catalog_instructions_are_recognized() {
         .models
         .into_iter()
         .filter_map(|model| model.model_messages?.instructions_template)
-        .find(|prompt| prompt.starts_with("You are Codex,"))
+        .find(|prompt| prompt.starts_with("You are Codex, an agent based on GPT-"))
         .expect("identity-bearing catalog prompt");
     let neutral = super::normalize::neutralize_bundled_model_instructions(&prompt);
+    assert_ne!(neutral.as_str(), prompt.as_str());
     assert!(super::normalize::is_bundled_model_instructions(&neutral));
     assert!(!super::normalize::is_bundled_model_instructions(&format!(
         "{neutral}\nCustom instruction"

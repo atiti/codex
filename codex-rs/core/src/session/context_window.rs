@@ -33,7 +33,7 @@ pub(crate) async fn context_window_token_status(
     context_window_token_status_for_model(
         sess,
         turn_context.config.as_ref(),
-        turn_context,
+        Some(turn_context),
         model_info.as_ref(),
     )
     .await

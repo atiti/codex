@@ -122,7 +122,7 @@ async fn get_goal_exposes_last_completion_review() -> anyhow::Result<()> {
     let get_tool = tool_by_name(&tools, "get_goal");
     let invocation = tool_call("get_goal", "call-get-goal-review", json!({}));
     let output = get_tool.handle(invocation.clone()).await?;
-    let result = output.code_mode_result(&invocation.payload);
+    let result = output.code_mode_result(&invocation.payload).into_json();
     assert_eq!(
         result["lastReview"],
         json!({

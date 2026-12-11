@@ -10,6 +10,7 @@ use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::ThreadGoal;
 use codex_state::GoalCompletionReview;
 use codex_utils_template::Template;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 const MAX_CONTINUATION_FRAGMENT_BYTES: usize = 32_000;
@@ -83,16 +84,13 @@ pub(crate) fn continuation_request(
             <= MAX_CONTINUATION_FRAGMENT_TOKENS)
         .then(|| {
             TurnInputRequest::new(TurnInput::ResponseItem(goal_context_input_item(prompt)))
-                .with_additional_context(
-                    [(
-                        GOAL_OBJECTIVE_CONTEXT.to_owned(),
-                        AdditionalContextEntry::new(
-                            goal.objective.clone(),
-                            AdditionalContextKind::Untrusted,
-                        ),
-                    )]
-                    .into(),
-                )
+                .with_additional_context(BTreeMap::from([(
+                    GOAL_OBJECTIVE_CONTEXT.to_owned(),
+                    AdditionalContextEntry::new(
+                        goal.objective.clone(),
+                        AdditionalContextKind::Untrusted,
+                    ),
+                )]))
         })
 }
 

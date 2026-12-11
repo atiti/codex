@@ -67,6 +67,7 @@ async fn local_shared_project_discovers_git_root_beneath_untrusted_parent() -> R
             trust_level: None,
             cwd: project_cwd.clone(),
             trust_target: PathBuf::from(project_trust_key(&project_root)),
+            trust_key: project_trust_key(&project_root),
         })
     );
     let remote_error = read_remote_project_trust(

@@ -47,9 +47,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libcap-dev libasound2-dev
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # stable
         with:
           targets: ${{ matrix.target }}
+          toolchain: '1.99.1'
           components: rustfmt
       - name: Verify native runner architecture
         run: |
@@ -97,7 +98,7 @@ jobs:
       - name: Run remote compaction and progress reviewer regressions
         run: |
           just test --locked --target '${{ matrix.target }}' \
-            -p codex-core -E 'test(staged_recovery) | test(staged_compaction) | test(oversized_compaction) | test(oversized_remote_compaction) | test(progress_reviewer_runs_for_an_ordinary_active_turn) | test(automatic_compaction_follows_compact_prompt) | test(auto_compaction_is_portable)'
+            -p codex-core -E 'test(staged_recovery) | test(staged_compaction) | test(oversized_compaction) | test(oversized_remote_compaction) | test(progress_reviewer_runs_for_an_ordinary_active_turn) | test(automatic_compaction_follows_compact_prompt) | test(auto_compaction_is_portable) | test(live_progress_review_routes_followup) | test(provider_switch_rejects_destination) | test(same_provider_route_keeps) | test(persistent_mode)'
       # Explicit saves run even when a build/test failed, retaining useful work.
       # Run/attempt suffixes allow warmed caches to advance without overwriting keys.
       - name: Save Cargo registry and Git sources

@@ -4902,6 +4902,7 @@ async fn spawn_agent_model_override_can_switch_providers() {
             role_name: None,
             model: Some("agentroute-deepseek/deepseek-v4-pro"),
             reasoning_effort: Some(ReasoningEffort::High),
+            service_tier: None,
         },
     )
     .await

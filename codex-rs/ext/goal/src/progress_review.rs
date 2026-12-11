@@ -28,7 +28,6 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::TokenUsageContributor;
-use codex_extension_api::ToolCall;
 use codex_extension_api::ToolCallOutcome;
 use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
@@ -489,16 +488,15 @@ impl<C: Send + Sync + 'static> TurnLifecycleContributor for ProgressReview<C> {
                         &previous_verdict,
                         input_identity.as_deref(),
                     );
-                    let original =
-                        history
-                            .review_items_with_sources()
-                            .find_map(|(item, source)| {
-                                if source.is_some_and(|source| source.id.turn_id == turn_id) {
-                                    user_text(item)
-                                } else {
-                                    None
-                                }
-                            });
+                    let original = history.review_items_with_sources().find_map(
+                        |(item, source, _metadata)| {
+                            if source.is_some_and(|source| source.id.turn_id == turn_id) {
+                                user_text(item)
+                            } else {
+                                None
+                            }
+                        },
+                    );
                     let goal = match &state_db {
                         Some(db) => db
                             .thread_goals()
@@ -725,7 +723,7 @@ impl<C: Send + Sync + 'static> ToolContributor for ProgressReview<C> {
         &self,
         _session_store: &ExtensionData,
         thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         if thread_store
             .get::<Enabled>()
             .is_none_or(|enabled| enabled.path.is_none())

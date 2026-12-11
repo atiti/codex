@@ -208,12 +208,13 @@ async fn prepare(
     {
         return None;
     }
+    let model_provider = turn.model_provider();
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Some(Box::new(|_, _| Box::pin(std::future::ready(())))),
         resolve = async { prepare(AudioTranscriptContext {
             config: &turn.config,
-            provider: turn.provider.as_ref(),
+            provider: model_provider.as_ref(),
         }).await } => resolve,
     }
 }

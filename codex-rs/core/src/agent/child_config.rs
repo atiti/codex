@@ -504,3 +504,25 @@ fn find_spawn_agent_model_name(
             )
         })
 }
+
+fn validate_spawn_agent_reasoning_effort(
+    model: &str,
+    supported_reasoning_levels: &[codex_protocol::openai_models::ReasoningEffortPreset],
+    requested_reasoning_effort: &ReasoningEffort,
+) -> Result<(), String> {
+    if supported_reasoning_levels
+        .iter()
+        .any(|preset| &preset.effort == requested_reasoning_effort)
+    {
+        return Ok(());
+    }
+
+    let supported = supported_reasoning_levels
+        .iter()
+        .map(|preset| preset.effort.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "Reasoning effort `{requested_reasoning_effort}` is not supported for model `{model}`. Supported reasoning efforts: {supported}"
+    ))
+}

@@ -670,56 +670,54 @@ impl TurnRequestProcessor {
             .check_thread_model_provider(thread.config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
-        let quota_parent = if let Some(expected) = params
-            .turn_trigger
-            .as_deref()
-            .and_then(|trigger| trigger.strip_prefix("agentroute_quota_continue:"))
-        {
-            use codex_protocol::protocol::CodexErrorInfo;
-            use codex_protocol::protocol::EventMsg;
-            use codex_rollout::RolloutItem;
+        let quota_parent =
+            if let Some(expected) = params
+                .turn_trigger
+                .as_deref()
+                .and_then(|trigger| trigger.strip_prefix("agentroute_quota_continue:"))
+            {
+                use codex_protocol::protocol::CodexErrorInfo;
+                use codex_protocol::protocol::EventMsg;
 
-            if !self
-                .config
-                .features
-                .enabled(codex_features::Feature::AgentRouteQuotaContinuation)
-            {
-                return Err(invalid_request("AgentRoute quota continuation is disabled"));
-            }
-            if uuid::Uuid::parse_str(expected).is_err()
-                || params.tool_output.is_some()
-                || params.input.is_empty()
-            {
-                return Err(invalid_request("invalid quota continuation request"));
-            }
-            let path = thread
-                .rollout_path()
-                .ok_or_else(|| invalid_request("quota continuation requires persisted history"))?;
-            let history = codex_rollout::RolloutRecorder::get_rollout_history(&path)
-                .await
-                .map_err(|err| internal_error(format!("cannot verify quota failure: {err}")))?;
-            let failed = history
-                .get_rollout_items()
-                .iter()
-                .rev()
-                .find_map(|item| match item {
-                    RolloutItem::EventMsg(EventMsg::TurnComplete(turn)) => Some(turn),
-                    _ => None,
+                if !self
+                    .config
+                    .features
+                    .enabled(codex_features::Feature::AgentRouteQuotaContinuation)
+                {
+                    return Err(invalid_request("AgentRoute quota continuation is disabled"));
+                }
+                if uuid::Uuid::parse_str(expected).is_err()
+                    || params.tool_output.is_some()
+                    || params.input.is_empty()
+                {
+                    return Err(invalid_request("invalid quota continuation request"));
+                }
+                let path = thread.rollout_path().ok_or_else(|| {
+                    invalid_request("quota continuation requires persisted history")
+                })?;
+                let history = codex_rollout::RolloutRecorder::get_rollout_history(&path)
+                    .await
+                    .map_err(|err| internal_error(format!("cannot verify quota failure: {err}")))?;
+                let failed = history.get_rollout_items().iter().rev().find_map(|item| {
+                    match item.event_msg() {
+                        Some(EventMsg::TurnComplete(turn)) => Some(turn),
+                        _ => None,
+                    }
                 });
-            if !failed.is_some_and(|turn| {
-                turn.turn_id == expected
-                    && turn.error.as_ref().is_some_and(|err| {
-                        err.codex_error_info == Some(CodexErrorInfo::UsageLimitExceeded)
-                    })
-            }) {
-                return Err(invalid_request(
-                    "expected quota-failed turn is no longer current",
-                ));
-            }
-            Some(expected.to_owned())
-        } else {
-            None
-        };
+                if !failed.is_some_and(|turn| {
+                    turn.turn_id == expected
+                        && turn.error.as_ref().is_some_and(|err| {
+                            err.codex_error_info == Some(CodexErrorInfo::UsageLimitExceeded)
+                        })
+                }) {
+                    return Err(invalid_request(
+                        "expected quota-failed turn is no longer current",
+                    ));
+                }
+                Some(expected.to_owned())
+            } else {
+                None
+            };
         if let Some(tool_output) = &params.tool_output {
             if !params.input.is_empty() {
                 return Err(invalid_request(

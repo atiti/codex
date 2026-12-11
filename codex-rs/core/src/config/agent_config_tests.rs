@@ -14,6 +14,7 @@ use codex_config::config_toml::AgentsToml;
 use codex_config::config_toml::ConfigToml;
 use codex_exec_server::LOCAL_FS;
 use codex_features::Feature;
+use codex_model_provider::ProviderCapabilities;
 use codex_prompts::ResolvedMessage;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol_test_support::ContentItemTestExt;
@@ -1005,8 +1006,12 @@ max_concurrent_threads_per_session = 17
         let mut config = config.clone();
         config.wait_agent_enabled = wait_agent_enabled;
         let usage_hints = resolve_usage_hints(
-            &config, messages, /*omit_update_plan_instructions*/ false,
-            /*subagent_limit*/ None, /*config_tools_enabled*/ false,
+            &config,
+            messages,
+            /*omit_update_plan_instructions*/ false,
+            /*subagent_limit*/ None,
+            /*config_tools_enabled*/ false,
+            ProviderCapabilities::default(),
         );
         for hint in [usage_hints.root, usage_hints.subagent] {
             let hint = hint
@@ -1030,6 +1035,7 @@ max_concurrent_threads_per_session = 17
         /*omit_update_plan_instructions*/ false,
         /*subagent_limit*/ None,
         /*config_tools_enabled*/ false,
+        ProviderCapabilities::default(),
     );
     assert!(usage_hints.root.is_none() && usage_hints.subagent.is_none());
 }
@@ -1064,8 +1070,12 @@ expose_spawn_agent_model_overrides = true
     messages.root = ResolvedMessage::Catalog("Catalog root base.");
     messages.subagent = ResolvedMessage::Catalog("Catalog subagent base.");
     let usage_hints = resolve_usage_hints(
-        &config, messages, /*omit_update_plan_instructions*/ true,
-        /*subagent_limit*/ None, /*config_tools_enabled*/ false,
+        &config,
+        messages,
+        /*omit_update_plan_instructions*/ true,
+        /*subagent_limit*/ None,
+        /*config_tools_enabled*/ false,
+        ProviderCapabilities::default(),
     );
     assert_eq!(
         (
@@ -1091,8 +1101,12 @@ fn multi_agent_v2_disabled_native_tools_keep_only_concurrency() {
             messages.subagent = ResolvedMessage::Catalog("Catalog subagent base.");
         }
         let usage_hints = resolve_usage_hints(
-            &config, messages, /*omit_update_plan_instructions*/ false,
-            /*subagent_limit*/ None, /*config_tools_enabled*/ false,
+            &config,
+            messages,
+            /*omit_update_plan_instructions*/ false,
+            /*subagent_limit*/ None,
+            /*config_tools_enabled*/ false,
+            ProviderCapabilities::default(),
         );
         let expected = Some(
             crate::context::MultiAgentRoleInstructions::concurrency_only(
@@ -1113,13 +1127,21 @@ fn multi_agent_v2_exposes_model_overrides_by_default() {
     assert!(config.expose_spawn_agent_model_overrides);
     let messages = ResolvedModelMessages::bundled().multi_agent();
     let usage_hints = resolve_usage_hints(
-        &config, messages, /*omit_update_plan_instructions*/ false,
-        /*subagent_limit*/ None, /*config_tools_enabled*/ false,
+        &config,
+        messages,
+        /*omit_update_plan_instructions*/ false,
+        /*subagent_limit*/ None,
+        /*config_tools_enabled*/ false,
+        ProviderCapabilities::default(),
     );
     config.expose_spawn_agent_model_overrides = false;
     let usage_hints_without_model_overrides = resolve_usage_hints(
-        &config, messages, /*omit_update_plan_instructions*/ false,
-        /*subagent_limit*/ None, /*config_tools_enabled*/ false,
+        &config,
+        messages,
+        /*omit_update_plan_instructions*/ false,
+        /*subagent_limit*/ None,
+        /*config_tools_enabled*/ false,
+        ProviderCapabilities::default(),
     );
 
     for (hint, hint_without_model_overrides) in [
@@ -1232,6 +1254,7 @@ subagent_usage_hint_text = ""
         /*omit_update_plan_instructions*/ false,
         /*subagent_limit*/ None,
         /*config_tools_enabled*/ false,
+        ProviderCapabilities::default(),
     );
     assert_eq!(
         (

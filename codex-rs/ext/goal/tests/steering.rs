@@ -100,7 +100,10 @@ fn continuation_preserves_a_full_objective_or_skips_oversized_context() {
     let [ContentItem::InputText { text }] = content.as_slice() else {
         panic!("expected goal continuation text");
     };
-    assert_eq!(item.additional_context["goal_objective"].value, objective);
+    assert_eq!(
+        item.additional_context.as_ref().expect("goal context")["goal_objective"].value,
+        objective,
+    );
     assert!(text.len() <= 24_000);
 
     let oversized = "&".repeat(4_000);
@@ -116,7 +119,10 @@ fn continuation_preserves_a_full_objective_or_skips_oversized_context() {
     let [ContentItem::InputText { text }] = content.as_slice() else {
         panic!("expected continuation text");
     };
-    assert_eq!(item.additional_context["goal_objective"].value, oversized);
+    assert_eq!(
+        item.additional_context.as_ref().expect("goal context")["goal_objective"].value,
+        oversized,
+    );
     assert!(text.len() <= 32_000);
     assert!(codex_utils_string::approx_token_count(text) <= 7_500);
 

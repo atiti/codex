@@ -1,6 +1,7 @@
 use codex_core::ThreadManager;
 use codex_state::GoalCompletionReview;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::JsonToolOutput;

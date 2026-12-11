@@ -1044,7 +1044,7 @@ pub(crate) async fn inspect_pending_input(
         || outcome
             .additional_contexts
             .iter()
-            .any(|context| context.text.contains("MANUAL_OVERRIDE"))
+            .any(|context| matches!(&context.payload, codex_hooks::HookContextPayload::Text(text) if text.contains("MANUAL_OVERRIDE")))
     {
         turn_context
             .extension_data

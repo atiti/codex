@@ -3906,7 +3906,7 @@ fn registered_search_web_run(step: &StepContext) -> Option<ToolName> {
 
 fn assert_search_mcp_plan_has_no_native_search(step: &StepContext) {
     let router = &step.tool_router;
-    assert!(step.turn.provider.capabilities().web_search);
+    assert!(step.turn.model_provider().capabilities().web_search);
     assert!(
         router
             .registered_tool(&ToolName::namespaced("web", "run"))

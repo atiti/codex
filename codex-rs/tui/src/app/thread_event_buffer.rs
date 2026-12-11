@@ -29,6 +29,9 @@ fn event_bytes(event: &ThreadBufferedEvent) -> usize {
     let result = match event {
         ThreadBufferedEvent::Notification(value) => serde_json::to_writer(&mut counter, value),
         ThreadBufferedEvent::Request(value) => serde_json::to_writer(&mut counter, value),
+        ThreadBufferedEvent::InterruptFailure(value) => {
+            serde_json::to_writer(&mut counter, &value.warning)
+        }
         ThreadBufferedEvent::HistoryEntryResponse(value) => {
             match value {
                 crate::app_event::HistoryLookupResponse::Entry { entry, .. } => {

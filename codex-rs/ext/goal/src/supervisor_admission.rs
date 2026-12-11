@@ -254,7 +254,6 @@ pub(super) fn reconcile_history(
     history: &[codex_rollout::RolloutItem],
 ) -> Result<(), String> {
     use codex_protocol::protocol::EventMsg;
-    use codex_rollout::RolloutItem;
     let token = value
         .reservation
         .as_deref()
@@ -276,15 +275,13 @@ pub(super) fn reconcile_history(
         "Supervisor admission has no recorded turn identity; reconcile before retrying.".to_string()
     })?;
     for item in history.iter().rev() {
-        match item {
-            RolloutItem::EventMsg(EventMsg::TurnComplete(turn)) if turn.turn_id == id => {
+        match item.event_msg() {
+            Some(EventMsg::TurnComplete(turn)) if turn.turn_id == id => {
                 value.in_flight = false;
                 value.suspended |= turn.error.is_some();
                 return Ok(());
             }
-            RolloutItem::EventMsg(EventMsg::TurnAborted(turn))
-                if turn.turn_id.as_deref() == Some(id) =>
-            {
+            Some(EventMsg::TurnAborted(turn)) if turn.turn_id.as_deref() == Some(id) => {
                 value.in_flight = false;
                 value.suspended = true;
                 return Ok(());
@@ -303,18 +300,20 @@ pub(super) fn admitted_turn_id<'a>(
     token: &str,
 ) -> Option<&'a str> {
     use codex_protocol::protocol::EventMsg;
-    use codex_rollout::RolloutItem;
     let trigger = format!("supervisor_inbox:{token}");
-    history.iter().rev().find_map(|item| match item {
-        RolloutItem::EventMsg(EventMsg::TurnStarted(turn))
-            if turn
-                .turn_attribution
-                .as_ref()
-                .and_then(|a| a.turn_trigger.as_deref())
-                == Some(trigger.as_str()) =>
-        {
-            Some(turn.turn_id.as_str())
-        }
-        _ => None,
-    })
+    history
+        .iter()
+        .rev()
+        .find_map(|item| match item.event_msg() {
+            Some(EventMsg::TurnStarted(turn))
+                if turn
+                    .turn_attribution
+                    .as_ref()
+                    .and_then(|a| a.turn_trigger.as_deref())
+                    == Some(trigger.as_str()) =>
+            {
+                Some(turn.turn_id.as_str())
+            }
+            _ => None,
+        })
 }

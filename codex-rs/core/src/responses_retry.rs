@@ -146,7 +146,7 @@ pub(crate) async fn handle_response_stream_error(
         return Ok(());
     }
 
-    let mut max_retries = turn_context.provider.info().stream_max_retries();
+    let mut max_retries = turn_context.model_provider().info().stream_max_retries();
     if post_turn && matches!(request, ResponsesStreamRequest::RemoteCompactionV2(_)) {
         max_retries = max_retries.min(MAX_POST_TURN_REMOTE_COMPACTION_RETRIES);
     }

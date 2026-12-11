@@ -12,11 +12,11 @@
 
 use super::*;
 use crate::McpRefreshReason;
+use codex_login::AuthChangeState;
 use codex_otel::current_span_w3c_trace_context;
 use codex_otel::set_parent_from_w3c_trace_context;
 use codex_protocol::protocol::W3cTraceContext;
 use tracing::Instrument;
-use codex_login::AuthChangeState;
 
 impl Session {
     pub(crate) fn reproject_mcp_on_next_turn(&self) {

@@ -221,69 +221,6 @@ fn bound_checkpoint_images_fails_without_mutation_when_protected_input_exceeds_l
     assert_eq!(history, original);
 }
 
-fn current_with_id(images: usize) -> ResponseItem {
-    let mut content = vec![json!({"type":"input_text","text":"current"})];
-    content.extend((0..images).map(|_| json!({"type":"input_image","image_url":IMAGE})));
-    item(json!({"type":"message","role":"user","id":"msg_current","content":content}))
-}
-
-fn checkpoint_only() -> Vec<ResponseItemEnvelope> {
-    vec![ResponseItemEnvelope::new(item(
-        json!({"type":"compaction","encrypted_content":"summary"}),
-    ))]
-}
-
-#[test]
-fn preserve_current_user_images_reinserts_dropped_current_input_when_over_limit() {
-    let current = current_with_id(2);
-    assert!(current.id().is_some());
-    let original = vec![user_with_images("old", 3), current.clone()];
-    let mut checkpoint = checkpoint_only();
-    preserve_current_user_images(&original, &[None, None], &mut checkpoint, Some(4))
-        .expect("preserved");
-    assert_eq!(checkpoint.len(), 2);
-    assert_eq!(checkpoint[0].item, current);
-    assert!(matches!(
-        checkpoint[1].item,
-        ResponseItem::Compaction { .. }
-    ));
-}
-
-#[test]
-fn preserve_current_user_images_leaves_ordinary_compactions_unchanged() {
-    let original = vec![user_with_images("old", 3), current_with_id(2)];
-    for limit in [None, Some(5), Some(50)] {
-        let mut checkpoint = checkpoint_only();
-        preserve_current_user_images(&original, &[None, None], &mut checkpoint, limit)
-            .expect("no-op");
-        assert_eq!(checkpoint, checkpoint_only(), "limit {limit:?}");
-    }
-    // Without current images there is nothing to preserve.
-    let mut checkpoint = checkpoint_only();
-    preserve_current_user_images(
-        &[user_with_images("old", 9), user_with_images("t", 0)],
-        &[None, None],
-        &mut checkpoint,
-        Some(1),
-    )
-    .expect("no current images");
-    assert_eq!(checkpoint, checkpoint_only());
-}
-
-#[test]
-fn preserve_current_user_images_keeps_legacy_resumed_items_without_ids() {
-    // Resumed legacy rollouts may carry a pasted image in a user message with no id.
-    let legacy = user_with_images("pasted", 1);
-    assert!(legacy.id().is_none());
-    let original = vec![user_with_images("old", 3), legacy];
-    for limit in [None, Some(50), Some(2)] {
-        let mut checkpoint = checkpoint_only();
-        preserve_current_user_images(&original, &[None, None], &mut checkpoint, limit)
-            .expect("legacy compaction must not fail");
-        assert_eq!(checkpoint, checkpoint_only(), "limit {limit:?}");
-    }
-}
-
 #[test]
 fn request_formatting_preserves_image_occurrence_count() {
     // The pre-send budget counts the raw prompt instead of a formatted clone.

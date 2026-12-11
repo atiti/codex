@@ -90,7 +90,7 @@ fn record_acknowledgement(
     Ok(())
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for AcknowledgementTool {
+impl ToolExecutor for AcknowledgementTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("acknowledge_progress_review")
     }
@@ -134,11 +134,8 @@ impl<'call> ToolExecutor<ToolCall<'call>> for AcknowledgementTool {
     }
     fn handle<'a>(
         &'a self,
-        invocation: ToolCall<'call>,
-    ) -> codex_extension_api::ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+        invocation: ToolCall<'a>,
+    ) -> codex_extension_api::ToolExecutorFuture<'a> {
         Box::pin(async move {
             let value = parse_acknowledgement(invocation.function_arguments()?)?;
             let manager = self.manager.upgrade().ok_or_else(|| {
@@ -205,7 +202,7 @@ fn parse_checkpoint(raw: &str) -> Result<String, FunctionCallError> {
     Ok(args.checkpoint)
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for CheckpointTool {
+impl ToolExecutor for CheckpointTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("request_progress_review")
     }
@@ -223,11 +220,8 @@ impl<'call> ToolExecutor<ToolCall<'call>> for CheckpointTool {
 
     fn handle<'a>(
         &'a self,
-        invocation: ToolCall<'call>,
-    ) -> codex_extension_api::ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+        invocation: ToolCall<'a>,
+    ) -> codex_extension_api::ToolExecutorFuture<'a> {
         Box::pin(async move {
             let checkpoint = parse_checkpoint(invocation.function_arguments()?)?;
             let manager = self.manager.upgrade().ok_or_else(|| {

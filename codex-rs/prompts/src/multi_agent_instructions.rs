@@ -96,7 +96,8 @@ impl ContextualUserFragment for MultiAgentRoleInstructions {
                     String::new()
                 };
                 let shared = if *version == codex_protocol::protocol::MultiAgentVersion::V3 {
-                    "Agents share the working directory and can see each other's edits.\n".to_string()
+                    "Agents share the working directory and can see each other's edits.\n"
+                        .to_string()
                 } else {
                     shared_usage_hint_text(tool_namespace.as_deref())
                 };

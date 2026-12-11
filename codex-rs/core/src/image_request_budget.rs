@@ -179,62 +179,6 @@ pub(crate) fn validate_current_input(
     Ok(())
 }
 
-/// Restore the latest accepted user item from the successful compactor input.
-/// Token-based retained selection must not silently remove its image parts when
-/// this compaction exists to recover from an exceeded provider image cap.
-///
-/// Ordinary compactions (no cap, or input within the cap) keep the existing
-/// retention behavior, including `CompactionImageBudget`. Legacy items without a
-/// stable identity also keep that behavior instead of failing the compaction.
-pub(crate) fn preserve_current_user_images(
-    original: &[ResponseItem],
-    original_metadata: &[Option<codex_history::CodexHarnessMetadata>],
-    checkpoint: &mut Vec<ResponseItemEnvelope>,
-    limit: Option<usize>,
-) -> CodexResult<()> {
-    let Some(limit) = limit else {
-        return Ok(());
-    };
-    if original.iter().map(image_count).sum::<usize>() <= limit {
-        return Ok(());
-    }
-    let Some(index) = original
-        .iter()
-        .rposition(|item| matches!(item, ResponseItem::Message { role, .. } if role == "user"))
-    else {
-        return Ok(());
-    };
-    let user = &original[index];
-    if image_count(user) == 0 {
-        return Ok(());
-    }
-    let Some(id) = user.id() else {
-        return Ok(());
-    };
-    let source = ResponseItemEnvelope {
-        item: user.clone(),
-        metadata: original_metadata.get(index).cloned().flatten(),
-    };
-    if let Some(retained) = checkpoint
-        .iter_mut()
-        .find(|envelope| envelope.item.id() == Some(id))
-    {
-        *retained = source;
-    } else {
-        let position = checkpoint
-            .iter()
-            .position(|envelope| {
-                matches!(
-                    envelope.item,
-                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                )
-            })
-            .unwrap_or(checkpoint.len());
-        checkpoint.insert(position, source);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "image_request_budget_tests.rs"]
 mod tests;

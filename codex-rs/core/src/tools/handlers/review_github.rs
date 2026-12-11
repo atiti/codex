@@ -50,10 +50,7 @@ impl ToolExecutor<ToolInvocation> for ReviewGithubHandler {
         ToolSpec::Function(ResponsesApiTool { name: "review_github_pull_request".into(), description: "Read current GitHub pull request state, merge commit, head and CI checks using gh. Supply owner/repository and pull request number.".into(), strict: false, defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([("repository".into(), JsonSchema::string(Some("GitHub owner/repository".into()))), ("pull_request".into(), JsonSchema::number(Some("Pull request number".into())))]), Some(vec!["repository".into(), "pull_request".into()]), Some(false.into())), output_schema: None })
     }
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolPayload::Function { arguments } = invocation.payload else {
                 return Err(FunctionCallError::RespondToModel("invalid payload".into()));

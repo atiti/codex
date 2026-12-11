@@ -156,7 +156,7 @@ impl ContinuationCyberAccessProgram {
         }
         Some(Self {
             program,
-            owner: request_auth_owner(turn.provider.as_ref())?,
+            owner: request_auth_owner(turn.model_provider().as_ref())?,
             model: turn
                 .initial_settings
                 .selected_collaboration_mode()

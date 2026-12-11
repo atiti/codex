@@ -85,7 +85,10 @@ async fn explicit_prewarm_request_still_refreshes() {
     session.start_mcp_prewarm_worker(request_rx, auth_rx);
 
     session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
-    request_tx.send(()).await.expect("worker accepts requests");
+    request_tx
+        .send(/*trace_context*/ None)
+        .await
+        .expect("worker accepts requests");
     tokio::time::timeout(Duration::from_secs(5), async {
         while session.mcp_refresh.is_pending() {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -11,6 +11,8 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::guardian::input_budget::CheckpointRecovery;
+use crate::guardian::reviewer_profiles::ReviewerIdentity;
+use crate::guardian::reviewer_profiles::has_opaque_parent_checkpoint;
 use crate::session::SkipExecutorCapabilityDiscovery;
 use codex_features::Feature;
 use codex_guardian_reviewer::ReviewerPool;
@@ -24,14 +26,16 @@ pub struct PreparedGuardianContext {
     context: GuardianReviewContext,
     config: Config,
     inference: Option<Arc<crate::guardian::GuardianInferenceContext>>,
+    auth_manager: Arc<codex_login::AuthManager>,
     context_policy: ReviewContextPolicy,
     key: GuardianReviewSessionReuseKey,
-    parent_compaction: Option<ResponseItem>,
+    parent_compaction: Option<codex_history::ResponseItemEnvelope>,
     reviewer_selection: ReviewerSelection,
     pub history_reset: CancellationToken,
 }
 
 impl PreparedGuardianContext {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::guardian) async fn prepare(
         parent: Arc<Session>,
         mut context: GuardianReviewContext,
@@ -39,6 +43,8 @@ impl PreparedGuardianContext {
         history: &ContextManager,
         node_repl_policy: &GuardianNodeReplPolicy,
         uses_root_evidence: bool,
+        reviewer: Option<&ReviewerIdentity>,
+        routed_auth_manager: Option<Arc<codex_login::AuthManager>>,
     ) -> anyhow::Result<Self> {
         let (reset_version, history_reset) = parent.history_reset().await;
         // Preparation may have raced with a history reset before capturing the reviewer context.
@@ -54,6 +60,19 @@ impl PreparedGuardianContext {
             None
         };
         let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
+        if let Some(reviewer) = &reviewer {
+            anyhow::ensure!(
+                reviewer.is_current(context.turn()),
+                "reviewer provider or account changed during preparation"
+            );
+            // An alternate account cannot resume an opaque checkpoint from the actor.
+            anyhow::ensure!(
+                !reviewer.fallback
+                    || (context.encrypted_mcp_call.is_none()
+                        && !has_opaque_parent_checkpoint(history)),
+                "reviewer account fallback requires portable parent evidence"
+            );
+        }
         let mut instructions = parent.inherited_instructions().await;
         context.capture_project_instructions(&parent).await;
         instructions.project_snapshot = context.project_instructions.clone();
@@ -69,6 +88,11 @@ impl PreparedGuardianContext {
         key.root_evidence = context.root_evidence.clone();
         key.root_review_version = root_review_version;
         key.parent_reset_version = history.reset_version;
+        let parent_auth_manager = &parent.services.auth_manager;
+        let auth_manager = routed_auth_manager.unwrap_or_else(|| Arc::clone(parent_auth_manager));
+        key.reviewer_owner = reviewer.map(|reviewer| reviewer.owner.clone()).or_else(|| {
+            (!Arc::ptr_eq(&auth_manager, parent_auth_manager)).then(|| auth_manager.auth_owner())
+        });
         key.encrypted_namespace = context
             .encrypted_mcp_call
             .as_ref()
@@ -82,6 +106,7 @@ impl PreparedGuardianContext {
             context,
             config,
             inference,
+            auth_manager,
             context_policy,
             key,
             parent_compaction,
@@ -145,7 +170,7 @@ impl PreparedGuardianContext {
             history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Paginated),
             internal_parent: Some(crate::thread_manager::InternalSessionParent {
                 thread_id: self.parent.thread_id(),
-                auth_manager: Arc::clone(&self.parent.services.auth_manager),
+                auth_manager: Arc::clone(&self.auth_manager),
                 agent_control: crate::agent::control::AgentControlInit::Provided {
                     control: Arc::clone(&self.parent.services.agent_control),
                     runtime: self.parent.services.local_agent_runtime.clone(),
@@ -240,7 +265,7 @@ impl PreparedGuardianContext {
                 .zip(codex_history::CompactionCheckpoint::latest(
                     history.annotated_items(),
                 ))
-                .is_some_and(|(parent, loaded)| parent == loaded.item);
+                .is_some_and(|(parent, loaded)| &parent.item == loaded.item);
         }
         let context = GuardianReviewSessionReuseKey {
             user_instructions: inherited.user,
@@ -352,6 +377,7 @@ impl ReviewerRequest for PreparedReview {
             && let Some(invalidation) = authorization
                 .invalidation(
                     &self.params.parent_session,
+                    &self.params.parent_context,
                     self.params.external_cancel.as_ref(),
                 )
                 .await
@@ -457,6 +483,8 @@ pub(in crate::guardian) async fn prepare_review(
         &params.parent_history,
         &params.node_repl_policy,
         /*uses_root_evidence*/ true,
+        params.reviewer.as_ref(),
+        params.routed_auth_manager.clone(),
     )
     .await?;
     Ok(PreparedReview {
@@ -487,7 +515,8 @@ pub(super) fn prepare_prewarm(
     Box::pin(async move {
         let context = GuardianReviewContext::from(turn);
         let uses_root_evidence = matches!(retrieval, ReviewRetrieval::ConversationHistory);
-        let config = guardian_review_session_config(&parent, &context, retrieval).await?;
+        let config =
+            guardian_review_session_config(&parent, &context, retrieval, /*reviewer*/ None).await?;
         let history = parent.clone_history().await;
         PreparedGuardianContext::prepare(
             Arc::clone(&parent),
@@ -496,6 +525,8 @@ pub(super) fn prepare_prewarm(
             &history,
             &config.node_repl_policy,
             uses_root_evidence,
+            /*reviewer*/ None,
+            config.routed_auth_manager,
         )
         .await
     })

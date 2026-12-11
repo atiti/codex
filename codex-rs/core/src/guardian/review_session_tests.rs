@@ -120,6 +120,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
                 compaction_response_id: None,
                 compaction_model_hash: Some("matching".to_owned()),
                 reviewer_compaction_hash: Some("matching".to_owned()),
+                model_provider_id: turn.model_provider_id(),
             },
         )
         .await;
@@ -283,6 +284,8 @@ async fn test_review_params() -> GuardianReviewSessionParams {
     .expect("guardian config");
 
     GuardianReviewSessionParams {
+        routed_auth_manager: None,
+        reviewer: None,
         authorization: None,
         parent_history: session.clone_history().await,
         parent_session: Arc::new(session),
@@ -433,6 +436,19 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         PathUri::from_abs_path(&cached_spawn_config.cwd)
     );
     assert_ne!(cached_reuse_key, next_reuse_key);
+    let primary = codex_login::test_support::auth_manager_from_optional_auth(None);
+    let fallback = codex_login::test_support::auth_manager_from_optional_auth(None);
+    assert_ne!(
+        GuardianReviewSessionReuseKey {
+            reviewer_owner: Some(primary.auth_owner()),
+            ..cached_reuse_key.clone()
+        },
+        GuardianReviewSessionReuseKey {
+            reviewer_owner: Some(fallback.auth_owner()),
+            ..cached_reuse_key.clone()
+        },
+        "switching credential sources must invalidate cached reviewer history",
+    );
     assert_eq!(
         cached_reuse_key,
         GuardianReviewSessionReuseKey::from_spawn_config(
@@ -540,7 +556,7 @@ async fn encrypted_parent_compaction_requires_original_item_id(mode: GuardianCon
         policy
             .parent_compaction(history.annotated_items())
             .expect("valid checkpoint"),
-        Some(item)
+        Some(item.into())
     );
     // The latest unusable checkpoint must not fall back to the older valid one.
     let mut items = history.annotated_items().to_vec();

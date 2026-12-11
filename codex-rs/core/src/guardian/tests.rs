@@ -1,3 +1,6 @@
+#[path = "reviewer_profiles_tests.rs"]
+mod reviewer_profiles_tests;
+
 use super::prompt::GuardianTranscriptHistory;
 use super::*;
 use crate::config::Config;
@@ -181,8 +184,10 @@ async fn guardian_test_session_turn_and_rx(
     crate::guardian::test_host::install(&session, &config);
     let turn_mut = Arc::get_mut(&mut turn).expect("turn should be uniquely owned");
     turn_mut.config = Arc::clone(&config);
-    turn_mut.provider =
-        create_model_provider(config.model_provider.clone(), turn_mut.auth_manager.clone());
+    turn_mut.provider = std::sync::RwLock::new(create_model_provider(
+        config.model_provider.clone(),
+        turn_mut.auth_manager.clone(),
+    ));
 
     (session, turn, rx)
 }
@@ -298,7 +303,10 @@ async fn guardian_test_session_and_turn_with_base_url(
     session.services.models_manager = models_manager;
     crate::guardian::test_host::install(&session, &config);
     turn.config = Arc::clone(&config);
-    turn.provider = create_model_provider(config.model_provider.clone(), turn.auth_manager.clone());
+    turn.provider = std::sync::RwLock::new(create_model_provider(
+        config.model_provider.clone(),
+        turn.auth_manager.clone(),
+    ));
 
     (Arc::new(session), Arc::new(turn))
 }
@@ -1480,7 +1488,10 @@ async fn guardian_request_model_for_auto_review(
         },
     );
     let parent_model = turn.model_info().slug.clone();
-    let preferred_model = turn.provider.approval_review_preferred_model().to_string();
+    let preferred_model = turn
+        .model_provider()
+        .approval_review_preferred_model()
+        .to_string();
     let parent_turn_id = turn.sub_id.clone();
     seed_guardian_parent_history(&session, &turn).await;
 
@@ -1705,7 +1716,10 @@ async fn guardian_review_request_layout_matches_model_visible_request_snapshot()
     )?;
     session.services.skills_service.clear_cache();
     turn.config = Arc::clone(&config);
-    turn.provider = create_model_provider(config.model_provider.clone(), turn.auth_manager.clone());
+    turn.provider = std::sync::RwLock::new(create_model_provider(
+        config.model_provider.clone(),
+        turn.auth_manager.clone(),
+    ));
     update_turn_settings_for_test(&mut turn, |settings| {
         Arc::make_mut(&mut settings.model_info).auto_review_model_override =
             Some("codex-auto-review".to_string());
@@ -2138,6 +2152,7 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
                 compaction_response_id: None,
                 compaction_model_hash: Some("test-checkpoint".to_owned()),
                 reviewer_compaction_hash: Some("test-checkpoint".to_owned()),
+                model_provider_id: turn.model_provider_id(),
             },
         )
         .await;
@@ -2526,8 +2541,10 @@ async fn guardian_review_surfaces_responses_api_errors_in_rejection_reason() -> 
     crate::guardian::test_host::install(&session, &config);
     let turn_mut = Arc::get_mut(&mut turn).expect("turn should be uniquely owned");
     turn_mut.config = Arc::clone(&config);
-    turn_mut.provider =
-        create_model_provider(config.model_provider.clone(), turn_mut.auth_manager.clone());
+    turn_mut.provider = std::sync::RwLock::new(create_model_provider(
+        config.model_provider.clone(),
+        turn_mut.auth_manager.clone(),
+    ));
 
     seed_guardian_parent_history(&session, &turn).await;
 
@@ -3433,6 +3450,7 @@ async fn guardian_review_session_config_clears_context_overrides_for_distinct_ef
         session.as_ref(),
         &GuardianReviewContext::from(&turn),
         ReviewRetrieval::ConversationHistory,
+        /*reviewer*/ None,
     )
     .await
     .expect("guardian config")
@@ -3483,6 +3501,7 @@ async fn guardian_review_session_config_preserves_context_overrides_for_same_eff
         session.as_ref(),
         &context,
         ReviewRetrieval::ConversationHistory,
+        /*reviewer*/ None,
     )
     .await
     .expect("guardian config")
@@ -3618,6 +3637,7 @@ async fn guardian_review_session_config_uses_explicit_provider_catalog_limits_fo
         session.as_ref(),
         &context,
         ReviewRetrieval::ConversationHistory,
+        /*reviewer*/ None,
     )
     .await
     .expect("guardian config")

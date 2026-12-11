@@ -57,9 +57,14 @@ impl AttachedApproval {
         cancel: &CancellationToken,
     ) -> Result<Self, ReviewPreparationError> {
         let prepare = async {
-            let config = guardian_review_session_config(parent, context, provider.retrieval())
-                .await
-                .map_err(|_| ReviewPreparationError::ReviewerUnavailable)?;
+            let config = guardian_review_session_config(
+                parent,
+                context,
+                provider.retrieval(),
+                /*reviewer*/ None,
+            )
+            .await
+            .map_err(|_| ReviewPreparationError::ReviewerUnavailable)?;
             let reserved =
                 Self::reserve(provider.as_ref(), &config, parent, context, cancel).await?;
             Ok(Self {
@@ -90,6 +95,8 @@ impl AttachedApproval {
             &parent.clone_history().await,
             &config.node_repl_policy,
             /*uses_root_evidence*/ false,
+            /*reviewer*/ None,
+            config.routed_auth_manager.clone(),
         )
         .await
         .map_err(|_| ReviewPreparationError::ReviewerUnavailable)?;

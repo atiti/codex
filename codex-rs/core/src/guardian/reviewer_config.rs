@@ -13,6 +13,7 @@ use codex_features::Feature;
 use codex_guardian_reviewer::reviewer_instructions;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
+use codex_model_provider::ModelProvider;
 use codex_model_provider::ProviderAuthContext;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::manager::ModelsManager;
@@ -73,11 +74,11 @@ pub fn build_guardian_review_session_config(
                 .enabled(Feature::GuardianConversationHistoryTools)
                 && guardian_config.features.enabled(Feature::Apps) =>
         {
-            GuardianConversationHistory {
-                prompt: guardian_config
+            GuardianConversationHistory::new(
+                guardian_config
                     .guardian_conversation_history_prompt
                     .as_deref(),
-            }
+            )?
             .render()
             .into_text()
             .map(Cow::Owned)
@@ -120,6 +121,15 @@ pub(crate) async fn resolve_review_model(
     session: &crate::session::session::Session,
     context: &super::GuardianReviewContext,
 ) -> anyhow::Result<(codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>)> {
+    let provider = context.turn().model_provider();
+    resolve_review_model_with_provider(session, context, provider.as_ref()).await
+}
+
+pub(super) async fn resolve_review_model_with_provider(
+    session: &crate::session::session::Session,
+    context: &super::GuardianReviewContext,
+    provider: &dyn ModelProvider,
+) -> anyhow::Result<(codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>)> {
     let turn = context.turn();
     if let Some(inference) = super::GuardianInferenceContext::for_config(
         &turn.config,
@@ -138,14 +148,14 @@ pub(crate) async fn resolve_review_model(
         .session_extension_data
         .get::<GuardianModelCatalogRefresh>()
         .is_some_and(|refresh| refresh.0.peek().is_some());
-    let resolved = resolve_review_model_from_catalog(session, context).await;
+    let resolved = resolve_review_model_from_catalog(session, context, provider).await;
     let (review_model, _) = &resolved;
     if !refresh_completed
         && review_model.default_review_model_id == "codex-auto-review"
         && !review_model.model_overridden
         && !review_model.catalog_contains_auto_review
         && turn.config.model_catalog.is_none()
-        && turn.provider.info().model_catalog_url.is_none()
+        && provider.info().model_catalog_url.is_none()
         && !super::is_basic_session_source(&turn.session_source)
     {
         // The session retains the task through waiter cancellation. Dropping the
@@ -167,7 +177,7 @@ pub(crate) async fn resolve_review_model(
             )
         });
         refresh.0.clone().await;
-        return Ok(resolve_review_model_from_catalog(session, context).await);
+        return Ok(resolve_review_model_from_catalog(session, context, provider).await);
     }
     Ok(resolved)
 }
@@ -175,6 +185,7 @@ pub(crate) async fn resolve_review_model(
 async fn resolve_review_model_from_catalog(
     session: &crate::session::session::Session,
     context: &super::GuardianReviewContext,
+    provider: &dyn ModelProvider,
 ) -> (codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>) {
     let turn = context.turn();
     let (review_model, model_info) = resolve_catalog_review_model(
@@ -182,7 +193,7 @@ async fn resolve_review_model_from_catalog(
         &turn.config,
         &context.model_info,
         context.reasoning_effort.as_ref(),
-        turn.provider.approval_review_preferred_model(),
+        provider.approval_review_preferred_model(),
     )
     .await;
     (

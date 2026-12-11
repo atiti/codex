@@ -45,7 +45,7 @@ pub(crate) use retry::retry_compaction;
 const MAX_HYDRATED_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn applies(turn: &TurnContext, modalities: &[InputModality]) -> bool {
-    turn.provider.info().is_openai() && modalities.contains(&InputModality::Audio)
+    turn.model_provider().info().is_openai() && modalities.contains(&InputModality::Audio)
 }
 
 pub(crate) fn has_audio(prompt: &[ResponseItemEnvelope]) -> bool {
@@ -311,7 +311,7 @@ pub(crate) async fn install_checkpoint(
     {
         return false;
     }
-    sess.recompute_token_usage(turn).await;
+    sess.recompute_token_usage(step).await;
     sess.emit_turn_item_completed(turn, item).await;
     true
 }

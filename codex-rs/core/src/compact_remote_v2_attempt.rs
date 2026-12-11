@@ -144,14 +144,14 @@ pub(super) async fn run_remote_compact_v2_attempt(
                     sess.services
                         .model_client
                         .new_session_for_foreign_provider_history(
-                            &turn_context.model_provider_id(),
-                            turn_context.model_provider(),
+                            &step_context.model_provider_id,
+                            Arc::clone(&step_context.model_provider),
                             history.annotated_items(),
                         )
                         .unwrap_or_else(|| {
                             sess.services
                                 .model_client
-                                .new_session_for_provider(turn_context.model_provider())
+                                .new_session_for_provider(Arc::clone(&step_context.model_provider))
                         }),
                 )
             });
@@ -260,7 +260,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         ),
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
-        model_provider_id: Some(turn_context.model_provider_id()),
+        model_provider_id: Some(step_context.model_provider_id.clone()),
     });
 
     let mut responses_metadata = match captured_window {
@@ -318,7 +318,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         )
         .await;
         let compaction_output_result = match (compaction_output_result, &mut transport) {
-            (Err(error), CompactionRequestTransport::Foreground(client))
+            (Err(error), CompactionRequestTransport::Foreground(client, phase))
                 if matches!(
                     error.details(),
                     CodexErrorDetails::ContextWindowExceeded
@@ -335,6 +335,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                     &prompt,
                     &responses_metadata,
                     client,
+                    *phase,
                     error,
                 )
                 .await

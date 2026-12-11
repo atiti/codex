@@ -21,6 +21,7 @@ pub(super) async fn recover_oversized_history(
     prompt: &Prompt,
     metadata: &crate::responses_metadata::CodexResponsesMetadata,
     client: &mut ModelClientSession,
+    phase: codex_analytics::CompactionPhase,
     original_error: CodexErr,
 ) -> CodexResult<RemoteCompactionV2Output> {
     let mut remaining = prompt.input.clone();
@@ -29,7 +30,7 @@ pub(super) async fn recover_oversized_history(
     }
     client.sanitize_compaction_recovery_input(
         &mut remaining,
-        step_context.turn.model_provider().info(),
+        step_context.model_provider.info(),
     );
     // The old client deliberately removes unattributed foreign ciphertext. After sanitizing
     // the snapshot once, use a new client so checkpoints produced by this provider survive.
@@ -142,7 +143,7 @@ pub(super) async fn recover_oversized_history(
                 .collect();
             partial.input.push(ResponseItem::CompactionTrigger {});
             let partial = Arc::new(partial);
-            let mut transport = CompactionRequestTransport::Foreground(&mut recovery_client);
+            let mut transport = CompactionRequestTransport::Foreground(&mut recovery_client, phase);
             match run_remote_compaction_request_v2(
                 request,
                 sess,
@@ -203,7 +204,7 @@ pub(super) async fn recover_oversized_history(
             .collect();
         combined.input.push(ResponseItem::CompactionTrigger {});
         let combined = Arc::new(combined);
-        let mut transport = CompactionRequestTransport::Foreground(&mut recovery_client);
+        let mut transport = CompactionRequestTransport::Foreground(&mut recovery_client, phase);
         match run_remote_compaction_request_v2(
             request,
             sess,

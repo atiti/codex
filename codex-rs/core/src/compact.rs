@@ -173,14 +173,14 @@ pub(crate) async fn run_compact_task(
         .services
         .model_client
         .new_session_for_foreign_provider_history(
-            &step_context.turn.model_provider_id(),
-            step_context.turn.model_provider(),
+            &step_context.model_provider_id,
+            Arc::clone(&step_context.model_provider),
             history.annotated_items(),
         )
         .unwrap_or_else(|| {
             sess.services
                 .model_client
-                .new_session_for_provider(step_context.turn.model_provider())
+                .new_session_for_provider(Arc::clone(&step_context.model_provider))
         });
     run_compact_task_inner(
         sess.clone(),
@@ -334,8 +334,7 @@ async fn run_compact_task_inner_impl(
 
     let mut retry_state = ResponsesStreamRetryState::default();
     let mut audio_retries = 0;
-    let budget_audio =
-        crate::compact_audio::applies(&turn_context, &model_info.input_modalities);
+    let budget_audio = crate::compact_audio::applies(&turn_context, &model_info.input_modalities);
     let mut grok_incomplete_retried = false;
     let compaction_response = loop {
         // Clone is required because of the loop
@@ -373,7 +372,7 @@ async fn run_compact_task_inner_impl(
             base_instructions,
             prompt_cache_ttl: turn_context.prompt_cache_ttl,
             cyber_access_program: turn_context.cyber_access_program,
-            model_provider_id: Some(turn_context.model_provider_id()),
+            model_provider_id: Some(step_context.model_provider_id.clone()),
             ..Default::default()
         };
         let responses_metadata = sess
@@ -424,7 +423,7 @@ async fn run_compact_task_inner_impl(
             // recorded the incomplete attempt's usage. Never accept partial output.
             Err(e)
                 if should_retry_grok_compaction(
-                    &turn_context.model_provider_id(),
+                    &step_context.model_provider_id,
                     grok_incomplete_retried,
                     e.details(),
                 ) =>
@@ -495,7 +494,7 @@ async fn run_compact_task_inner_impl(
     let mut new_history = build_compacted_history(&history_snapshot, &summary_text);
     crate::image_request_budget::bound_checkpoint_images(
         &mut new_history,
-        crate::image_request_budget::input_image_limit(turn_context.model_provider().info()),
+        crate::image_request_budget::input_image_limit(step_context.model_provider.info()),
     )?;
     if let Some(summary_item) = new_history.last_mut() {
         // This replacement history skips `record_conversation_items`; only the appended summary
@@ -545,7 +544,7 @@ async fn run_compact_task_inner_impl(
     crate::image_request_budget::validate_envelopes(
         &new_history,
         crate::image_request_budget::input_image_limit(
-            replacement_step_context.turn.model_provider().info(),
+            replacement_step_context.model_provider.info(),
         ),
     )?;
     if defer_start {
@@ -566,7 +565,7 @@ async fn run_compact_task_inner_impl(
                 compaction_response_id: Some(compaction_response.response_id),
                 compaction_model_hash: model_info.comp_hash.clone(),
                 reviewer_compaction_hash: None,
-                model_provider_id: turn_context.model_provider_id(),
+                model_provider_id: step_context.model_provider_id.clone(),
             },
             None,
         ),

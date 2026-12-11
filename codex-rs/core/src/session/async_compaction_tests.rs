@@ -3,7 +3,6 @@
 use super::*;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
-use codex_login::CodexAuth;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -15,10 +14,11 @@ use codex_protocol::protocol::TokenUsage;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 
-#[test_case::test_case(CompactionTrigger::Auto; "optional ready adoption")]
-#[test_case::test_case(CompactionTrigger::Manual; "manual ready reuse")]
+#[test_case::test_case(CompactionTrigger::Auto, false; "optional ready adoption")]
+#[test_case::test_case(CompactionTrigger::Auto, true; "routed profile ready adoption")]
+#[test_case::test_case(CompactionTrigger::Manual, false; "manual ready reuse")]
 #[tokio::test]
-async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: CompactionTrigger) {
+async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: CompactionTrigger, routed_profile: bool) {
     let phase = CompactionPhase::MidTurn;
     let server = responses::start_mock_server().await;
     let mut provider =
@@ -29,7 +29,7 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
     let server_uri = server.uri();
     let (sess, mut turn, _events) =
         crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
-            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+            codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing(),
             Vec::new(),
             move |config| {
                 config.model = Some("gpt-5.2".to_string());
@@ -66,6 +66,15 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
         ],
     )
     .await;
+    if routed_profile {
+        let manager = codex_login::AuthManager::from_auth_for_testing(
+            codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        );
+        turn.set_model_provider(
+            turn.model_provider_id(),
+            codex_model_provider::create_model_provider(turn.model_provider().info().clone(), Some(manager)),
+        );
+    }
     let turn_cancellation = CancellationToken::new();
     let step = sess
         .capture_step_context(Arc::clone(&turn), &turn_cancellation)
@@ -121,7 +130,7 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
     let world_state = Arc::new(WorldState::default());
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let auth = sess.services.model_client.auth_owner();
+    let auth = codex_model_provider::request_auth_owner(step.model_provider.as_ref());
     maybe_start(
         &sess,
         &step,
@@ -174,7 +183,7 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
     match trigger {
         CompactionTrigger::Auto => {
             let candidate = take_ready(&sess, &turn).await.expect("published candidate");
-            let mut client_session = sess.services.model_client.new_session();
+            let mut client_session = sess.services.model_client.new_session_for_provider(Arc::clone(&next_step.model_provider));
             assert!(
                 crate::compact_remote_v2::run_inline_remote_auto_compact_task(
                     Arc::clone(&sess),
@@ -242,4 +251,56 @@ async fn root_only_controls_child_eligibility(root_only: bool) {
         turn.session_source = source;
         assert_eq!(enabled(&sess, &turn), !root_only);
     }
+}
+
+#[test]
+fn ready_compaction_is_bound_to_provider_model_and_account_owner() {
+    let original_manager = codex_login::AuthManager::from_auth_for_testing(
+        codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+    );
+    let other_manager = codex_login::AuthManager::from_auth_for_testing(
+        codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+    );
+    let owner = original_manager.auth_owner();
+    let other_owner = other_manager.auth_owner();
+    let attempt = CompactionAttempt {
+        history_version: 12,
+        provider_id: "openai".to_string(),
+        model_slug: "gpt-6.3-astra".to_string(),
+        compaction_hash: Some("astra-v1".to_string()),
+        auth_owner: Some(owner.clone()),
+    };
+
+    assert!(attempt_matches_route(
+        &attempt,
+        12,
+        "openai",
+        "gpt-6.3-astra",
+        Some("astra-v1"),
+        Some(&owner),
+    ));
+    assert!(!attempt_matches_route(
+        &attempt,
+        12,
+        "other-provider",
+        "gpt-6.3-astra",
+        Some("astra-v1"),
+        Some(&owner),
+    ));
+    assert!(!attempt_matches_route(
+        &attempt,
+        12,
+        "openai",
+        "other-model",
+        Some("astra-v1"),
+        Some(&owner),
+    ));
+    assert!(!attempt_matches_route(
+        &attempt,
+        12,
+        "openai",
+        "gpt-6.3-astra",
+        Some("astra-v1"),
+        Some(&other_owner),
+    ));
 }

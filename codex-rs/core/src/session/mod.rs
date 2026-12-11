@@ -4749,7 +4749,14 @@ impl Session {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
-        let (mut settings, active_collaboration_mode, environments, inherited_environments) = {
+        let (
+            mut settings,
+            active_collaboration_mode,
+            environments,
+            inherited_environments,
+            model_provider,
+            model_provider_id,
+        ) = {
             let _active = self
                 .active_turn
                 .lock()
@@ -4766,6 +4773,8 @@ impl Session {
                 self.features
                     .enabled(Feature::SubagentThreadEnvironments)
                     .then(|| self.services.turn_environments.configured_snapshot_now()),
+                turn_context.model_provider(),
+                turn_context.model_provider_id(),
             )
         };
         if self.inherits_root_service_tier(&turn_context) {
@@ -5067,6 +5076,8 @@ impl Session {
                 .enabled(Feature::InstantInterrupt)
                 .then(CancellationToken::new),
             realtime: self.conversation.snapshot().await,
+            model_provider,
+            model_provider_id,
             settings,
             token_budget,
             session_telemetry,
@@ -5301,10 +5312,6 @@ impl Session {
             // Audio compaction retains existing encrypted summaries and their producer hashes.
             CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
-        crate::model_search::SearchOwner::checkpoint(
-            &self.services.thread_extension_data,
-            &mut items,
-        );
         let provider_id = match &installation {
             CompactedHistoryInstallation::Complete(metadata, _) => {
                 metadata.model_provider_id.clone()
@@ -5329,16 +5336,6 @@ impl Session {
                 .model_provider_id
                 .get_or_insert_with(|| provider_id.clone());
         }
-        let mcp_revision = self
-            .services
-            .executed_tool_calls
-            .mcp_attribution_checkpoint(/*force*/ true)
-            .and_then(|(attribution, revision)| {
-                items.last_mut().map(|envelope| {
-                    envelope.metadata.get_or_insert_default().mcp_attribution = Some(attribution);
-                    revision
-                })
-            });
         if let Some(compaction_model_hash) = compaction_model_hash
             && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
                 matches!(
@@ -5379,6 +5376,7 @@ impl Session {
                         metadata: CompactedHistoryMetadata {
                             input_goal_ids: Default::default(),
                             message: String::new(),
+                            model_provider_id: turn_context.model_provider_id(),
                             window_number,
                             window_ids,
                             compaction_response_id: None,

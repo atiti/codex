@@ -1151,9 +1151,12 @@ impl ModelClient {
             collect_auth_env_telemetry(provider.info(), codex_api_key_env_enabled);
         let include_attestation = provider.supports_attestation();
         let client = Self {
+            quote_guardian_replies: self.quote_guardian_replies,
+            usage_attribution_policy: self.usage_attribution_policy.clone(),
+            prediction_source: self.prediction_source.clone(),
             state: Arc::new(ModelClientState {
                 thread_id: self.state.thread_id,
-                item_id_generator: Arc::clone(&self.state.item_id_generator),
+                context_ids: self.state.context_ids.clone(),
                 provider,
                 workspace_routing: self.state.workspace_routing.clone(),
                 auth_env_telemetry,
@@ -2163,6 +2166,15 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    pub(crate) fn http_executor(&self) -> ResponsesHttpExecutor<'_> {
+        ResponsesHttpExecutor::new(&self.client)
+    }
+
+    /// An issued request must retain the exact provider and credential binding it captured.
+    pub(crate) fn uses_provider(&self, provider: &SharedModelProvider) -> bool {
+        Arc::ptr_eq(&self.client.state.provider, provider)
+    }
+
     /// Keep the connection and routing state while forcing the next request to send full input.
     pub(crate) fn discard_websocket_continuation(&mut self, reason: &'static str) {
         self.websocket_session.last_response_rx = None;

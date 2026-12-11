@@ -27,6 +27,7 @@ use codex_extension_api::ThreadInstructionsProvider;
 use codex_extension_api::UserInstructionsProvider;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
+use codex_login::CodexAuth;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::bundled_models_response;
@@ -866,7 +867,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
     let captured_status = super::super::context_window::context_window_token_status_for_model(
         &session,
         turn.config.as_ref(),
-        &turn,
+        Some(&turn),
         before.settings.model_info.as_ref(),
     )
     .await;
@@ -1045,6 +1046,90 @@ async fn provider_switch_preserves_destination_catalog_origin() {
     assert_eq!(settings.model_info.slug, MODEL_B);
     assert_eq!(settings.model_info.origin, ModelOrigin::ExplicitConfig);
     assert_eq!(settings.model_info.tool_mode, Some(ToolMode::Direct));
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+}
+
+#[tokio::test]
+async fn provider_switch_rejects_destination_that_changes_safety_authority() {
+    let mut models = activation_models();
+    models
+        .iter_mut()
+        .find(|model| model.slug == MODEL_B)
+        .expect("destination model")
+        .node_repl_disabled = true;
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(models).await;
+    lookup.release();
+    let original_provider_id = turn.model_provider_id();
+
+    let outcome = session
+        .apply_routed_turn_settings(
+            &turn.sub_id,
+            TurnSettingsUpdate {
+                model: Some(MODEL_B.to_string()),
+                ..Default::default()
+            },
+            Some("test-compatible".to_string()),
+            None,
+        )
+        .await;
+
+    assert_eq!(
+        outcome,
+        TurnSettingsUpdateOutcome::Rejected {
+            reason: "the destination changes the admitted node REPL availability restriction"
+                .to_string(),
+        }
+    );
+    assert_eq!(turn.next_step_settings.load().model_info.slug, MODEL_A);
+    assert_eq!(turn.model_provider_id(), original_provider_id);
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+}
+
+#[tokio::test]
+async fn same_provider_route_keeps_the_selected_chatgpt_profile() {
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(activation_models()).await;
+    lookup.release();
+    let profile_auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let provider_info = turn
+        .config
+        .model_providers
+        .get("test-compatible")
+        .expect("configured test provider")
+        .clone();
+    turn.set_model_provider(
+        "test-compatible".to_string(),
+        create_model_provider(provider_info, Some(Arc::clone(&profile_auth))),
+    );
+
+    let outcome = session
+        .apply_routed_turn_settings(
+            &turn.sub_id,
+            TurnSettingsUpdate {
+                model: Some(MODEL_B.to_string()),
+                ..Default::default()
+            },
+            Some("test-compatible".to_string()),
+            None,
+        )
+        .await;
+
+    assert_eq!(outcome, TurnSettingsUpdateOutcome::Applied);
+    let routed_auth = turn
+        .model_provider()
+        .auth_manager()
+        .expect("selected profile remains attached");
+    assert!(Arc::ptr_eq(&profile_auth, &routed_auth));
     session.abort_all_tasks(TurnAbortReason::Replaced).await;
 }
 
@@ -1571,7 +1656,7 @@ fn provider_tool_compatibility_preserves_admitted_safety_authority(
     let (mut admitted, mut destination) = safety_models();
     admitted.node_repl_disabled = true;
     admitted.auto_review_model_override = Some("reviewer-model".to_string());
-    parent_review_messages(&mut admitted).policy = Some("admitted policy".to_string());
+    parent_review_messages(&mut admitted).policy = Some("admitted policy".into());
     destination.slug = "external-model".to_string();
     destination.display_name = "External model".to_string();
     destination.origin = codex_protocol::openai_models::ModelOrigin::Synthetic;
@@ -1585,14 +1670,14 @@ fn provider_tool_compatibility_preserves_admitted_safety_authority(
     destination.comp_hash = Some("destination-compaction".to_string());
     destination.input_modalities.truncate(1);
     let messages = destination.model_messages.get_or_insert_default();
-    messages.instructions_template = Some("Destination model guidance".to_string());
+    messages.instructions_template = Some("Destination model guidance".into());
     messages.token_budget = Some(ModelTokenBudgetConfig {
         enabled: true,
         use_history_notes_extension: true,
         reminder_threshold_tokens: 2_000,
-        reminder_message_template: "{n_remaining} tokens remain.".to_string(),
-        guidance_message: "Destination budget guidance".to_string(),
-        auto_compact_fallback_prompt: "Save destination state".to_string(),
+        reminder_message_template: "{n_remaining} tokens remain.".into(),
+        guidance_message: "Destination budget guidance".into(),
+        auto_compact_fallback_prompt: "Save destination state".into(),
         auto_compact_fallback_buffer_tokens: 4_000,
     });
 

@@ -276,7 +276,8 @@ pub(crate) async fn run_turn(
     // encrypted reasoning owned by the previous provider, and compaction is itself a model request.
     // Waiting until after compaction to install the mixed-provider client session can therefore
     // fail before the routed turn gets its first ordinary sample.
-    let session_start_outcome = inspect_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await;
+    let session_start_outcome =
+        inspect_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await;
     if session_start_outcome.should_stop {
         record_additional_contexts(
             &sess,
@@ -302,7 +303,8 @@ pub(crate) async fn run_turn(
     }
     let strip_provider_state = refresh_client_session_after_hooks(
         &sess,
-        &turn_context,
+        &turn_context.model_provider_id(),
+        turn_context.model_provider(),
         &hook_outcomes,
         &mut client_session,
     )
@@ -530,7 +532,7 @@ pub(crate) async fn run_turn(
     // existing policy without reclassifying a newly owned compaction checkpoint.
     client_session.include_newly_recorded_provider_history(
         sess.clone_history().await.annotated_items(),
-        &turn_context.model_provider_id(),
+        &first_step_context.model_provider_id,
     );
 
     // Guardian can replace its submitted prompt with response items during finalization.
@@ -590,11 +592,13 @@ pub(crate) async fn run_turn(
     }
 
     if !client_session.requires_portable_compaction()
-        && super::async_compaction::enabled(&sess, &turn_context)
+        && super::async_compaction::enabled_for_step(&sess, &first_step_context)
     {
-        let token_status = super::context_window::context_window_token_status(
+        let token_status = super::context_window::context_window_token_status_for_model(
             sess.as_ref(),
-            turn_context.as_ref(),
+            turn_context.config.as_ref(),
+            Some(turn_context.as_ref()),
+            first_step_context.settings.model_info.as_ref(),
         )
         .await;
         super::async_compaction::maybe_start(
@@ -656,17 +660,23 @@ pub(crate) async fn run_turn(
             Vec::new()
         };
 
-        let pending_hook_outcomes = inspect_input_hooks(
-            &sess,
-            &turn_context,
-            pending_input.iter().map(|entry| &entry.input),
-            /*quota_continuation*/ false,
-        )
-        .await;
+        let mut pending_hook_outcomes = Vec::with_capacity(pending_input.len());
+        for entry in &pending_input {
+            pending_hook_outcomes.push(
+                inspect_pending_input(
+                    &sess,
+                    &turn_context,
+                    &entry.input,
+                    /*quota_continuation*/ false,
+                )
+                .await,
+            );
+        }
         if !pending_input.is_empty() {
             refresh_client_session_after_hooks(
                 &sess,
-                &turn_context,
+                &turn_context.model_provider_id(),
+                turn_context.model_provider(),
                 &pending_hook_outcomes,
                 &mut client_session,
             )
@@ -679,10 +689,6 @@ pub(crate) async fn run_turn(
             /*initial_input*/ None,
             &pending_input,
             Some(pending_hook_outcomes),
-            &sess,
-            &turn_context,
-            &turn_context.capture_current_model_info(),
-            /*initial_input*/ None,
             PersistContext::SteeredUserInput,
         )
         .await?
@@ -709,7 +715,19 @@ pub(crate) async fn run_turn(
 
         // Capture once so context, advertised tools, and tool calls share one request view.
         let step_context = match next_step_context.take() {
-            Some(step_context) if pending_input.is_empty() => step_context,
+            Some(step_context)
+                if pending_input.is_empty()
+                    && Arc::ptr_eq(
+                        &step_context.settings,
+                        &turn_context.next_step_settings.load_full(),
+                    )
+                    && Arc::ptr_eq(
+                        &step_context.model_provider,
+                        &turn_context.model_provider(),
+                    ) =>
+            {
+                step_context
+            }
             None if pending_input.is_empty() => {
                 sess.capture_step_context_with_required_mcp_servers(
                     Arc::clone(&turn_context),
@@ -746,6 +764,16 @@ pub(crate) async fn run_turn(
                 .await?
             }
         };
+        // A progress review can route without pending user input. Bind the connection to the
+        // captured step, so a later concurrent route cannot retarget this issued request.
+        refresh_client_session_after_hooks(
+            &sess,
+            &step_context.model_provider_id,
+            Arc::clone(&step_context.model_provider),
+            &[],
+            &mut client_session,
+        )
+        .await;
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -851,7 +879,7 @@ pub(crate) async fn run_turn(
                         super::context_window::context_window_token_status_for_model(
                             sess.as_ref(),
                             turn_context.config.as_ref(),
-                            turn_context.as_ref(),
+                            Some(turn_context.as_ref()),
                             step_context.settings.model_info.as_ref(),
                         )
                         .await;
@@ -914,7 +942,7 @@ pub(crate) async fn run_turn(
                 }
 
                 let candidate = if needs_follow_up {
-                    super::async_compaction::take_ready(&sess, &turn_context).await
+                    super::async_compaction::take_ready_for_step(&sess, &step_context).await
                 } else {
                     None
                 };
@@ -1062,14 +1090,18 @@ pub(crate) async fn run_turn(
                         && !sess.input_queue.has_pending_input(&sess.active_turn).await
                         && !cancellation_token.is_cancelled()
                     {
-                        let token_status = super::context_window::context_window_token_status(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                        )
-                        .await;
+                        let token_status =
+                            super::context_window::context_window_token_status_for_model(
+                                sess.as_ref(),
+                                turn_context.config.as_ref(),
+                                Some(turn_context.as_ref()),
+                                step_context.settings.model_info.as_ref(),
+                            )
+                            .await;
                         let foreground_due = token_status.turn_end_compaction_threshold_reached;
                         let candidate =
-                            super::async_compaction::take_ready(&sess, &turn_context).await;
+                            super::async_compaction::take_ready_for_step(&sess, &step_context)
+                                .await;
                         if (foreground_due || candidate.is_some())
                             && let Err(err) = run_auto_compact(
                                 &sess,
@@ -1353,14 +1385,14 @@ async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, Pat
     display_roots
 }
 
-// Keep the sampled connection and provider-owned history aligned with hook routing.
+// Keep the sampled connection and provider-owned history aligned with captured routing.
 async fn refresh_client_session_after_hooks(
     sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
+    active_provider_id: &str,
+    provider: codex_model_provider::SharedModelProvider,
     hook_outcomes: &[HookRuntimeOutcome],
     client_session: &mut ModelClientSession,
 ) -> bool {
-    let active_provider_id = turn_context.model_provider_id();
     let history = sess.clone_history().await;
     let explicit_strip_provider_state = hook_outcomes
         .iter()
@@ -1374,7 +1406,7 @@ async fn refresh_client_session_after_hooks(
                     .metadata
                     .as_ref()
                     .and_then(|metadata| metadata.model_provider_id.as_deref())
-                    != Some(active_provider_id.as_str())
+                    != Some(active_provider_id)
         })
         .filter_map(|envelope| envelope.item.id().cloned())
         .collect::<HashSet<_>>();
@@ -1383,22 +1415,25 @@ async fn refresh_client_session_after_hooks(
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.model_provider_id.as_deref())
-            != Some(active_provider_id.as_str())
+            != Some(active_provider_id)
             && crate::client_provider_history::has_provider_owned_state(&envelope.item)
     });
     let strip_provider_state = history_has_foreign_provider_state || explicit_strip_provider_state;
-    if hook_outcomes.iter().any(|outcome| outcome.settings_updated) || strip_provider_state {
+    if !client_session.uses_provider(&provider)
+        || hook_outcomes.iter().any(|outcome| outcome.settings_updated)
+        || strip_provider_state
+    {
         *client_session = if strip_provider_state {
             sess.services
                 .model_client
                 .new_session_for_mixed_provider_history(
-                    turn_context.model_provider(),
+                    Arc::clone(&provider),
                     foreign_provider_state_ids,
                 )
         } else {
             sess.services
                 .model_client
-                .new_session_for_provider(turn_context.model_provider())
+                .new_session_for_provider(Arc::clone(&provider))
         };
     }
     if explicit_strip_provider_state {
@@ -1553,8 +1588,13 @@ pub(crate) async fn run_hooks_and_record_input_entries_with_outcomes(
         let hook_outcome = match early_outcome {
             Some(outcome) => outcome,
             None => {
-                inspect_pending_input(sess, turn_context, &input_item, /*quota_continuation*/ false)
-                    .await
+                inspect_pending_input(
+                    sess,
+                    turn_context,
+                    &input_item,
+                    /*quota_continuation*/ false,
+                )
+                .await
             }
         };
         let realtime_handoff_id = match input_item.as_ref() {
@@ -2359,14 +2399,11 @@ async fn run_auto_compact(
         || crate::client_provider_history::auto_compaction_is_portable(
             turn_context.config.compact_prompt.as_deref(),
             sess.clone_history().await.annotated_items(),
-            &turn_context.model_provider_id(),
+            &step_context.model_provider_id,
         ) {
         RemoteCompactionSupport::Unsupported
     } else {
-        turn_context
-            .model_provider()
-            .capabilities()
-            .remote_compaction
+        step_context.model_provider.capabilities().remote_compaction
     } {
         RemoteCompactionSupport::V2 => {
             let has_candidate = candidate.is_some();
@@ -2378,8 +2415,13 @@ async fn run_auto_compact(
                 );
             }
             let fallback = if has_candidate && matches!(reason, CompactionReason::ContextLimit) {
-                let status =
-                    super::context_window::context_window_token_status(sess, turn_context).await;
+                let status = super::context_window::context_window_token_status_for_model(
+                    sess,
+                    turn_context.config.as_ref(),
+                    Some(turn_context),
+                    step_context.settings.model_info.as_ref(),
+                )
+                .await;
                 let required = match phase {
                     CompactionPhase::PostTurn => status.turn_end_compaction_threshold_reached,
                     CompactionPhase::PreTurn
@@ -2523,7 +2565,7 @@ pub(crate) fn build_prompt(
         ),
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
-        model_provider_id: Some(turn_context.model_provider_id()),
+        model_provider_id: Some(step_context.model_provider_id.clone()),
     }
 }
 
@@ -2692,7 +2734,7 @@ async fn run_sampling_request(
         }
         let (submitted_audio, pending_audio) = {
             let model = &step_context.settings.model_info.slug;
-            let provider = &turn_context.config.model_provider_id;
+            let provider = &step_context.model_provider_id;
             let accepted = history
                 .retained_context()
                 .accepted_file_audio(model, provider);
@@ -3685,7 +3727,7 @@ async fn try_run_sampling_request(
     let inference_trace = sess.services.rollout_thread_trace.inference_trace_context(
         turn_context.sub_id.as_str(),
         step_context.settings.model_info.slug.as_str(),
-        turn_context.model_provider().info().name.as_str(),
+        step_context.model_provider.info().name.as_str(),
     );
     if client_session.inference_tools_changed(&step_context.tool_router.model_visible_specs()) {
         turn_context.turn_timing_state.record_tools_change();
@@ -3701,7 +3743,7 @@ async fn try_run_sampling_request(
         .config
         .features
         .enabled(Feature::ConcurrentReasoningSummaries)
-        && turn_context.model_provider().info().is_openai();
+        && step_context.model_provider.info().is_openai();
     let mut preempt = step_context.preempt.clone().unwrap_or_default();
     let effort = sess
         .reasoning_effort_for_request(&step_context.settings, super::RequestEffortUsage::Sampling)

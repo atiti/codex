@@ -27,9 +27,8 @@ use codex_protocol::openai_models::GuardianV2TranscriptModelConfig;
 use codex_protocol::openai_models::MODEL_SPECIALTY_CYBER;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::openai_models::ToolMode;
-use codex_protocol::protocol::EnvironmentConfigState;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
@@ -467,7 +466,14 @@ impl Session {
                 }
                 Some(auth_manager)
             } else {
-                turn_context.auth_manager.clone()
+                if provider_id == turn_context.model_provider_id() {
+                    turn_context
+                        .model_provider()
+                        .auth_manager()
+                        .or_else(|| turn_context.auth_manager.clone())
+                } else {
+                    turn_context.auth_manager.clone()
+                }
             };
             Some((
                 provider_id,
@@ -545,27 +551,10 @@ impl Session {
             Ok(settings) => settings,
             Err(reason) => return TurnSettingsUpdateOutcome::Rejected { reason },
         };
-        if let (Some(destination), Some((_, compatibility, _))) =
-            (updated_settings.as_mut(), requested_provider.as_ref())
-        {
-            let compatible = model_info_for_provider_compatibility(
-                &current.model_info,
-                &destination.model_info,
-                *compatibility,
-            );
-            Arc::make_mut(&mut destination.model_info).model = Arc::new(compatible);
-        }
-        if let Some(destination) = updated_settings.as_mut() {
-            let provider = requested_provider
-                .as_ref()
-                .map(|(_, _, provider)| provider.clone())
-                .unwrap_or_else(|| turn_context.model_provider());
-            apply_provider_context_window(
-                Arc::make_mut(&mut Arc::make_mut(&mut destination.model_info).model),
-                provider.info(),
-            );
-        }
-        let candidate_settings = updated_settings.as_ref().unwrap_or(current.as_ref());
+        // Keep the resolved destination intact until its model-owned safety metadata
+        // has been checked under the publication locks. Synthetic metadata has no
+        // trusted authority fields, so it is normalized from the admitted model below.
+        let unmodified_candidate_settings = updated_settings.clone();
 
         // Recheck the latest rules before applying the update.
         // Managed requirements can change during model lookup. Keep the live authorization and
@@ -600,9 +589,45 @@ impl Session {
                     .map_err(|error| error.to_string())?;
                 configs.map_err(|error| error.to_string())?;
             }
+            let unmodified_candidate = unmodified_candidate_settings
+                .as_ref()
+                .unwrap_or(current.as_ref());
+            if requires_model_switching
+                && requested_provider.is_some()
+                && unmodified_candidate.model_info.origin != ModelOrigin::Synthetic
+            {
+                check_legacy_turn_safety(
+                    turn_context,
+                    current,
+                    unmodified_candidate,
+                    &state.session_configuration.original_config_do_not_use,
+                )?;
+            }
+            let mut candidate_settings = updated_settings
+                .clone()
+                .unwrap_or_else(|| current.as_ref().clone());
+            if let Some((_, compatibility, _)) = requested_provider.as_ref() {
+                let compatible = model_info_for_provider_compatibility(
+                    &current.model_info,
+                    &candidate_settings.model_info,
+                    *compatibility,
+                );
+                Arc::make_mut(&mut candidate_settings.model_info).model = Arc::new(compatible);
+            }
+            let provider = requested_provider
+                .as_ref()
+                .map(|(_, _, provider)| provider.clone())
+                .unwrap_or_else(|| turn_context.model_provider());
+            apply_provider_context_window(
+                Arc::make_mut(&mut Arc::make_mut(&mut candidate_settings.model_info).model),
+                provider.info(),
+            );
+            if updated_settings.is_some() {
+                updated_settings = Some(candidate_settings.clone());
+            }
             self.validate_active_step_settings(
                 turn_context,
-                candidate_settings,
+                &candidate_settings,
                 &state.session_configuration,
                 proposed,
             )
@@ -612,7 +637,7 @@ impl Session {
                 check_legacy_turn_safety(
                     turn_context,
                     current,
-                    candidate_settings,
+                    &candidate_settings,
                     &state.session_configuration.original_config_do_not_use,
                 )?;
             }

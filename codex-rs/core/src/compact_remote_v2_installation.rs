@@ -103,11 +103,10 @@ async fn build_and_install_compaction(
     let compaction_trace = sess.services.rollout_thread_trace.compaction_trace_context(
         turn_context.sub_id.as_str(),
         compaction_id.as_str(),
-        candidate
-            .as_ref()
-            .map_or(step_context.settings.model_info.slug.as_str(), |candidate| {
-                candidate.model_info.slug.as_str()
-            }),
+        candidate.as_ref().map_or(
+            step_context.settings.model_info.slug.as_str(),
+            |candidate| candidate.model_info.slug.as_str(),
+        ),
         step_context.model_provider.info().name.as_str(),
     );
     let defer_start = sess.defer_compaction_start(turn_context, compaction_metadata.phase());
@@ -257,6 +256,8 @@ async fn build_and_install_compaction(
                 model_info: &model_info,
                 compaction_response_id,
                 reviewer_compaction_hash,
+                model_provider: Arc::clone(&compaction_step_context.model_provider),
+                model_provider_id: compaction_step_context.model_provider_id.clone(),
                 turn_context,
                 started_item: needs_start.then_some(&compaction_item),
                 image_limit,
@@ -279,7 +280,11 @@ async fn build_and_install_compaction(
             window_number,
             window_ids,
             compaction_response_id: Some(compaction_response_id),
-            compaction_model_hash: compaction_step_context.settings.model_info.comp_hash.clone(),
+            compaction_model_hash: compaction_step_context
+                .settings
+                .model_info
+                .comp_hash
+                .clone(),
             reviewer_compaction_hash,
             model_provider_id: compaction_step_context.model_provider_id.clone(),
         };

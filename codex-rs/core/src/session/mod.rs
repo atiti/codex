@@ -5319,14 +5319,7 @@ impl Session {
             CompactedHistoryInstallation::AudioBudget { turn_context, .. } => {
                 turn_context.model_provider_id()
             }
-            CompactedHistoryInstallation::Prefix(_) => self
-                .state
-                .lock()
-                .await
-                .session_configuration
-                .original_config_do_not_use
-                .model_provider_id
-                .clone(),
+            CompactedHistoryInstallation::Prefix(prefix) => prefix.model_provider_id.clone(),
         };
         for envelope in &mut items {
             self.assign_missing_response_item_id(&mut envelope.item);
@@ -5399,12 +5392,9 @@ impl Session {
                     }
                 }
                 CompactedHistoryInstallation::Prefix(prefix) => {
-                    let Some(replacement) = prefix.assemble_replacement(
-                        &mut state,
-                        items,
-                        world_state_baseline,
-                        self.services.model_client.auth_owner(),
-                    ) else {
+                    let Some(replacement) =
+                        prefix.assemble_replacement(&mut state, items, world_state_baseline)
+                    else {
                         return false;
                     };
                     replacement

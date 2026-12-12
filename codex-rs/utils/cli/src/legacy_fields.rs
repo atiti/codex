@@ -25,6 +25,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             model_post_turn_compact_threshold_percent model_provider model_providers model_reasoning_effort
             model_reasoning_summary model_verbosity notice notify openai_base_url orchestrator oss_provider otel
             permissions personality plan_mode_reasoning_effort plugins profile profiles
+            progress_review_model progress_review_provider progress_review_routes
             project_doc_fallback_filenames project_doc_max_bytes project_root_markers projects realtime
             responses responses_api_metadata review_model rollout_trace sandbox_mode sandbox_workspace_write
             service_tier shell_environment_policy show_raw_agent_reasoning skills sqlite_home
@@ -142,7 +143,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             send_async_message send_message_to_user_async shell_snapshot shell_snapshot_v2 shell_tool
             shell_zsh_fork simplified_selection_hints skill_catalog_deltas skill_env_var_dependency_prompt
             skill_mcp_dependency_install skill_search skip_host_skill_discovery sleep_tool sqlite
-            stable_environment_tools standalone_web_search statsig_gates steer step_model_switching
+            stable_environment_tools standalone_web_search statsig_gates steer step_model_switching task_awareness
             subagent_default_context_limits subagent_thread_environments suppress_model_change_announcements
             system_proxy_fallback telepathy terminal_resize_reflow terminal_visualization_instructions
             token_budget tool_call_mcp_elicitation tool_registry tool_search tool_search_always_defer_mcp_tools

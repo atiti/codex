@@ -324,7 +324,10 @@ async fn run_remote_compaction_request_v2(
             let trace = InferenceTraceContext::disabled();
             // Replay the routing token without letting this request change foreground routing.
             let turn_state = Arc::new(turn_state.clone().map(OnceLock::from).unwrap_or_default());
-            let captured_client = sess.services.model_client.new_session_for_provider(Arc::clone(&step_context.model_provider));
+            let captured_client = sess
+                .services
+                .model_client
+                .new_session_for_provider(Arc::clone(&step_context.model_provider));
             let http_executor = captured_client.http_executor();
             let foreign_provider_state_ids = std::collections::HashSet::new();
             let send = http_executor.stream_responses_http(

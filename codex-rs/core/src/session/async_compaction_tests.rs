@@ -18,7 +18,10 @@ use pretty_assertions::assert_eq;
 #[test_case::test_case(CompactionTrigger::Auto, true; "routed profile ready adoption")]
 #[test_case::test_case(CompactionTrigger::Manual, false; "manual ready reuse")]
 #[tokio::test]
-async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: CompactionTrigger, routed_profile: bool) {
+async fn cancelled_turn_skips_launch_but_preserves_existing_work(
+    trigger: CompactionTrigger,
+    routed_profile: bool,
+) {
     let phase = CompactionPhase::MidTurn;
     let server = responses::start_mock_server().await;
     let mut provider =
@@ -72,7 +75,10 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
         );
         turn.set_model_provider(
             turn.model_provider_id(),
-            codex_model_provider::create_model_provider(turn.model_provider().info().clone(), Some(manager)),
+            codex_model_provider::create_model_provider(
+                turn.model_provider().info().clone(),
+                Some(manager),
+            ),
         );
     }
     let turn_cancellation = CancellationToken::new();
@@ -183,7 +189,10 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
     match trigger {
         CompactionTrigger::Auto => {
             let candidate = take_ready(&sess, &turn).await.expect("published candidate");
-            let mut client_session = sess.services.model_client.new_session_for_provider(Arc::clone(&next_step.model_provider));
+            let mut client_session = sess
+                .services
+                .model_client
+                .new_session_for_provider(Arc::clone(&next_step.model_provider));
             assert!(
                 crate::compact_remote_v2::run_inline_remote_auto_compact_task(
                     Arc::clone(&sess),

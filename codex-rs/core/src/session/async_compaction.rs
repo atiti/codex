@@ -122,7 +122,8 @@ pub(super) async fn maybe_start(
             || state.shutting_down
             || state.async_compaction.last_attempt.as_ref() == Some(&attempt)
             || state.history.annotated_items().is_empty()
-            || codex_model_provider::request_auth_owner(step_context.model_provider.as_ref()) != auth_owner
+            || codex_model_provider::request_auth_owner(step_context.model_provider.as_ref())
+                != auth_owner
         {
             return;
         }

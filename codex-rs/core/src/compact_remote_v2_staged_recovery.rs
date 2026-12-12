@@ -28,10 +28,7 @@ pub(super) async fn recover_oversized_history(
     if let CodexErrorDetails::ImageLimitExceeded { limit, .. } = original_error.details() {
         client.observe_image_limit(*limit);
     }
-    client.sanitize_compaction_recovery_input(
-        &mut remaining,
-        step_context.model_provider.info(),
-    );
+    client.sanitize_compaction_recovery_input(&mut remaining, step_context.model_provider.info());
     // The old client deliberately removes unattributed foreign ciphertext. After sanitizing
     // the snapshot once, use a new client so checkpoints produced by this provider survive.
     let mut recovery_client = client.sanitized_compaction_recovery_session();

@@ -113,12 +113,7 @@ fn watch_missing(
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open("/proc/self/mounts")
-        .and_then(|file| {
-            // SAFETY: AsyncFd owns the File, which keeps the same descriptor open
-            // for the lifetime of the registration.
-            unsafe { AsyncFd::register_with_interest(file, Interest::PRIORITY) }
-                .map_err(io::Error::from)
-        })
+        .and_then(|file| AsyncFd::with_interest(file, Interest::PRIORITY))
         .inspect_err(
             |error| tracing::debug!(%error, "mount changes unavailable for missing-path watch"),
         )

@@ -44,6 +44,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
     matches!(
         error.details(),
         CodexErrorDetails::ResponseIncomplete(_)
+            | CodexErrorDetails::ImageLimitExceeded { .. }
             | CodexErrorDetails::UsageAccountingFailed(_)
             | CodexErrorDetails::SessionBudgetExceeded
             | CodexErrorDetails::APISpendLimitExceeded(_)
@@ -125,7 +126,7 @@ pub(crate) async fn handle_response_stream_error(
         && !post_turn
         && matches!(err.details(), CodexErrorDetails::ConnectionFailed(_))
         && !turn_context.session_source.is_internal()
-        && !turn_context.provider.info().is_amazon_bedrock()
+        && !turn_context.model_provider().info().is_amazon_bedrock()
     {
         let retry_delay = retry_state.connection_retry_delay;
         warn!(
@@ -145,7 +146,7 @@ pub(crate) async fn handle_response_stream_error(
         return Ok(());
     }
 
-    let mut max_retries = turn_context.provider.info().stream_max_retries();
+    let mut max_retries = turn_context.model_provider().info().stream_max_retries();
     if post_turn && matches!(request, ResponsesStreamRequest::RemoteCompactionV2(_)) {
         max_retries = max_retries.min(MAX_POST_TURN_REMOTE_COMPACTION_RETRIES);
     }

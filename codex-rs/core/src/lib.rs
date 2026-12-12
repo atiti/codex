@@ -4,11 +4,14 @@
 // user-visible output must go through the appropriate abstraction (e.g.,
 // the TUI or the tracing stack).
 #![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, recursion_limit = "256")]
 
 mod apply_patch;
 mod apps;
 mod client;
 mod client_common;
+mod client_provider_history;
+mod image_request_budget;
 mod model_request;
 mod realtime_context;
 mod realtime_conversation;
@@ -36,6 +39,9 @@ pub use turn_metadata::detached_memory_responses_metadata;
 mod codex_thread;
 mod thread_input;
 pub use thread_input::InputWaitOutcome;
+mod goal_completion_review;
+mod progress_review_routing;
+mod quota_recovery;
 mod turn_extension_data;
 pub use agent::helper_daybreak::goal::GoalDaybreakSnapshot;
 pub use turn_extension_data::WithTurnExtensionData;

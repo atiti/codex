@@ -177,3 +177,90 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
     assert!(transport.is_closed().await);
     drop(binding);
 }
+
+fn empty_refresh_input(config: Arc<crate::McpConfig>) -> McpRuntimeInput {
+    McpRuntimeInput {
+        network_policy_metadata: None,
+        runtime_auth: None,
+        startup_policy: McpStartupPolicy::Eager,
+        config,
+        plugins_available: false,
+        ready_selected_capability_roots: Vec::new(),
+        mcp_servers: HashMap::new(),
+        submit_id: "refresh".to_string(),
+        tx_event: None,
+        startup_cancellation_token: CancellationToken::new(),
+        runtime_context: fixture::context(),
+        codex_apps_tools_cache: ConnectorRuntimeManager::default(),
+        tool_catalog_cache: McpToolCatalogCache::default(),
+        codex_apps_tools_cache_key: ConnectorRuntimeContextKey::personal(
+            /*account_id*/ None, /*chatgpt_user_id*/ None,
+        ),
+        client_mcp_extensions: ClientMcpExtensions::default(),
+        auth: None,
+        auth_manager: None,
+        elicitation_reviewer: None,
+        elicitation_lifecycle: None,
+    }
+}
+
+/// Publishes one ready test client and returns its connection set and startup token.
+async fn runtime_with_test_client() -> (
+    McpRuntime,
+    Weak<McpConnectionSet>,
+    CancellationToken,
+    Arc<crate::McpConfig>,
+) {
+    let owner = create_ready_async_managed_client(Vec::new()).await;
+    let cancel_token = owner.cancel_token.clone();
+    let mut connections = McpConnectionSet::empty(/*prefix_mcp_tool_names*/ true);
+    connections.insert_test_client("test_server", owner);
+    let connections = Arc::new(connections);
+    let previous = Arc::downgrade(&connections);
+    let config = Arc::new(crate::mcp::tests::test_mcp_config(std::env::temp_dir()));
+    let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
+    runtime.current.store(Arc::new(PublishedMcpRuntime {
+        connections,
+        config: Some(Arc::clone(&config)),
+        auth: None,
+        auth_manager: None,
+        auth_token: None,
+        auth_owner: None,
+        auth_generation: Arc::new(()),
+        plugins_available: false,
+        ready_selected_capability_roots: Vec::new(),
+        environment_selections: Arc::default(),
+        ready_environments: HashMap::new(),
+        cached_binding: Mutex::new(None),
+    }));
+    (runtime, previous, cancel_token, config)
+}
+
+#[tokio::test]
+async fn replaced_runtime_releases_previous_connections() {
+    let (runtime, previous, cancel_token, config) = runtime_with_test_client().await;
+
+    runtime.replace(empty_refresh_input(config)).await;
+
+    assert!(
+        previous.upgrade().is_none(),
+        "an idle thread must not retain the superseded connection set"
+    );
+    assert!(cancel_token.is_cancelled());
+    assert!(!runtime.latest_connections().contains_server("test_server"));
+}
+
+#[tokio::test]
+async fn binding_keeps_superseded_connections_only_until_dropped() {
+    let (runtime, previous, cancel_token, config) = runtime_with_test_client().await;
+    let binding = runtime.current_binding().await.expect("published binding");
+
+    runtime.replace(empty_refresh_input(config)).await;
+
+    // In-flight work keeps its exact connections; nothing else does.
+    assert!(previous.upgrade().is_some());
+    assert!(!cancel_token.is_cancelled());
+    drop(binding);
+    assert!(previous.upgrade().is_none());
+    assert!(cancel_token.is_cancelled());
+}

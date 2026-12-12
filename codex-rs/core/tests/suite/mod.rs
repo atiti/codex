@@ -96,6 +96,7 @@ mod external_auth;
 mod fork_thread;
 mod gcp;
 mod git_enrichment;
+mod goal_completion_review;
 mod guardian_authorization;
 mod guardian_authorization_refresh;
 #[path = "guardian_cached_score_tests.rs"]
@@ -104,6 +105,9 @@ mod guardian_cached_score;
 mod guardian_checkpoint_migration;
 mod guardian_host;
 mod reasoning_replay_metrics;
+mod task_work;
+mod task_work_lease;
+mod task_work_prompt_overlap;
 // Uses the same command-approval harness as guardian_review below.
 mod builtin_model_catalog;
 mod canonical_plugin_connectors;
@@ -244,6 +248,7 @@ mod token_budget;
 mod token_usage_rollout;
 mod tool_harness;
 mod tool_lifecycle;
+mod tool_namespace_recovery;
 mod tool_parallelism;
 mod tool_registration_metrics;
 mod tools;

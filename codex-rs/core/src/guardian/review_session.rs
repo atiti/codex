@@ -111,10 +111,12 @@ pub(crate) struct GuardianReviewSessionParams {
     // Checkpoint selection and thread-owned prompt evidence must use the same history.
     pub(crate) parent_history: ContextManager,
     pub(crate) spawn_config: Config,
+    pub(super) routed_auth_manager: Option<Arc<codex_login::AuthManager>>,
     pub(crate) node_repl_policy: GuardianNodeReplPolicy,
     pub(crate) request: GuardianApprovalRequest,
     pub(crate) category: GuardianScope,
     pub(crate) reasons: ApprovalRequestReasons,
+    pub(super) reviewer: Option<super::reviewer_profiles::ReviewerIdentity>,
     pub(super) authorization: Option<super::review::ReviewAuthorization>,
     pub(crate) deny_threshold_basis_points: Option<u16>,
     pub(crate) review_model: ReviewModel,
@@ -145,6 +147,7 @@ pub struct GuardianReviewSessionReuseKey {
     // history rewrites that invalidate existing reviewer context.
     parent_history_version: u64,
     parent_reset_version: u64,
+    reviewer_owner: Option<codex_login::AuthOwner>,
     // Reuse encrypted history only with the same connector and namespace schemas.
     encrypted_namespace: Option<(Option<String>, Arc<codex_tools::ResponsesApiNamespace>)>,
     // Never carry a recorded decision into a review with different or absent root evidence.
@@ -186,6 +189,7 @@ impl GuardianReviewSessionReuseKey {
             root_evidence: None,
             root_review_version: None,
             parent_reset_version: 0,
+            reviewer_owner: None,
             encrypted_namespace: None,
             parent_history_version: match ReviewContextPolicy::for_context(
                 context_mode,
@@ -304,11 +308,12 @@ async fn run_review_on_session(
 ) -> ReviewSessionResult {
     let review_model = &params.review_model;
     let actor_turn = params.parent_context.turn();
-    let inherited_turn = actor_turn
-        .config
-        .guardian_model_provider
-        .is_none()
-        .then_some(actor_turn.as_ref());
+    let inherited_turn = (actor_turn.config.guardian_model_provider.is_none()
+        && !params
+            .reviewer
+            .as_ref()
+            .is_some_and(|reviewer| reviewer.fallback))
+    .then_some(actor_turn.as_ref());
     let models_manager = if inherited_turn.is_some() {
         &params.parent_session.services.models_manager
     } else {
@@ -522,7 +527,7 @@ async fn run_review_on_session(
                 .zip(codex_history::CompactionCheckpoint::latest(
                     reviewer_history.annotated_items(),
                 ))
-                .is_some_and(|(parent, loaded)| parent == loaded.item);
+                .is_some_and(|(parent, loaded)| &parent.item == loaded.item);
             // Keep the action-time snapshot: a later parent compaction must not
             // replace evidence with a checkpoint this reviewer never received.
             let (history, transcript_source) = if loaded_parent_checkpoint {

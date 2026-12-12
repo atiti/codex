@@ -29,6 +29,7 @@ use crate::tools::handlers::RequestPermissionsHandler;
 use crate::tools::handlers::RequestPluginInstallHandler;
 use crate::tools::handlers::RequestUserInputAsyncHandler;
 use crate::tools::handlers::RequestUserInputHandler;
+use crate::tools::handlers::ReviewGithubHandler;
 use crate::tools::handlers::SendMessageToUserAsyncHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
@@ -887,7 +888,7 @@ fn hosted_model_tool_specs(
     // and the provider supports hosted search. `None` prevents emitting a hosted search tool.
     let web_search_mode = (!suppress_native
         && !standalone_web_search_available
-        && turn_context.provider.capabilities().web_search)
+        && turn_context.model_provider().capabilities().web_search)
         .then_some(turn_context.config.web_search_mode.value());
     let web_search_config = web_search_mode
         .as_ref()
@@ -909,6 +910,9 @@ pub(crate) fn tool_suggest_enabled(turn_context: &TurnContext) -> bool {
         && features.enabled(Feature::Plugins)
 }
 
+fn namespace_tools_enabled(turn_context: &TurnContext) -> bool {
+    turn_context.model_provider().capabilities().namespace_tools
+}
 fn multi_agent_v2_enabled(turn_context: &TurnContext) -> bool {
     turn_context.multi_agent_version.uses_v2_runtime()
 }
@@ -1018,7 +1022,9 @@ fn image_generation_available(turn_context: &TurnContext, model_info: &ModelInfo
         return false;
     }
 
-    if !turn_context.provider.capabilities().image_generation {
+    let provider = turn_context.model_provider();
+    let capabilities = provider.capabilities();
+    if !capabilities.image_generation || !capabilities.namespace_tools {
         return false;
     }
 
@@ -1026,9 +1032,9 @@ fn image_generation_available(turn_context: &TurnContext, model_info: &ModelInfo
         return false;
     }
 
-    let provider = turn_context.provider.info();
-    provider.uses_openai_actor_authorization()
-        || (provider.requires_openai_auth
+    let provider_info = provider.info();
+    provider_info.uses_openai_actor_authorization()
+        || (provider_info.requires_openai_auth
             && turn_context
                 .auth_manager
                 .as_deref()
@@ -1406,7 +1412,8 @@ fn suppress_native_search(turn: &TurnContext, apps_enabled: bool) -> bool {
 }
 
 fn standalone_web_search_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
-    turn_context.provider.capabilities().web_search
+    namespace_tools_enabled(turn_context)
+        && turn_context.model_provider().capabilities().web_search
         && (model_info.use_responses_lite
             || turn_context
                 .config
@@ -1511,6 +1518,13 @@ fn add_core_utility_tools(
     let features = turn_context.config.features.get();
     let environment_mode = tool_environment_mode(context.environments);
     let model_messages = ResolvedModelMessages::from_model(context.model_info);
+
+    if features.enabled(Feature::TaskAwareness)
+        && !turn_context.session_source.is_non_root_agent()
+        && !turn_context.config.ephemeral
+    {
+        registry.add(crate::tools::handlers::TaskWorkHandler);
+    }
 
     if turn_context.config.update_plan_enabled {
         registry.add(PlanHandler);
@@ -1638,6 +1652,17 @@ fn add_core_utility_tools(
         registry.add(GetContextRemainingHandler::new(
             messages.and_then(|messages| messages.get_context_remaining.as_ref()),
         ));
+    }
+
+    if features.enabled(Feature::ReviewGithubEvidence)
+        && matches!(
+            turn_context.session_source,
+            codex_protocol::protocol::SessionSource::SubAgent(
+                codex_protocol::protocol::SubAgentSource::Review
+            )
+        )
+    {
+        registry.add(ReviewGithubHandler);
     }
 
     let current_time_reminder_enabled = features.enabled(Feature::CurrentTimeReminder);

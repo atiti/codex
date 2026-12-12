@@ -3,6 +3,8 @@
 
 #[path = "attached_review.rs"]
 mod attached;
+use super::super::reviewer_profiles::ReviewerProfiles;
+use super::super::reviewer_profiles::has_opaque_parent_checkpoint;
 use super::super::runtime::ReviewRuntime;
 use super::super::runtime::validate;
 use super::*;
@@ -16,7 +18,9 @@ use codex_guardian_reviewer::ReviewDeadline;
 use codex_guardian_reviewer::ReviewHost;
 use codex_protocol::approvals::GuardianReviewReason;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
+use codex_protocol::protocol::WarningEvent;
 use tokio_util::sync::DropGuard;
 
 type RootHistory = (codex_protocol::ThreadId, Option<[u8; 16]>, u64);
@@ -41,6 +45,7 @@ pub(in crate::guardian) struct PreparedApproval {
     root_history: Option<RootHistory>,
     formatted_action: Option<String>,
     attached: Option<AttachedApproval>,
+    reviewer_profiles: Option<tokio::sync::Mutex<ReviewerProfiles>>,
 }
 
 pub(in crate::guardian) struct ApprovalEvidence {
@@ -57,6 +62,7 @@ pub(in crate::guardian) struct ReviewAuthorization {
     root_history: Option<RootHistory>,
     root_authorization_version: Option<GuardianAuthorizationVersion>,
     root_review_context_revision: Option<u64>,
+    reviewer: Option<ReviewerIdentity>,
     history_reset: CancellationToken,
 }
 
@@ -71,6 +77,7 @@ impl ReviewAuthorization {
     pub(in crate::guardian) async fn invalidation(
         &self,
         session: &Session,
+        context: &GuardianReviewContext,
         cancellation: Option<&CancellationToken>,
     ) -> Option<ReviewInvalidation> {
         use codex_guardian_reviewer::GuardianReviewSessionOutcome;
@@ -78,6 +85,10 @@ impl ReviewAuthorization {
         let stopped = || {
             self.history_reset.is_cancelled()
                 || cancellation.is_some_and(CancellationToken::is_cancelled)
+                || self
+                    .reviewer
+                    .as_ref()
+                    .is_some_and(|reviewer| !reviewer.is_current(context.turn()))
         };
         let root_snapshot = match session.guardian_root_snapshot().await {
             Ok(snapshot) => snapshot,
@@ -199,6 +210,11 @@ impl ReviewRuntime {
             (root.as_ref().map(root_history_key), None)
         };
         context.review_id = Some(review_id.to_owned());
+        let reviewer_profiles = if attached.is_none() {
+            ReviewerProfiles::capture(&context).map(tokio::sync::Mutex::new)
+        } else {
+            None
+        };
         Ok(PreparedApproval {
             request,
             category: self.request.category,
@@ -206,6 +222,7 @@ impl ReviewRuntime {
             root_history,
             formatted_action: None,
             attached,
+            reviewer_profiles,
         })
     }
 }
@@ -380,12 +397,17 @@ impl ReviewHost for ReviewRuntime {
                 .attempt(session, prepared, &self.reasons, deadline, cancellation)
                 .await
         } else {
+            let reviewer = match &prepared.reviewer_profiles {
+                Some(profiles) => Some(profiles.lock().await.active()),
+                None => None,
+            };
             let authorization = ReviewAuthorization {
                 user_message_revision,
                 review_context_revision,
                 root_history: prepared.root_history,
                 root_authorization_version,
                 root_review_context_revision,
+                reviewer: reviewer.clone(),
                 history_reset: self.history_reset.clone(),
             };
             run_guardian_review_session_before_deadline(
@@ -395,6 +417,7 @@ impl ReviewHost for ReviewRuntime {
                 prepared.category,
                 self.reasons.clone(),
                 ReviewAttemptOptions {
+                    reviewer,
                     authorization: Some(authorization),
                     external_cancel: Some(cancellation.clone()),
                     deadline,
@@ -407,6 +430,40 @@ impl ReviewHost for ReviewRuntime {
             GuardianReviewOutcome::Completed(_) => review_evidence,
             GuardianReviewOutcome::CachedApproval | GuardianReviewOutcome::Error(_) => None,
         };
+        if matches!(
+            &outcome,
+            GuardianReviewOutcome::Error(GuardianReviewError::Session {
+                error_info: Some(CodexErrorInfo::UsageLimitExceeded),
+                ..
+            })
+        ) && !self.history_reset.is_cancelled()
+            && !cancellation.is_cancelled()
+            && let Some(profiles) = &prepared.reviewer_profiles
+            && !has_opaque_parent_checkpoint(&session.clone_history().await)
+        {
+            // Each review is retried serially. The same deadline bounds credential loading.
+            let mut profiles = profiles.lock().await;
+            if let Some((from_profile, to_profile)) = profiles
+                .advance(prepared.context.turn(), deadline, cancellation)
+                .await
+            {
+                drop(profiles);
+                self.emit(EventMsg::GuardianWarning(WarningEvent {
+                    message: format!(
+                        "◆ APPROVAL REVIEWER FALLBACK · {from_profile} → {to_profile} · current subscription usage limit reached",
+                    ),
+                }))
+                .await;
+                return (
+                    GuardianReviewOutcome::Error(GuardianReviewError::ReviewerFallbackReady {
+                        from_profile,
+                        to_profile,
+                    }),
+                    analytics,
+                    None,
+                );
+            }
+        }
         (outcome, analytics, review_evidence)
     }
 

@@ -42,9 +42,16 @@ impl Handler {
         } else {
             MessageDeliveryMode::QueueOnly
         };
-        handle_message_string_tool(invocation, mode, args.target, args.message, analytics)
-            .await
-            .map(boxed_tool_output)
+        handle_message_string_tool(
+            invocation,
+            mode,
+            args.target,
+            args.message,
+            /*routing_prompt*/ None,
+            analytics,
+        )
+        .await
+        .map(boxed_tool_output)
     }
 }
 

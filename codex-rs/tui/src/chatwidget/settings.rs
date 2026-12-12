@@ -742,7 +742,11 @@ impl ChatWidget {
     }
 
     pub(crate) fn model_display_name(&self) -> &str {
-        self.model_display_name_for(self.current_model())
+        self.model_display_name_for(
+            self.routed_turn_model
+                .as_deref()
+                .unwrap_or_else(|| self.current_model()),
+        )
     }
 
     pub(super) fn model_display_name_for<'a>(&'a self, model: &'a str) -> &'a str {

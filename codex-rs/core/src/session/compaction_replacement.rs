@@ -8,7 +8,7 @@ use crate::compact::CompactedHistoryMetadata;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::state::SessionState;
 use codex_history::ResponseItemEnvelope;
-use codex_login::AuthOwner;
+use codex_model_provider::SharedModelProvider;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
@@ -22,7 +22,12 @@ pub(crate) struct PrefixCompactionInstallation<'a> {
     pub(crate) compaction_response_id: String,
     pub(crate) reviewer_compaction_hash: Option<String>,
     pub(crate) turn_context: &'a TurnContext,
+    pub(crate) model_provider: SharedModelProvider,
+    pub(crate) model_provider_id: String,
     pub(crate) started_item: Option<&'a TurnItem>,
+    /// Provider image cap for the assembled replacement, checked after the live
+    /// suffix is attached and before any session state is advanced.
+    pub(crate) image_limit: Option<usize>,
 }
 
 pub(super) struct CompactedHistoryReplacement<'a> {
@@ -39,12 +44,15 @@ impl<'a> PrefixCompactionInstallation<'a> {
         state: &mut SessionState,
         mut items: Vec<ResponseItemEnvelope>,
         mut world_state_baseline: WorldStateSnapshot,
-        auth_owner: Option<AuthOwner>,
     ) -> Option<CompactedHistoryReplacement<'a>> {
+        let auth_owner = codex_model_provider::request_auth_owner(self.model_provider.as_ref());
         // Validate immediately before slicing and replacing the captured prefix.
         if state.history.history_version() != self.prefix.generation
             || state.history.annotated_items().len() < self.prefix.len
             || auth_owner != self.prefix.auth_owner
+            || self.model_provider_id != self.turn_context.model_provider_id()
+            || !std::sync::Arc::ptr_eq(&self.model_provider, &self.turn_context.model_provider())
+            || auth_owner.as_ref().is_some_and(|owner| !owner.is_current())
         {
             return None;
         }
@@ -73,6 +81,14 @@ impl<'a> PrefixCompactionInstallation<'a> {
                 .map(ResponseItemEnvelope::new),
         );
         items.extend_from_slice(suffix);
+        // The live suffix is only known here; never install a prefix replacement
+        // that the next request would reject for its image count.
+        if let Err(error) =
+            crate::image_request_budget::validate_envelopes(&items, self.image_limit)
+        {
+            tracing::warn!(%error, "Rejected prefix compaction over the provider image cap");
+            return None;
+        }
         // Volatile sections must refresh in the new window even if their
         // previous messages and comparison state survived in the suffix.
         for section_id in self.reset_world_state_sections {
@@ -92,6 +108,7 @@ impl<'a> PrefixCompactionInstallation<'a> {
                 compaction_response_id: Some(self.compaction_response_id),
                 compaction_model_hash: self.model_info.comp_hash.clone(),
                 reviewer_compaction_hash: self.reviewer_compaction_hash,
+                model_provider_id: self.model_provider_id,
             },
             started_item: self.started_item.map(|item| (self.turn_context, item)),
         })

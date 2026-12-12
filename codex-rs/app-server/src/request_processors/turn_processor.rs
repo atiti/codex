@@ -91,6 +91,7 @@ fn validate_response_item_image_urls(items: &[ResponseItem]) -> Result<(), JSONR
 
 #[derive(Clone)]
 pub(crate) struct TurnRequestProcessor {
+    thread_list_state_permit: Arc<ThreadListState>,
     thread_manager: Arc<ThreadManager>,
     thread_store: Arc<dyn ThreadStore>,
     outgoing: Arc<OutgoingMessageSender>,
@@ -149,6 +150,7 @@ struct ThreadSettingsBuildParams {
 impl TurnRequestProcessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        thread_list_state_permit: Arc<ThreadListState>,
         thread_manager: Arc<ThreadManager>,
         thread_store: Arc<dyn ThreadStore>,
         outgoing: Arc<OutgoingMessageSender>,
@@ -162,6 +164,7 @@ impl TurnRequestProcessor {
         turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
     ) -> Self {
         Self {
+            thread_list_state_permit,
             thread_manager,
             thread_store,
             outgoing,
@@ -667,6 +670,54 @@ impl TurnRequestProcessor {
             .check_thread_model_provider(thread.config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
+        let quota_parent =
+            if let Some(expected) = params
+                .turn_trigger
+                .as_deref()
+                .and_then(|trigger| trigger.strip_prefix("agentroute_quota_continue:"))
+            {
+                use codex_protocol::protocol::CodexErrorInfo;
+                use codex_protocol::protocol::EventMsg;
+
+                if !self
+                    .config
+                    .features
+                    .enabled(codex_features::Feature::AgentRouteQuotaContinuation)
+                {
+                    return Err(invalid_request("AgentRoute quota continuation is disabled"));
+                }
+                if uuid::Uuid::parse_str(expected).is_err()
+                    || params.tool_output.is_some()
+                    || params.input.is_empty()
+                {
+                    return Err(invalid_request("invalid quota continuation request"));
+                }
+                let path = thread.rollout_path().ok_or_else(|| {
+                    invalid_request("quota continuation requires persisted history")
+                })?;
+                let history = codex_rollout::RolloutRecorder::get_rollout_history(&path)
+                    .await
+                    .map_err(|err| internal_error(format!("cannot verify quota failure: {err}")))?;
+                let failed = history.get_rollout_items().iter().rev().find_map(|item| {
+                    match item.event_msg() {
+                        Some(EventMsg::TurnComplete(turn)) => Some(turn),
+                        _ => None,
+                    }
+                });
+                if !failed.is_some_and(|turn| {
+                    turn.turn_id == expected
+                        && turn.error.as_ref().is_some_and(|err| {
+                            err.codex_error_info == Some(CodexErrorInfo::UsageLimitExceeded)
+                        })
+                }) {
+                    return Err(invalid_request(
+                        "expected quota-failed turn is no longer current",
+                    ));
+                }
+                Some(expected.to_owned())
+            } else {
+                None
+            };
         if let Some(tool_output) = &params.tool_output {
             if !params.input.is_empty() {
                 return Err(invalid_request(
@@ -802,35 +853,52 @@ impl TurnRequestProcessor {
             )
             .await?;
 
-        let submission = thread
-            .start_or_steer_turn(
-                TurnInputRequest::new(input)
-                    .with_thread_settings(thread_settings)
-                    .on_start(TurnStartOptions {
-                        inferred_workspace_kind,
-                        turn_trigger: params.turn_trigger,
-                        parent_turn_id: params.parent_turn_id,
-                        root_turn_id: params.root_turn_id,
-                        final_output_json_schema: params.output_schema,
-                        service_tier: params.service_tier_for_turn,
-                        prompt_cache_ttl: None,
-                        cyber_access_program: params.cyber_access_program.map(Into::into),
-                        ..Default::default()
-                    })
-                    .with_additional_context(additional_context)
-                    .with_responses_metadata(params.responsesapi_client_metadata)
-                    .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
-                    .with_trace(self.request_trace_context(&request_id).await),
-            )
-            .await
-            .map_err(|err| {
-                let error = match err.details() {
-                    CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
-                    _ => internal_error(format!("failed to submit turn input: {err}")),
-                };
-                self.track_error_response(&request_id, &error, /*error_type*/ None);
-                error
-            })?;
+        let request = TurnInputRequest::new(input)
+            .with_thread_settings(thread_settings)
+            .on_start(TurnStartOptions {
+                inferred_workspace_kind,
+                turn_trigger: params.turn_trigger,
+                goal_routing: None,
+                parent_turn_id: params.parent_turn_id,
+                root_turn_id: params.root_turn_id,
+                final_output_json_schema: params.output_schema,
+                service_tier: params.service_tier_for_turn,
+                prompt_cache_ttl: None,
+                cyber_access_program: params.cyber_access_program.map(Into::into),
+                ..Default::default()
+            })
+            .with_additional_context(additional_context)
+            .with_responses_metadata(params.responsesapi_client_metadata)
+            .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
+            .with_trace(self.request_trace_context(&request_id).await);
+        let submission = match quota_parent {
+            Some(expected) => {
+                let _goal_lock = self.thread_state_manager.lock_goal_resume(thread_id).await;
+                let state_db = thread
+                    .state_db()
+                    .ok_or_else(|| invalid_request("quota continuation requires goal state"))?;
+                let goal = state_db
+                    .thread_goals()
+                    .get_thread_goal(thread_id)
+                    .await
+                    .map_err(|_| internal_error("cannot verify goal state".to_owned()))?;
+                if goal.is_some() {
+                    return Err(invalid_request(
+                        "quota continuation cannot admit a goal turn",
+                    ));
+                }
+                thread.route_continuation_if_idle(request, expected).await
+            }
+            None => thread.start_or_steer_turn(request).await,
+        }
+        .map_err(|err| {
+            let error = match err.details() {
+                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+                _ => internal_error(format!("failed to submit turn input: {err}")),
+            };
+            self.track_error_response(&request_id, &error, /*error_type*/ None);
+            error
+        })?;
         let (turn_id, root_turn_id, started) = match submission {
             TurnInputSubmission::Accepted => {
                 return Err(internal_error(
@@ -1794,6 +1862,7 @@ impl TurnRequestProcessor {
 
     fn listener_task_context(&self) -> ListenerTaskContext {
         ListenerTaskContext {
+            task_title_permit: Arc::clone(&self.thread_list_state_permit),
             thread_manager: Arc::clone(&self.thread_manager),
             thread_store: Arc::clone(&self.thread_store),
             thread_state_manager: self.thread_state_manager.clone(),

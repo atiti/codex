@@ -1335,7 +1335,8 @@ impl AppServerSession {
                 self.thread_params_mode(),
                 config.bypass_hook_trust,
                 choices,
-            ),
+            )
+            .with_compact_prompt(config.compact_prompt.as_deref()),
             None => LaunchOverrides::for_session(config, self.thread_params_mode()),
         };
         let defaults_unavailable =
@@ -3111,7 +3112,7 @@ fn thread_resume_params_from_config(
                 | ResumeModelSettings::PreserveSideConversation
         )
     {
-        return ThreadResumeParams {
+        let mut params = ThreadResumeParams {
             thread_id: thread_id.to_string(),
             developer_instructions: if model_settings
                 == ResumeModelSettings::PreserveSideConversation
@@ -3125,6 +3126,18 @@ fn thread_resume_params_from_config(
             },
             ..ThreadResumeParams::default()
         };
+        if let Some(prompt) = config
+            .compact_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+        {
+            params.config = Some(HashMap::from([(
+                "compact_prompt".to_string(),
+                serde_json::Value::String(prompt.to_string()),
+            )]));
+        }
+        return params;
     }
     let permissions = permissions_selection_from_config(&config, thread_params_mode);
     let sandbox = permissions

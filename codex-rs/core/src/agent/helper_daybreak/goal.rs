@@ -93,5 +93,5 @@ fn supported_config(config: &Config) -> bool {
 
 fn supported_turn(turn: &TurnContext) -> bool {
     supported_config(&turn.config)
-        && codex_model_provider::provider_uses_first_party_auth_path(turn.provider.info())
+        && codex_model_provider::provider_uses_first_party_auth_path(turn.model_provider().info())
 }

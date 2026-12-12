@@ -920,7 +920,7 @@ impl Session {
             Arc::clone(&auth_manager),
             &installation_id,
         );
-        let (model, model_info) = Self::resolve_startup_model(
+        let (model, mut model_info) = Self::resolve_startup_model(
             models_manager.as_ref(),
             &config,
             &session_source,
@@ -983,6 +983,17 @@ impl Session {
             );
         }
 
+        if let Some(compatibility) = config.model_provider.tool_compatibility {
+            model_info.model = Arc::new(step_activation::model_info_for_provider_compatibility(
+                &model_info,
+                &model_info,
+                Some(compatibility),
+            ));
+        }
+        step_activation::apply_provider_context_window(
+            Arc::make_mut(&mut model_info.model),
+            &config.model_provider,
+        );
         let auth = auth_manager.auth_cached();
         // Forked subagents keep their parent's activation with the copied history.
         // Fresh children restore configured preferences before applying startup defaults.
@@ -2674,6 +2685,19 @@ impl Session {
             .session_configuration
             .original_config_do_not_use
             .clone()
+    }
+
+    /// Install a plaintext compaction prompt on the live session config.
+    /// The next turn clones this config, so a running resume can recover an
+    /// opaque checkpoint without rebuilding the thread.
+    pub(crate) async fn set_compact_prompt(&self, prompt: String) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        let config = Arc::make_mut(&mut state.session_configuration.original_config_do_not_use);
+        config.compact_prompt = Some(prompt.to_string());
     }
 
     pub(crate) async fn inherited_instructions(&self) -> SessionInstructions {
@@ -4379,6 +4403,11 @@ impl Session {
         let policy: codex_utils_output_truncation::TruncationPolicy =
             model_info.truncation_policy.into();
         for envelope in &mut items {
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .model_provider_id
+                .get_or_insert_with(|| turn_context.model_provider_id());
             if matches!(
                 envelope.item,
                 ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
@@ -4720,7 +4749,14 @@ impl Session {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
-        let (mut settings, active_collaboration_mode, environments, inherited_environments) = {
+        let (
+            mut settings,
+            active_collaboration_mode,
+            environments,
+            inherited_environments,
+            model_provider,
+            model_provider_id,
+        ) = {
             let _active = self
                 .active_turn
                 .lock()
@@ -4737,6 +4773,8 @@ impl Session {
                 self.features
                     .enabled(Feature::SubagentThreadEnvironments)
                     .then(|| self.services.turn_environments.configured_snapshot_now()),
+                turn_context.model_provider(),
+                turn_context.model_provider_id(),
             )
         };
         if self.inherits_root_service_tier(&turn_context) {
@@ -5038,6 +5076,8 @@ impl Session {
                 .enabled(Feature::InstantInterrupt)
                 .then(CancellationToken::new),
             realtime: self.conversation.snapshot().await,
+            model_provider,
+            model_provider_id,
             settings,
             token_budget,
             session_telemetry,
@@ -5101,6 +5141,14 @@ impl Session {
             .await;
         let mut response_item = prepared.remove(0);
         let items = [response_item.item.clone()];
+        // The routed sender's provider owns encrypted agent-message content. Do
+        // not infer ownership from the recipient: it may use another backend.
+        if let Some(provider) = communication.routing_inherited_model_provider.as_ref() {
+            response_item
+                .metadata
+                .get_or_insert_default()
+                .model_provider_id = Some(provider.clone());
+        }
         // A send confirmed after the pending snapshot must not reach the rollout
         // before this boundary; older readers assign deliveries by physical order.
         let boundary = self
@@ -5264,6 +5312,23 @@ impl Session {
             // Audio compaction retains existing encrypted summaries and their producer hashes.
             CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
+        let provider_id = match &installation {
+            CompactedHistoryInstallation::Complete(metadata, _) => {
+                metadata.model_provider_id.clone()
+            }
+            CompactedHistoryInstallation::AudioBudget { turn_context, .. } => {
+                turn_context.model_provider_id()
+            }
+            CompactedHistoryInstallation::Prefix(prefix) => prefix.model_provider_id.clone(),
+        };
+        for envelope in &mut items {
+            self.assign_missing_response_item_id(&mut envelope.item);
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .model_provider_id
+                .get_or_insert_with(|| provider_id.clone());
+        }
         if let Some(compaction_model_hash) = compaction_model_hash
             && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
                 matches!(
@@ -5304,6 +5369,7 @@ impl Session {
                         metadata: CompactedHistoryMetadata {
                             input_goal_ids: Default::default(),
                             message: String::new(),
+                            model_provider_id: turn_context.model_provider_id(),
                             window_number,
                             window_ids,
                             compaction_response_id: None,
@@ -5326,12 +5392,9 @@ impl Session {
                     }
                 }
                 CompactedHistoryInstallation::Prefix(prefix) => {
-                    let Some(replacement) = prefix.assemble_replacement(
-                        &mut state,
-                        items,
-                        world_state_baseline,
-                        self.services.model_client.auth_owner(),
-                    ) else {
+                    let Some(replacement) =
+                        prefix.assemble_replacement(&mut state, items, world_state_baseline)
+                    else {
                         return false;
                     };
                     replacement
@@ -5972,12 +6035,13 @@ impl Session {
                     compaction_response_id: None,
                     compaction_model_hash: None,
                     reviewer_compaction_hash: None,
+                    model_provider_id: turn_context.model_provider_id(),
                 },
                 Some((trace, &history)),
             ),
         )
         .await;
-        self.recompute_token_usage(turn_context).await;
+        self.recompute_token_usage(step_context).await;
     }
 
     pub(crate) async fn reference_context_item(&self) -> Option<TurnContextItem> {
@@ -6298,7 +6362,7 @@ impl Session {
                     } => {
                         state.update_token_info_from_usage(
                             token_usage,
-                            turn_context.model_context_window(),
+                            settings.model_info.usable_context_window(),
                             includes_reasoning,
                             input_item_count,
                         );
@@ -6315,7 +6379,7 @@ impl Session {
                             total_token_usage: TokenUsage::default(),
                             last_usage_includes_reasoning: None,
                             last_token_usage: TokenUsage::default(),
-                            model_context_window: turn_context.model_context_window(),
+                            model_context_window: settings.model_info.usable_context_window(),
                         });
                         info.total_token_usage.add_assign(token_usage);
                         state.set_token_info(Some(info.clone()));
@@ -6363,7 +6427,8 @@ impl Session {
         budget_result
     }
 
-    pub(crate) async fn recompute_token_usage(&self, turn_context: &TurnContext) {
+    pub(crate) async fn recompute_token_usage(&self, step_context: &StepContext) {
+        let turn_context = &step_context.turn;
         let history = self.clone_history().await;
         let base_instructions = self.get_base_instructions().await;
         let Some(estimated_total_tokens) =
@@ -6390,7 +6455,9 @@ impl Session {
                 codex_rollout_budget_units: None,
             };
 
-            if let Some(model_context_window) = turn_context.model_context_window() {
+            if let Some(model_context_window) =
+                step_context.settings.model_info.usable_context_window()
+            {
                 info.model_context_window = Some(model_context_window);
             }
 
@@ -6422,6 +6489,16 @@ impl Session {
             let mut state = self.state.lock().await;
             state.set_rate_limits(new_rate_limits);
         }
+    }
+
+    pub(crate) async fn record_ordinary_usage_allowed(&self, allowed: Option<bool>) {
+        let mut state = self.state.lock().await;
+        state.set_ordinary_usage_allowed(allowed);
+    }
+
+    pub(crate) async fn capacity_snapshot(&self) -> (Option<RateLimitSnapshot>, Option<bool>) {
+        let state = self.state.lock().await;
+        state.capacity_snapshot()
     }
 
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {

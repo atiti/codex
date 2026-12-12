@@ -21,6 +21,7 @@ use codex_guardian_reviewer::ReviewModel;
 use codex_guardian_reviewer::run_before_review_deadline;
 #[cfg(test)]
 use codex_guardian_reviewer::run_with_retry;
+use codex_login::AuthManager;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::openai_models::GuardianScope;
 use codex_protocol::protocol::EventMsg;
@@ -49,6 +50,8 @@ use super::approval_request::guardian_request_turn_id;
 use super::approval_request::guardian_reviewed_action;
 use super::review_session::GuardianReviewSessionParams;
 use super::review_session::build_guardian_review_session_config;
+use super::reviewer_profiles::ReviewerIdentity;
+use super::reviewer_profiles::supports_subscription_profiles;
 
 const GUARDIAN_PLUGIN_ATTRIBUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -104,6 +107,7 @@ pub(crate) struct GuardianReviewOptions {
 
 pub(super) struct GuardianReviewSessionConfig {
     pub(super) spawn_config: crate::config::Config,
+    pub(super) routed_auth_manager: Option<Arc<AuthManager>>,
     pub(super) node_repl_policy: GuardianNodeReplPolicy,
     review_model: ReviewModel,
     deny_threshold_basis_points: Option<u16>,
@@ -111,16 +115,22 @@ pub(super) struct GuardianReviewSessionConfig {
 }
 
 /// Selects the thread's reviewer and leaves configuration resolution under the caller's deadline.
-fn select_synchronous_reviewer(
-    session: &Session,
-    context: &GuardianReviewContext,
+fn select_synchronous_reviewer<'a>(
+    session: &'a Session,
+    context: &'a GuardianReviewContext,
+    reviewer: Option<&'a ReviewerIdentity>,
 ) -> Option<(
     Arc<GuardianReviewSessionManager>,
     impl Future<Output = anyhow::Result<GuardianReviewSessionConfig>>,
 )> {
     Some((
         session.guardian_review_session()?,
-        guardian_review_session_config(session, context, ReviewRetrieval::ConversationHistory),
+        guardian_review_session_config(
+            session,
+            context,
+            ReviewRetrieval::ConversationHistory,
+            reviewer,
+        ),
     ))
 }
 
@@ -128,22 +138,43 @@ pub(super) async fn guardian_review_session_config(
     session: &Session,
     context: &GuardianReviewContext,
     retrieval: ReviewRetrieval,
+    reviewer: Option<&ReviewerIdentity>,
 ) -> anyhow::Result<GuardianReviewSessionConfig> {
     let turn = context.turn();
+    let (provider_id, provider) = reviewer.map_or_else(
+        || (turn.model_provider_id(), turn.model_provider()),
+        |reviewer| (reviewer.provider_id.clone(), Arc::clone(&reviewer.provider)),
+    );
     let network_proxy = session.services.network_proxy.load_full();
     let live_network_config = match network_proxy.as_ref() {
         Some(network_proxy) => Some(network_proxy.proxy().current_cfg().await?),
         None => None,
     };
     let (review_model, guardian_model_info) =
-        super::reviewer_config::resolve_review_model(session, context).await?;
+        super::reviewer_config::resolve_review_model_with_provider(
+            session,
+            context,
+            provider.as_ref(),
+        )
+        .await?;
     let reviewer_config = session
         .services
         .thread_extension_data
         .get::<codex_guardian_reviewer::ReviewerConfig<crate::config::Config>>()
         .ok_or_else(|| anyhow::anyhow!("Guardian reviewer configuration is not installed"))?;
     let model_messages = ResolvedModelMessages::from_model(&guardian_model_info);
-    let mut reviewer_config = (reviewer_config.0)(turn.config.as_ref())?;
+    let mut routed_config = turn.config.as_ref().clone();
+    let routed_auth_manager = if routed_config.guardian_model_provider.is_none() {
+        routed_config.model_provider_id = provider_id;
+        routed_config.model_provider = provider.info().clone();
+        reviewer.map_or_else(
+            || provider.auth_manager(),
+            |reviewer| Some(Arc::clone(&reviewer.auth_manager)),
+        )
+    } else {
+        None
+    };
+    let mut reviewer_config = (reviewer_config.0)(&routed_config)?;
     let inference = super::GuardianInferenceContext::for_config(
         &turn.config,
         &session.services.thread_extension_data,
@@ -169,6 +200,21 @@ pub(super) async fn guardian_review_session_config(
         deny_threshold_basis_points,
         retrieval,
     )?;
+    if spawn_config.model_provider.tool_compatibility.is_some() {
+        // Use the direct tool declarations required by the active provider.
+        for feature in [
+            Feature::CodeMode,
+            Feature::CodeModeOnly,
+            Feature::CodeModeHost,
+        ] {
+            spawn_config.features.disable(feature).map_err(|error| {
+                anyhow::anyhow!(
+                    "guardian review session could not disable incompatible `{}`: {error}",
+                    feature.key()
+                )
+            })?;
+        }
+    }
     if context.model_info.computer_use_review_required() {
         spawn_config
             .features
@@ -185,6 +231,7 @@ pub(super) async fn guardian_review_session_config(
     }
     Ok(GuardianReviewSessionConfig {
         spawn_config,
+        routed_auth_manager,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(model_messages),
         deny_threshold_basis_points,
         review_model,
@@ -193,6 +240,7 @@ pub(super) async fn guardian_review_session_config(
 }
 
 struct ReviewAttemptOptions {
+    reviewer: Option<ReviewerIdentity>,
     authorization: Option<ReviewAuthorization>,
     external_cancel: Option<CancellationToken>,
     deadline: ReviewDeadline,
@@ -219,10 +267,12 @@ impl ReviewInput {
             parent_history: self.history,
             parent_context: self.context,
             spawn_config: config.spawn_config,
+            routed_auth_manager: config.routed_auth_manager,
             node_repl_policy: config.node_repl_policy,
             request: self.request,
             category,
             reasons: self.reasons,
+            reviewer: options.reviewer,
             authorization: options.authorization,
             deny_threshold_basis_points: config.deny_threshold_basis_points,
             review_model: config.review_model,
@@ -240,15 +290,19 @@ impl ReviewInput {
         cancellation: &CancellationToken,
     ) -> Result<GuardianAssessment, GuardianReviewError> {
         let (pool, config) =
-            select_synchronous_reviewer(&self.session, &self.context).ok_or_else(|| {
-                GuardianReviewError::session(anyhow::anyhow!("Guardian reviewer is unavailable"))
-            })?;
+            select_synchronous_reviewer(&self.session, &self.context, /*reviewer*/ None)
+                .ok_or_else(|| {
+                    GuardianReviewError::session(anyhow::anyhow!(
+                        "Guardian reviewer is unavailable"
+                    ))
+                })?;
         let config = config.await.map_err(GuardianReviewError::prompt_build)?;
         let category = self.request.guardian_scope();
         let params = self.into_params(
             config,
             category,
             ReviewAttemptOptions {
+                reviewer: None,
                 authorization: None,
                 external_cancel: Some(cancellation.clone()),
                 deadline,
@@ -278,13 +332,25 @@ impl ReviewInput {
 /// rules.
 async fn run_guardian_review_session_before_deadline(
     session: Arc<Session>,
-    context: GuardianReviewContext,
+    mut context: GuardianReviewContext,
     request: GuardianApprovalRequest,
     category: GuardianScope,
     reasons: ApprovalRequestReasons,
     options: ReviewAttemptOptions,
 ) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
-    let Some((pool, config)) = select_synchronous_reviewer(&session, &context) else {
+    if options
+        .reviewer
+        .as_ref()
+        .is_some_and(|reviewer| !reviewer.is_current(context.turn()))
+    {
+        return (
+            GuardianReviewOutcome::Error(GuardianReviewError::Cancelled),
+            GuardianReviewAnalyticsResult::without_session(),
+        );
+    }
+    let Some((pool, config)) =
+        select_synchronous_reviewer(&session, &context, options.reviewer.as_ref())
+    else {
         return (
             GuardianReviewOutcome::Error(GuardianReviewError::prompt_build(anyhow::anyhow!(
                 "Guardian extension is not installed for this thread"
@@ -313,6 +379,23 @@ async fn run_guardian_review_session_before_deadline(
             );
         }
     };
+    if let Some(reviewer) = &options.reviewer {
+        if !reviewer.is_current(context.turn())
+            || session_config.spawn_config.model_provider_id != reviewer.provider_id
+            || session_config.spawn_config.model_provider.base_url
+                != reviewer.provider.info().base_url
+            || !supports_subscription_profiles(&session_config.spawn_config.model_provider)
+        {
+            return (
+                GuardianReviewOutcome::Error(GuardianReviewError::Cancelled),
+                GuardianReviewAnalyticsResult::without_session(),
+            );
+        }
+        if reviewer.fallback {
+            // Response IDs and connection affinity belong to the issuing account.
+            context.parent_response = None;
+        }
+    }
     let input = ReviewInput {
         history: session.clone_history().await,
         session,
@@ -374,6 +457,7 @@ async fn run_guardian_review_session_with_retry_before_deadline(
                 request.guardian_scope(),
                 reasons.clone(),
                 ReviewAttemptOptions {
+                    reviewer: None,
                     authorization: None,
                     external_cancel: external_cancel.clone(),
                     deadline,

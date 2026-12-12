@@ -840,6 +840,10 @@ impl Session {
                 .get::<codex_tools::ResponsesApiNamespace>();
         }
         CodexResponsesMetadata {
+            quota_destination: turn_context
+                .extension_data
+                .get::<crate::quota_recovery::Destination>()
+                .map(|destination| destination.0.clone()),
             history_initialization: Some(self.history_initialization),
             window_number: Some(window_number),
             context_window_id: Some(context_window_id),
@@ -2012,12 +2016,11 @@ impl Session {
             let mut account = crate::rollout_budget::ThreadBudgetAccount::Shared(Arc::clone(
                 &local_agent_runtime.rollout_budget,
             ));
-            if startup_error.is_none() && matches!(&agent_runtime, AgentRuntimeServices::Controller) {
-                if let Some(native) = agent_control.native_rollout_budget() {
+            if startup_error.is_none() && matches!(&agent_runtime, AgentRuntimeServices::Controller)
+                && let Some(native) = agent_control.native_rollout_budget() {
                     local_agent_runtime.rollout_budget = Arc::clone(&native);
                     account = crate::rollout_budget::ThreadBudgetAccount::Native(native);
                 }
-            }
             let budget_policy = crate::rollout_budget::ThreadBudgetPolicy::new(
                 account,
             )

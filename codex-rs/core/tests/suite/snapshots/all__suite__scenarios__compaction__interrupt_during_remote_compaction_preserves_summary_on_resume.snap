@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_compaction_tests.rs
+assertion_line: 218
 expression: "context_snapshot::format_context_snapshot(\"A child interrupted during mid-turn and post-turn remote compaction keeps both checkpoints, delivers its completed answer, and handles each Resume in a separate turn.\",\n&entries, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: A child interrupted during mid-turn and post-turn remote compaction keeps both checkpoints, delivers its completed answer, and handles each Resume in a separate turn.

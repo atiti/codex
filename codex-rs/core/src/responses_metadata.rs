@@ -263,6 +263,8 @@ pub struct CodexResponsesMetadata {
     pub(crate) subagent_kind: Option<String>,
     pub(crate) thread_source: Option<ThreadSource>,
     pub(crate) turn_trigger: Option<String>,
+    /// Local request-auth check for quota recovery. Never sent to the provider.
+    pub(crate) quota_destination: Option<String>,
     pub(crate) sandbox: Option<String>,
     pub(crate) sandbox_mode: Option<String>,
     pub(crate) auto_review_enabled: Option<bool>,
@@ -340,6 +342,7 @@ impl CodexResponsesMetadata {
             subagent_kind: None,
             thread_source: None,
             turn_trigger: None,
+            quota_destination: None,
             sandbox: None,
             sandbox_mode: None,
             auto_review_enabled: None,
@@ -415,7 +418,7 @@ impl CodexResponsesMetadata {
         serde_json::to_value(self.turn_metadata_payload()).ok()
     }
 
-    pub(crate) fn client_metadata(&self, include_internal: bool) -> HashMap<String, String> {
+    pub(crate) fn client_metadata(&self, _include_internal: bool) -> HashMap<String, String> {
         let mut client_metadata = HashMap::from([
             (
                 X_CODEX_INSTALLATION_ID_HEADER.to_string(),

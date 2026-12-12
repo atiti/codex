@@ -649,6 +649,10 @@ async fn custom_tool_output_replay_preserves_originating_budget() -> Result<()> 
     let test = step_settings_test()
         .with_model(MODEL_B)
         .with_config(|config| {
+            config
+                .features
+                .enable(Feature::CodeModeHost)
+                .expect("enable process host");
             config.features.enable(Feature::CodeMode).unwrap();
             for model in &mut config.model_catalog.as_mut().expect("models").models {
                 model.truncation_policy =
@@ -1797,6 +1801,10 @@ async fn captured_model_enables_and_executes_code_mode() -> Result<()> {
     let test = direct_tool_settings_test()
         .with_config(|config| {
             config
+                .features
+                .enable(Feature::CodeModeHost)
+                .expect("enable process host");
+            config
                 .permissions
                 .set_permission_profile(PermissionProfile::Disabled)
                 .expect("test permissions");
@@ -2309,7 +2317,7 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": format!("Agent on {model}.")},
-                "message": {"type": "string", "encrypted": true},
+                "message": {"type": "string"},
             },
             "required": ["target"],
             "additionalProperties": false,
@@ -2454,13 +2462,13 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                         .iter().find(|tool| tool["name"] == name).expect(name)
                 };
                 let multi_agent_messages = MULTI_AGENT_TOOLS.map(|name| {
-                    let tool = namespace_child_tool(&body, "collaboration", name).expect(name);
+                    let tool = namespace_child_tool(&body, "agentroute_collaboration", name).expect(name);
                     (name.to_string(), json!({
                         "description": tool["description"].as_str().expect("tool description").trim(),
                         "parameters": tool["parameters"],
                     }))
                 }).into_iter().collect::<serde_json::Map<String, Value>>();
-                let channel_post = namespace_child_tool(&body, "collaboration", "post").expect("post");
+                let channel_post = namespace_child_tool(&body, "agentroute_collaboration", "post").expect("post");
                 let async_question = namespace_child_tool(&body, "message_user", "request_user_input_async")
                     .expect("async question tool");
                 json!({
@@ -3383,3 +3391,66 @@ async fn captured_step_controls_mcp_resource_output() -> Result<()> {
 
 #[path = "step_settings_compaction.rs"]
 mod compaction;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_progress_review_routes_followup_to_captured_provider() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let source = start_mock_server().await;
+    let destination = start_mock_server().await;
+    let destination_url = format!("{}/v1", destination.uri());
+    let source_mock =
+        mount_sse_once(&source, paused_response("source-response", "pause-route")).await;
+    let destination_mock = mount_sse_once(
+        &destination,
+        sse(vec![
+            ev_response_created("destination-response"),
+            ev_completed("destination-response"),
+        ]),
+    )
+    .await;
+    let test =
+        direct_tool_settings_test()
+            .with_config(move |config| {
+                let mut provider = config.model_provider.clone();
+                provider.base_url = Some(destination_url);
+                config
+                    .model_providers
+                    .insert("review-destination".to_string(), provider);
+                config.progress_review_routes = Some(json!({
+                "normal": {"model": MODEL_A, "provider": "openai", "effort": "low"},
+                "max": {"model": MODEL_B, "provider": "review-destination", "effort": "high"}
+            }).to_string());
+            })
+            .build_with_auto_env(&source)
+            .await?;
+    let pause = start_paused_turn(&test.codex).await?;
+    let revision = test
+        .codex
+        .conversation_history_snapshot()
+        .await
+        .user_message_revision();
+    let disposition = test
+        .codex
+        .apply_progress_review_route(&pause.turn_id, revision, "max", Some(MODEL_A))
+        .await;
+    assert!(disposition.contains("Applied"), "{disposition}");
+    answer_paused_turn(&test.codex, &pause).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert_eq!(
+        source_mock.requests().len(),
+        1,
+        "source receives only the original request"
+    );
+    let request = destination_mock.single_request();
+    assert_eq!(request.body_json()["model"], MODEL_B);
+    assert!(
+        request
+            .input()
+            .iter()
+            .any(|item| item["type"] == "function_call_output")
+    );
+    Ok(())
+}

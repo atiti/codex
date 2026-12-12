@@ -111,6 +111,7 @@ pub struct CodexErr {
     subreason: Option<CodexErrorSubreason>,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
+    quota_account_fingerprint: Option<String>,
 }
 
 enum RetryPolicy {
@@ -171,6 +172,11 @@ pub enum CodexErrorDetails {
         "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
     )]
     ContextWindowExceeded,
+    /// Image occurrence limits are independent of the token context window.
+    #[error(
+        "This request contains {count} image inputs, exceeding the selected provider's limit of {limit}. Earlier images need a bounded checkpoint; if the current input alone exceeds the limit, send a smaller image batch. Saved history and attachments are preserved."
+    )]
+    ImageLimitExceeded { count: usize, limit: usize },
     #[error("no thread with id: {0}")]
     ThreadNotFound(ThreadId),
     #[error("agent thread limit reached")]
@@ -348,6 +354,7 @@ impl From<CodexErrorDetails> for CodexErr {
             subreason: None,
             retry_after: None,
             agent_context: None,
+            quota_account_fingerprint: None,
         }
     }
 }
@@ -414,6 +421,7 @@ macro_rules! codex_err_unit_constructors {
                 subreason: None,
                 retry_after: None,
                 agent_context: None,
+            quota_account_fingerprint: None,
             };
         )*
     };
@@ -503,6 +511,15 @@ impl CodexErr {
         self
     }
 
+    /// Account proof travels with this exact error and is never rendered or serialized.
+    pub fn set_quota_account_fingerprint(&mut self, fingerprint: Option<String>) {
+        self.quota_account_fingerprint = fingerprint;
+    }
+
+    pub fn quota_account_fingerprint(&self) -> Option<&str> {
+        self.quota_account_fingerprint.as_deref()
+    }
+
     /// Whether retrying this request requires switching from WebSocket to HTTP.
     pub fn requires_http_fallback(&self) -> bool {
         matches!(self.retry_policy(), RetryPolicy::FallBackToHttp)
@@ -544,6 +561,7 @@ impl CodexErr {
             | CodexErrorDetails::QuotaExceeded
             | CodexErrorDetails::APISpendLimitExceeded(_)
             | CodexErrorDetails::InvalidImageRequest()
+            | CodexErrorDetails::ImageLimitExceeded { .. }
             | CodexErrorDetails::InvalidRequest(_)
             | CodexErrorDetails::InvalidAudioInput { .. }
             | CodexErrorDetails::ResponseIncomplete(_)
@@ -668,6 +686,7 @@ impl CodexErr {
             | CodexErrorDetails::InternalServerError
             | CodexErrorDetails::InternalAgentDied => CodexErrorInfo::InternalServerError,
             CodexErrorDetails::InvalidAudioInput { .. }
+            | CodexErrorDetails::ImageLimitExceeded { .. }
             | CodexErrorDetails::UnsupportedOperation(_)
             | CodexErrorDetails::ThreadNotFound(_)
             | CodexErrorDetails::AgentLimitReached { .. } => CodexErrorInfo::BadRequest,

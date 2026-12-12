@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_guardian_agent_messages_tests.rs
+assertion_line: 411
 expression: snapshot
 ---
 Scenario: Guardian presents the encrypted child reply as a named tool output. The agent keeps the native reply. The encrypted parent handoff and historical send stay native across both reviews.

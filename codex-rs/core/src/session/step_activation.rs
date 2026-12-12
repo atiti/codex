@@ -15,18 +15,24 @@ use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::exec_policy::AllowPrefixRules;
 use crate::state::RunningTask;
 use codex_features::Feature;
+use codex_login::AuthManager;
+use codex_model_provider::create_model_provider;
+use codex_model_provider_info::ToolCompatibility;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::config_types::CollaborationMode;
+use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::GuardianV2ModelConfig;
 use codex_protocol::openai_models::GuardianV2TranscriptModelConfig;
 use codex_protocol::openai_models::MODEL_SPECIALTY_CYBER;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
+use codex_protocol::openai_models::ToolMode;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -105,9 +111,10 @@ fn check_legacy_model_safety(
     if admitted.origin == ModelOrigin::Synthetic || current.origin == ModelOrigin::Synthetic {
         return Err("the active model has only fallback metadata".to_string());
     }
-    if destination.origin == ModelOrigin::Synthetic {
-        return Err("the destination model has only fallback metadata".to_string());
-    }
+    // External providers commonly use deployment names that do not appear in
+    // Codex's bundled model catalog. Their fallback metadata is acceptable as
+    // long as every model-owned authority checked below remains identical to
+    // the admitted turn. The active model still requires trusted metadata.
     let retained_models = [admitted, current];
     // The Guardian reviewer extension still selects its circuit-breaker
     // policy from the admitted model's Cyber classification.
@@ -275,18 +282,75 @@ impl Session {
         })
     }
 
+    /// Publishes settings to the named, originally captured live task, regardless
+    /// of task kind. Publication does not propagate to child sessions or require
+    /// the task to sample; consumers using initial settings remain unchanged.
+    ///
+    /// Callers must serialize updates through completion, including model
+    /// resolution, so each sparse patch sees the preceding publication.
+    ///
     /// Only the captured task receives this update. Later spawns can inherit
     /// its new settings. Existing children and future root turns are unchanged.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "the final managed-policy check and active settings publication must remain atomic"
-    )]
-    pub(super) async fn apply_turn_settings(
+    pub(crate) async fn apply_turn_settings(
         &self,
         turn_id: &str,
         update: TurnSettingsUpdate,
     ) -> TurnSettingsUpdateOutcome {
+        self.apply_routed_turn_settings(
+            turn_id, update, /*model_provider*/ None, /*chatgpt_profile_home*/ None,
+        )
+        .await
+    }
+
+    pub(crate) async fn apply_review_turn_settings(
+        &self,
+        turn_id: &str,
+        revision: u64,
+        update: TurnSettingsUpdate,
+        provider: String,
+    ) -> TurnSettingsUpdateOutcome {
+        self.apply_guarded_routed_turn_settings(
+            turn_id,
+            update,
+            Some(provider),
+            /*chatgpt_profile_home*/ None,
+            Some(revision),
+        )
+        .await
+    }
+
+    pub(crate) async fn apply_routed_turn_settings(
+        &self,
+        turn_id: &str,
+        update: TurnSettingsUpdate,
+        model_provider: Option<String>,
+        chatgpt_profile_home: Option<String>,
+    ) -> TurnSettingsUpdateOutcome {
+        self.apply_guarded_routed_turn_settings(
+            turn_id,
+            update,
+            model_provider,
+            chatgpt_profile_home,
+            /*review_revision*/ None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "the final managed-policy check and active settings publication must remain atomic"
+    )]
+    async fn apply_guarded_routed_turn_settings(
+        &self,
+        turn_id: &str,
+        update: TurnSettingsUpdate,
+        model_provider: Option<String>,
+        chatgpt_profile_home: Option<String>,
+        review_revision: Option<u64>,
+    ) -> TurnSettingsUpdateOutcome {
         let updates_model_settings = update.model.is_some()
+            || model_provider.is_some()
+            || chatgpt_profile_home.is_some()
             || update.effort.is_some()
             || update.summary.is_some()
             || update.service_tier.is_some();
@@ -341,6 +405,84 @@ impl Session {
         });
         let updates_step_settings =
             updates_model_settings || approvals_reviewer.is_some() || request_country.is_some();
+        let requested_provider_id = model_provider.or_else(|| {
+            chatgpt_profile_home
+                .as_ref()
+                .map(|_| turn_context.model_provider_id())
+        });
+        let requested_provider = if let Some(provider_id) = requested_provider_id {
+            if let Some(required) = turn_context
+                .config
+                .config_layer_stack
+                .required_model_provider()
+                && required != provider_id
+            {
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason: format!(
+                        "model provider `{provider_id}` is disallowed; managed configuration requires `{required}`"
+                    ),
+                };
+            }
+            let Some(provider_info) = turn_context.config.model_providers.get(&provider_id) else {
+                return TurnSettingsUpdateOutcome::Rejected {
+                    reason: format!("model provider `{provider_id}` is not configured"),
+                };
+            };
+            let auth_manager = if let Some(profile_home) = chatgpt_profile_home {
+                if !provider_info.is_openai() || !provider_info.requires_openai_auth {
+                    return TurnSettingsUpdateOutcome::Rejected {
+                        reason: "ChatGPT profile routing requires the OpenAI provider".to_string(),
+                    };
+                }
+                let profile_home = PathBuf::from(profile_home);
+                if !profile_home.is_absolute() {
+                    return TurnSettingsUpdateOutcome::Rejected {
+                        reason: "ChatGPT profile home must be an absolute path".to_string(),
+                    };
+                }
+                let auth_manager = match AuthManager::shared_from_config_for_codex_home(
+                    turn_context.config.as_ref(),
+                    profile_home,
+                    /*enable_codex_api_key_env*/ false,
+                )
+                .await
+                {
+                    Ok(auth_manager) => auth_manager,
+                    Err(error) => {
+                        return TurnSettingsUpdateOutcome::Rejected {
+                            reason: format!("could not load ChatGPT profile: {error}"),
+                        };
+                    }
+                };
+                if auth_manager
+                    .auth()
+                    .await
+                    .is_none_or(|auth| !auth.is_chatgpt_auth())
+                {
+                    return TurnSettingsUpdateOutcome::Rejected {
+                        reason: "ChatGPT profile is not signed in or is disallowed by policy"
+                            .to_string(),
+                    };
+                }
+                Some(auth_manager)
+            } else {
+                if provider_id == turn_context.model_provider_id() {
+                    turn_context
+                        .model_provider()
+                        .auth_manager()
+                        .or_else(|| turn_context.auth_manager.clone())
+                } else {
+                    turn_context.auth_manager.clone()
+                }
+            };
+            Some((
+                provider_id,
+                provider_info.tool_compatibility,
+                create_model_provider(provider_info.clone(), auth_manager),
+            ))
+        } else {
+            None
+        };
         let update = StepSettingsUpdate {
             request_country,
             approvals_reviewer,
@@ -356,9 +498,15 @@ impl Session {
         let prepared = if updates_step_settings {
             let current_environments = self.services.turn_environments.selections();
             let proposed = environments.as_deref().unwrap_or(&current_environments);
-            self.prepare_step_settings_activation(turn_context, current, &update, proposed)
-                .await
-                .map(Some)
+            self.prepare_step_settings_activation(
+                turn_context,
+                current,
+                &update,
+                requested_provider.as_ref().map(|(id, _, _)| id.as_str()),
+                proposed,
+            )
+            .await
+            .map(Some)
         } else {
             Ok(None)
         };
@@ -387,17 +535,43 @@ impl Session {
                 reason: "Turn settings changed concurrently. Retry the update.".into(),
             };
         }
-        let updated_settings = match prepared {
+        if review_revision.is_some()
+            && (task
+                .turn_context
+                .extension_data
+                .get::<crate::progress_review_routing::ManualReviewRouteLock>()
+                .is_some()
+                || task.turn_context.capture_current_model_info().slug != current.model_info.slug)
+        {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: "review superseded by a route change".into(),
+            };
+        }
+        let mut updated_settings = match prepared {
             Ok(settings) => settings,
             Err(reason) => return TurnSettingsUpdateOutcome::Rejected { reason },
         };
-        let candidate_settings = updated_settings.as_ref().unwrap_or(current.as_ref());
+        // Keep the resolved destination intact until its model-owned safety metadata
+        // has been checked under the publication locks. Synthetic metadata has no
+        // trusted authority fields, so it is normalized from the admitted model below.
+        let unmodified_candidate_settings = updated_settings.clone();
 
         // Recheck the latest rules before applying the update.
         // Managed requirements can change during model lookup. Keep the live authorization and
         // safety checks together with applying the update under state and active_turn; no model
         // lookup or other preparation runs under these locks.
         let state = self.state.lock().await;
+        if review_revision.is_some_and(|revision| {
+            state
+                .history
+                .conversation_history_snapshot()
+                .user_message_revision()
+                != revision
+        }) {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: "review superseded by new user input".into(),
+            };
+        }
         // Environment configuration can arrive before its executor connects. If this update
         // omits environments, use what the running turn's manager knows now.
         let current_environments = self.services.turn_environments.selections();
@@ -415,9 +589,45 @@ impl Session {
                     .map_err(|error| error.to_string())?;
                 configs.map_err(|error| error.to_string())?;
             }
+            let unmodified_candidate = unmodified_candidate_settings
+                .as_ref()
+                .unwrap_or(current.as_ref());
+            if requires_model_switching
+                && requested_provider.is_some()
+                && unmodified_candidate.model_info.origin != ModelOrigin::Synthetic
+            {
+                check_legacy_turn_safety(
+                    turn_context,
+                    current,
+                    unmodified_candidate,
+                    &state.session_configuration.original_config_do_not_use,
+                )?;
+            }
+            let mut candidate_settings = updated_settings
+                .clone()
+                .unwrap_or_else(|| current.as_ref().clone());
+            if let Some((_, compatibility, _)) = requested_provider.as_ref() {
+                let compatible = model_info_for_provider_compatibility(
+                    &current.model_info,
+                    &candidate_settings.model_info,
+                    *compatibility,
+                );
+                Arc::make_mut(&mut candidate_settings.model_info).model = Arc::new(compatible);
+            }
+            let provider = requested_provider
+                .as_ref()
+                .map(|(_, _, provider)| provider.clone())
+                .unwrap_or_else(|| turn_context.model_provider());
+            apply_provider_context_window(
+                Arc::make_mut(&mut Arc::make_mut(&mut candidate_settings.model_info).model),
+                provider.info(),
+            );
+            if updated_settings.is_some() {
+                updated_settings = Some(candidate_settings.clone());
+            }
             self.validate_active_step_settings(
                 turn_context,
-                candidate_settings,
+                &candidate_settings,
                 &state.session_configuration,
                 proposed,
             )
@@ -427,7 +637,7 @@ impl Session {
                 check_legacy_turn_safety(
                     turn_context,
                     current,
-                    candidate_settings,
+                    &candidate_settings,
                     &state.session_configuration.original_config_do_not_use,
                 )?;
             }
@@ -456,6 +666,9 @@ impl Session {
         if environments.is_some() {
             self.services.turn_environments.update_selections(proposed);
         }
+        if let Some((provider_id, _, provider)) = requested_provider {
+            task.turn_context.set_model_provider(provider_id, provider);
+        }
         TurnSettingsUpdateOutcome::Applied
     }
 
@@ -464,6 +677,7 @@ impl Session {
         turn_context: &TurnContext,
         current: &ResolvedStepSettings,
         update: &StepSettingsUpdate,
+        model_provider: Option<&str>,
         environments: &[TurnEnvironmentSelection],
     ) -> Result<ResolvedStepSettings, String> {
         let (requirements, overrides, trusted_guardian_reviewer) = {
@@ -485,6 +699,24 @@ impl Session {
                 environments,
             ),
         };
+        let mut current = current.clone();
+        if model_provider.is_some_and(|provider| provider != turn_context.model_provider_id())
+            && update
+                .model
+                .as_deref()
+                .is_none_or(|model| model == current.selected_collaboration_mode().model())
+        {
+            // A provider override may have replaced the pinned catalog limits. Reload
+            // the catalog and explicit startup overrides before applying the destination
+            // provider, even when the model slug is unchanged. Do this outside the
+            // publication locks; the admitted authority is preserved by the caller.
+            current.model_info = Arc::new(
+                current
+                    .selected()
+                    .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
+                    .await,
+            );
+        }
         let settings = current
             .apply_update(
                 update,
@@ -553,6 +785,65 @@ fn any_environment_has_full_disk_write(
             .file_system_sandbox_policy()
             .has_full_disk_write_access(),
     }
+}
+
+pub(crate) fn apply_provider_context_window(
+    model_info: &mut ModelInfo,
+    provider: &codex_model_provider_info::ModelProviderInfo,
+) {
+    if let Some(window) = provider
+        .capabilities
+        .as_ref()
+        .and_then(|capabilities| capabilities.context_windows.get(&model_info.slug).copied())
+        .filter(|window| *window > 0)
+    {
+        model_info.context_window = Some(window);
+        model_info.max_context_window = Some(window);
+        model_info.auto_compact_token_limit = None;
+    }
+}
+
+pub(crate) fn model_info_for_provider_compatibility(
+    admitted: &ModelInfo,
+    destination: &ModelInfo,
+    compatibility: Option<ToolCompatibility>,
+) -> ModelInfo {
+    // Limits, compaction policy, modalities and model guidance belong to the
+    // destination. Retain only the authority captured by the admitted turn:
+    // switching providers must not silently alter local approval requirements.
+    let mut model_info = destination.clone();
+    model_info.guardian.clone_from(&admitted.guardian);
+    model_info
+        .model_specialty
+        .clone_from(&admitted.model_specialty);
+    model_info.node_repl_auto_review_required = admitted.node_repl_auto_review_required;
+    model_info.node_repl_disabled = admitted.node_repl_disabled;
+    model_info
+        .auto_review_model_override
+        .clone_from(&admitted.auto_review_model_override);
+    if model_info.model_messages.is_some() || admitted.model_messages.is_some() {
+        let messages = model_info.model_messages.get_or_insert_default();
+        messages.auto_review = admitted
+            .model_messages
+            .as_ref()
+            .and_then(|m| m.auto_review.clone());
+        messages.guardian_v2 = admitted
+            .model_messages
+            .as_ref()
+            .and_then(|m| m.guardian_v2.clone());
+    }
+    match compatibility {
+        Some(ToolCompatibility::FunctionsAndApplyPatch)
+        | Some(ToolCompatibility::FunctionsAndApplyPatchPreserveReasoning) => {
+            model_info.tool_mode = Some(ToolMode::Direct);
+            model_info.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
+            model_info.supports_search_tool = false;
+            model_info.use_responses_lite = false;
+            model_info.experimental_supported_tools.clear();
+        }
+        None => {}
+    }
+    model_info
 }
 
 #[cfg(test)]

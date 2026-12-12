@@ -103,19 +103,18 @@ async fn build_and_install_compaction(
     let compaction_trace = sess.services.rollout_thread_trace.compaction_trace_context(
         turn_context.sub_id.as_str(),
         compaction_id.as_str(),
-        candidate
-            .as_ref()
-            .map_or(turn_context.model_info().slug.as_str(), |candidate| {
-                candidate.model_info.slug.as_str()
-            }),
-        turn_context.provider.info().name.as_str(),
+        candidate.as_ref().map_or(
+            step_context.settings.model_info.slug.as_str(),
+            |candidate| candidate.model_info.slug.as_str(),
+        ),
+        step_context.model_provider.info().name.as_str(),
     );
     let defer_start = sess.defer_compaction_start(turn_context, compaction_metadata.phase());
     if needs_start && candidate.is_none() && !defer_start {
         sess.emit_turn_item_started(turn_context, &compaction_item)
             .await;
     }
-    let (attempt, compaction_turn_context, prefix) = if let Some(candidate) = candidate {
+    let (attempt, compaction_step_context, prefix) = if let Some(candidate) = candidate {
         let mut attempt = candidate.attempt;
         if compaction_trace.is_enabled() {
             attempt.trace_input_history =
@@ -123,7 +122,7 @@ async fn build_and_install_compaction(
         }
         (
             attempt,
-            turn_context,
+            step_context,
             Some((
                 candidate.prefix,
                 candidate.model_info,
@@ -144,8 +143,8 @@ async fn build_and_install_compaction(
             RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut()),
         )
         .await;
-        let (attempt, compaction_turn_context) = match attempt {
-            Ok(attempt) => (attempt, turn_context),
+        let (attempt, compaction_step_context) = match attempt {
+            Ok(attempt) => (attempt, step_context),
             Err(error) => {
                 let fallback_turn_context = &replacement_step_context.turn;
                 if !should_retry_with_current_model(&error, turn_context, fallback_turn_context) {
@@ -157,8 +156,8 @@ async fn build_and_install_compaction(
                     sess.services.rollout_thread_trace.compaction_trace_context(
                         fallback_turn_context.sub_id.as_str(),
                         compaction_id.as_str(),
-                        fallback_turn_context.model_info().slug.as_str(),
-                        fallback_turn_context.provider.info().name.as_str(),
+                        replacement_step_context.settings.model_info.slug.as_str(),
+                        replacement_step_context.model_provider.info().name.as_str(),
                     );
                 let fallback_result = run_remote_compact_v2_attempt(
                     &mut request,
@@ -167,19 +166,19 @@ async fn build_and_install_compaction(
                     &fallback_compaction_trace,
                     compaction_metadata,
                     analytics_details,
-                    RemoteCompactV2AttemptInput::Foreground(client_session),
+                    RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut()),
                 )
                 .await;
                 record_model_fallback(
                     &sess.services.session_telemetry,
-                    turn_context.model_info().slug.as_str(),
-                    fallback_turn_context.model_info().slug.as_str(),
+                    step_context.settings.model_info.slug.as_str(),
+                    replacement_step_context.settings.model_info.slug.as_str(),
                     compaction_metadata.reason(),
                     compaction_metadata.implementation(),
                     fallback_result.as_ref().err(),
                 );
                 match fallback_result {
-                    Ok(attempt) => (attempt, fallback_turn_context),
+                    Ok(attempt) => (attempt, replacement_step_context),
                     Err(fallback_error)
                         if crate::tasks::ends_turn_as_interrupted(&fallback_error)
                             || crate::responses_retry::is_terminal_sampling_outcome(
@@ -192,7 +191,7 @@ async fn build_and_install_compaction(
                 }
             }
         };
-        (attempt, compaction_turn_context, None)
+        (attempt, compaction_step_context, None)
     };
     let RemoteCompactV2Attempt {
         rejected_audio_file_ids,
@@ -223,6 +222,14 @@ async fn build_and_install_compaction(
         },
         crate::session::file_audio::snapshot(sess).await.as_ref(),
     );
+    let image_limit = client_session
+        .as_deref()
+        .and_then(ModelClientSession::input_image_limit)
+        .or_else(|| {
+            crate::image_request_budget::input_image_limit(
+                compaction_step_context.model_provider.info(),
+            )
+        });
     let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
         let (initial_context, world_state_baseline) = sess
@@ -249,8 +256,11 @@ async fn build_and_install_compaction(
                 model_info: &model_info,
                 compaction_response_id,
                 reviewer_compaction_hash,
+                model_provider: Arc::clone(&compaction_step_context.model_provider),
+                model_provider_id: compaction_step_context.model_provider_id.clone(),
                 turn_context,
                 started_item: needs_start.then_some(&compaction_item),
+                image_limit,
             }),
         )
         .await
@@ -262,6 +272,7 @@ async fn build_and_install_compaction(
             compacted_history,
         )
         .await;
+        crate::image_request_budget::validate_envelopes(&new_history, image_limit)?;
         let (window_number, window_ids) = sess.advance_auto_compact_window().await;
         let installation = CompactedHistoryMetadata {
             input_goal_ids,
@@ -269,8 +280,13 @@ async fn build_and_install_compaction(
             window_number,
             window_ids,
             compaction_response_id: Some(compaction_response_id),
-            compaction_model_hash: compaction_turn_context.model_info().comp_hash.clone(),
+            compaction_model_hash: compaction_step_context
+                .settings
+                .model_info
+                .comp_hash
+                .clone(),
             reviewer_compaction_hash,
+            model_provider_id: compaction_step_context.model_provider_id.clone(),
         };
         if needs_start && defer_start {
             sess.emit_turn_item_started(turn_context, &compaction_item)
@@ -307,9 +323,8 @@ async fn build_and_install_compaction(
             replacement_history: &replacement_history,
         });
     }
-    sess.recompute_token_usage(&replacement_step_context.turn)
-        .await;
-    sess.emit_turn_item_completed(compaction_turn_context, compaction_item)
+    sess.recompute_token_usage(replacement_step_context).await;
+    sess.emit_turn_item_completed(&compaction_step_context.turn, compaction_item)
         .await;
     Ok(true)
 }

@@ -314,6 +314,14 @@ fn known_segment_name(text: &str, source: TextSource<'_>) -> Option<String> {
         TextSource::Message("developer") => &[
             (GUARDIAN_INSTRUCTIONS_PREFIX, "GUARDIAN_INSTRUCTIONS"),
             (GUARDIAN_PROVENANCE_PREFIX, "GUARDIAN_INSTRUCTIONS"),
+            (
+                "You are `/root`, the primary agent in a team",
+                "MULTI_AGENT_ROLE",
+            ),
+            (
+                "You are an agent in a team of agents collaborating",
+                "MULTI_AGENT_ROLE",
+            ),
         ],
         TextSource::Message("user") => &[
             ("# AGENTS.md instructions", "AGENTS_MD"),
@@ -556,15 +564,61 @@ pub(super) fn is_bundled_model_instructions(text: &str) -> bool {
     text == codex_models_manager::model_info::BASE_INSTRUCTIONS
         || PROMPTS
             .get_or_init(|| {
-                codex_models_manager::bundled_models_response()
-                    .expect("bundled model catalog")
-                    .models
-                    .into_iter()
-                    .filter_map(|model| model.model_messages?.instructions_template)
-                    .collect()
+                std::iter::once(CodexCachedStr::from(
+                    codex_models_manager::model_info::BASE_INSTRUCTIONS,
+                ))
+                .chain(
+                    codex_models_manager::bundled_models_response()
+                        .expect("bundled model catalog")
+                        .models
+                        .into_iter()
+                        .filter_map(|model| model.model_messages?.instructions_template),
+                )
+                // The fork strips the harness identity on request copies. Accept only complete
+                // catalog prompts, including their wire representations.
+                .flat_map(|prompt| {
+                    let neutral = neutralize_bundled_model_instructions(prompt.as_str());
+                    [prompt, CodexCachedStr::from(neutral)]
+                })
+                .collect()
             })
             .iter()
             .any(|prompt| prompt.as_str() == text)
+}
+
+pub(super) fn neutralize_bundled_model_instructions(text: &str) -> String {
+    let mut neutral = text
+        .lines()
+        .map(|line| {
+            let line = if let Some(rest) = line.strip_prefix("You are Codex, an agent based on ") {
+                rest.split_once(". ").map_or(line, |(model, guidance)| {
+                    if model.starts_with("GPT-")
+                        && model
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_'))
+                    {
+                        guidance
+                    } else {
+                        line
+                    }
+                })
+            } else if let Some(rest) = line.strip_prefix("You are ChatGPT, a large language model.")
+            {
+                rest.strip_prefix(' ').unwrap_or(rest)
+            } else {
+                line
+            };
+            ["As Codex, you ", "As Codex, You ", "As ChatGPT, you "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .map_or_else(|| line.to_string(), |guidance| format!("You {guidance}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        neutral.push('\n');
+    }
+    neutral
 }
 
 // Only complete, balanced wrappers identify guidance. Adjacent or malformed wrappers remain text.

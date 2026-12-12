@@ -55,10 +55,13 @@ message ModelProvider {
   optional string credential_file = 22;
   optional ModelProviderCapabilities capabilities = 23;
   optional string usage_url = 24;
+  optional string tool_compatibility = 25;
+  optional string approval_review_model = 26;
 }
 
 message ModelProviderCapabilities {
   optional bool cyber_access_programs = 1;
+  optional uint32 max_input_images = 2;
 }
 
 message StringMap {

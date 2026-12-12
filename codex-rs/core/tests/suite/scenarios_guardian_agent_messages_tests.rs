@@ -295,6 +295,11 @@ async fn encrypted_parent_reply_survives_incremental_guardian_reviews(
         Vec::new(),
         "opaque-parent-approval".into(),
         /*trigger_turn*/ true,
+    )
+    .with_routing_provider_context(
+        Some(test.config.model_provider_id.clone()),
+        /*requested_backend*/ None,
+        /*model_explicit*/ false,
     );
     let handoff = serde_json::to_value(communication.to_model_input_item())?;
     parent_replies.push(handoff.clone());

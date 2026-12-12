@@ -263,6 +263,8 @@ pub enum TurnInputMode {
     /// Start an internal continuation when idle.
     /// Reject if another task has started since the expected previous turn.
     ContinueIfIdle { expected_previous_turn_id: String },
+    /// Start new routed input only after this exact preceding turn and while idle.
+    RouteContinuationIfIdle { expected_previous_turn_id: String },
     /// Steer only if this exact turn is active.
     Steer { expected_turn_id: String },
 }
@@ -302,6 +304,8 @@ pub struct TurnStartOptions {
     /// Source classification for this request. Recorded on new turns and captured
     /// as input provenance when steering, without changing the active turn's trigger.
     pub turn_trigger: Option<String>,
+    /// Routing-only goal identity and objective; never appended to user history.
+    pub goal_routing: Option<GoalRoutingContext>,
     /// Structured-output schema for a new turn. When steering, Core rejects
     /// the input if the active turn uses a different schema.
     pub final_output_json_schema: Option<Value>,
@@ -324,6 +328,13 @@ pub struct TurnStartOptions {
     /// Client attribution copied when spawning a child. Applied only to its initial
     /// turn; later parent updates do not change this snapshot.
     pub inherited_client_metadata: HashMap<String, String>,
+}
+
+/// Objective supplied by the goal extension to the routing hook.
+#[derive(Clone, Debug)]
+pub struct GoalRoutingContext {
+    pub goal_id: String,
+    pub objective: String,
 }
 
 /// What Core did with input submitted through `start_or_steer_turn`.

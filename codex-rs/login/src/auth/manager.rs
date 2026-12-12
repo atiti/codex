@@ -107,6 +107,16 @@ pub use workspace_routing::WorkspaceRoutingRequest;
 pub use workspace_routing::WorkspaceRoutingResolver;
 pub use workspace_routing::WorkspaceRoutingSession;
 
+fn quota_fingerprint(identity: &[u8]) -> String {
+    use sha2::Digest;
+    use sha2::Sha256;
+
+    Sha256::digest(identity)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Authentication mechanism used by the current user.
 #[derive(Debug, Clone)]
 pub enum CodexAuth {
@@ -713,6 +723,31 @@ impl CodexAuth {
             Self::PersonalAccessToken(auth) => Some(auth.account_id().to_string()),
             _ => self.get_current_token_data().and_then(|t| t.account_id),
         }
+    }
+
+    /// Short local fingerprint for quota recovery, using only a subscription account ID.
+    pub fn quota_account_fingerprint(&self) -> Option<String> {
+        if !matches!(self, Self::Chatgpt(_) | Self::ChatgptAuthTokens(_)) {
+            return None;
+        }
+        let account = self.get_account_id().filter(|id| !id.is_empty())?;
+        Some(quota_fingerprint(account.as_bytes()))
+    }
+
+    /// Local identity binding for the verified user within the replacement workspace.
+    pub fn quota_login_fingerprint(&self) -> Option<String> {
+        if !matches!(self, Self::Chatgpt(_) | Self::ChatgptAuthTokens(_)) {
+            return None;
+        }
+        let tokens = self.get_current_token_data()?;
+        let account = tokens
+            .account_id
+            .filter(|id| !id.is_empty() && !id.contains('\0'))?;
+        let user = tokens
+            .id_token
+            .chatgpt_user_id
+            .filter(|id| !id.is_empty() && !id.contains('\0'))?;
+        Some(quota_fingerprint(format!("{account}\0{user}").as_bytes()))
     }
 
     /// Returns whether auth carries a FedRAMP routing hint from a claim or API-key prefix.
@@ -3453,6 +3488,19 @@ impl AuthManager {
         enable_codex_api_key_env: bool,
     ) -> Result<Arc<Self>, AuthManagerInitializationError> {
         Self::shared_from_auth_config(auth_config_from(config), enable_codex_api_key_env).await
+    }
+
+    /// Builds a shared manager from the resolved auth policy while loading credentials from a
+    /// different Codex home. This is used for turn-boundary account routing without mutating the
+    /// thread's primary authentication manager.
+    pub async fn shared_from_config_for_codex_home(
+        config: &impl AuthManagerConfig,
+        codex_home: PathBuf,
+        enable_codex_api_key_env: bool,
+    ) -> Result<Arc<Self>, AuthManagerInitializationError> {
+        let mut auth_config = auth_config_from(config);
+        auth_config.codex_home = codex_home;
+        Self::shared_from_auth_config(auth_config, enable_codex_api_key_env).await
     }
 
     /// Activates workload identity against an auth config resolved before full runtime config.

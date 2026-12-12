@@ -89,11 +89,17 @@ pub struct ModelProvider {
     pub capabilities: ::core::option::Option<ModelProviderCapabilities>,
     #[prost(string, optional, tag = "24")]
     pub usage_url: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "25")]
+    pub tool_compatibility: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "26")]
+    pub approval_review_model: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ModelProviderCapabilities {
     #[prost(bool, optional, tag = "1")]
     pub cyber_access_programs: ::core::option::Option<bool>,
+    #[prost(uint32, optional, tag = "2")]
+    pub max_input_images: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StringMap {

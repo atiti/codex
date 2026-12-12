@@ -408,7 +408,8 @@ pub struct TurnContext {
     pub(super) next_step_settings: ArcSwap<ResolvedStepSettings>,
     /// Turn-wide telemetry; model-attributed step work should use `StepContext::session_telemetry`.
     pub(crate) session_telemetry: SessionTelemetry,
-    pub(crate) provider: SharedModelProvider,
+    pub(crate) provider: std::sync::RwLock<SharedModelProvider>,
+    pub(crate) model_provider_id: std::sync::RwLock<String>,
     pub(crate) session_source: SessionSource,
     pub(crate) root_capabilities_restricted: bool,
     pub(crate) history_mode: ThreadHistoryMode,
@@ -427,7 +428,7 @@ pub struct TurnContext {
     pub(crate) app_server_client_name: Option<String>,
     pub(crate) developer_instructions: Option<String>,
     pub(crate) multi_agent_version: MultiAgentVersion,
-    pub(super) network: Option<NetworkProxy>,
+    pub(crate) network: Option<NetworkProxy>,
     // TODO(anp): Reconcile this parallel turn snapshot with TurnEnvironment::sandbox_context
     // so owner-provided environment settings govern the remaining sandbox decisions.
     pub(crate) windows_sandbox_level: WindowsSandboxLevel,
@@ -517,7 +518,8 @@ impl TurnContext {
             active_host_plugin_identities: None,
             next_step_settings: ArcSwap::from(step_settings),
             session_telemetry,
-            provider: self.provider.clone(),
+            provider: std::sync::RwLock::new(self.model_provider()),
+            model_provider_id: std::sync::RwLock::new(self.model_provider_id()),
             session_source: self.session_source.clone(),
             root_capabilities_restricted: self.root_capabilities_restricted,
             history_mode: self.history_mode,
@@ -654,6 +656,31 @@ impl TurnContext {
     /// The noninteractive exec client cancels all elicitations.
     pub(crate) fn supports_elicitation(&self) -> bool {
         self.app_server_client_name.as_deref() != Some("codex_exec")
+    }
+
+    pub(crate) fn model_provider(&self) -> SharedModelProvider {
+        self.provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn model_provider_id(&self) -> String {
+        self.model_provider_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_model_provider(&self, provider_id: String, provider: SharedModelProvider) {
+        *self
+            .provider
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
+        *self
+            .model_provider_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider_id;
     }
 
     /// Captures current model metadata without preparing a step.
@@ -988,7 +1015,8 @@ impl TurnContext {
             active_host_plugin_identities: self.active_host_plugin_identities.clone(),
             next_step_settings: ArcSwap::from(step_settings),
             session_telemetry,
-            provider: self.provider.clone(),
+            provider: std::sync::RwLock::new(self.model_provider()),
+            model_provider_id: std::sync::RwLock::new(self.model_provider_id()),
             session_source: self.session_source.clone(),
             root_capabilities_restricted: self.root_capabilities_restricted,
             history_mode: self.history_mode,
@@ -1230,6 +1258,7 @@ impl Session {
                     &PathUri::from_abs_path(&cwd),
                 )
             });
+        let model_provider_id = per_turn_config.model_provider_id.clone();
         let per_turn_config = Arc::new(per_turn_config);
         let turn_metadata_state = Arc::new(TurnMetadataState::new(
             session_id.to_string(),
@@ -1272,7 +1301,8 @@ impl Session {
             active_host_plugin_identities: None,
             next_step_settings: ArcSwap::from(step_settings),
             session_telemetry: session_telemetry_for_context,
-            provider,
+            provider: std::sync::RwLock::new(provider),
+            model_provider_id: std::sync::RwLock::new(model_provider_id),
             session_source,
             root_capabilities_restricted: session_configuration.root_capabilities_restricted,
             history_mode: session_configuration.history_mode,
@@ -1454,6 +1484,23 @@ impl Session {
                 &session_configuration.model_info_overrides,
             )
             .await;
+        let mut model_info = if let Some(tool_compatibility) =
+            session_configuration.provider.info().tool_compatibility
+        {
+            let mut catalog = model_info.clone();
+            catalog.model = Arc::new(step_activation::model_info_for_provider_compatibility(
+                &model_info,
+                &model_info,
+                Some(tool_compatibility),
+            ));
+            catalog
+        } else {
+            model_info
+        };
+        step_activation::apply_provider_context_window(
+            &mut model_info,
+            session_configuration.provider.info(),
+        );
         let multi_agent_version = match build_mode {
             TurnContextBuildMode::Full => {
                 // Only execution and initial context creation publish model metadata.

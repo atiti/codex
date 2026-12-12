@@ -229,9 +229,11 @@ async fn vertex_requests_use_responses_lite_and_code_mode_only(
     assert!(description.contains("records__status("));
     assert!(!description.contains("records__lookup("));
     assert!(initial_declarations.iter().any(|declaration| {
-        declaration["tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "collaboration"))
+        declaration["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "agentroute_collaboration")
+        })
     }));
     assert!(initial_declarations.iter().all(|declaration| {
         responses::namespace_child_tool(declaration, "functions", "exec_command").is_none()

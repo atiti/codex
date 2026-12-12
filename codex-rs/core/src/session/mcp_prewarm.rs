@@ -2,9 +2,17 @@
 //!
 //! A bounded channel coalesces refresh requests. The worker only prepares the
 //! newest thread state; exact model steps remain the correctness path.
+//!
+//! Credential renewals (for example a ChatGPT token refresh rewriting
+//! `auth.json`) only mark the runtime dirty. Every consumer of MCP state
+//! (turn start, tool calls, status and resource reads) reconciles first and
+//! detects stale credentials itself, so rebuilding every loaded thread at once
+//! would only start a full set of replacement connections and Apps catalog
+//! fetches per thread, including idle threads and finished subagents.
 
 use super::*;
 use crate::McpRefreshReason;
+use codex_login::AuthChangeState;
 use codex_otel::current_span_w3c_trace_context;
 use codex_otel::set_parent_from_w3c_trace_context;
 use codex_protocol::protocol::W3cTraceContext;
@@ -40,6 +48,8 @@ impl Session {
     ) {
         let session = Arc::downgrade(self);
         let shutdown = self.mcp_prewarm_shutdown.clone();
+        let auth_states = self.services.auth_manager.auth_change_state_receiver();
+        let mut observed_auth = *auth_states.borrow();
         let worker = self.services.runtime_handle.spawn(async move {
             loop {
                 let (auth_changed, parent_trace) = tokio::select! {
@@ -63,6 +73,13 @@ impl Session {
                 };
                 if auth_changed {
                     session.mark_mcp_runtime_dirty(McpRefreshReason::AuthChangeNotification);
+                    let latest_auth = *auth_states.borrow();
+                    let renewal_only = is_credential_renewal(observed_auth, latest_auth);
+                    observed_auth = latest_auth;
+                    if renewal_only {
+                        // Rebuild lazily when this thread next needs MCP state.
+                        continue;
+                    }
                 }
                 let span = tracing::info_span!("mcp.runtime.prewarm", auth_changed);
                 if let Some(parent_trace) = parent_trace {
@@ -101,3 +118,18 @@ impl Session {
         }
     }
 }
+
+/// Whether an auth change only renewed credentials for the same account and login.
+///
+/// Identity changes (login, logout, account or workspace switch) still rebuild
+/// eagerly so connections and event streams bound to the previous account are
+/// released promptly.
+fn is_credential_renewal(previous: AuthChangeState, latest: AuthChangeState) -> bool {
+    previous.owner_generation == latest.owner_generation
+        && previous.source_generation == latest.source_generation
+        && previous.login_generation == latest.login_generation
+}
+
+#[cfg(test)]
+#[path = "mcp_prewarm_tests.rs"]
+mod tests;

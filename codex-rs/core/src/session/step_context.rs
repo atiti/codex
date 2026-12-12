@@ -15,6 +15,7 @@ use codex_extension_api::ExtensionData;
 use codex_features::Feature;
 use codex_file_system::EnvironmentAccess;
 use codex_mcp::McpBinding;
+use codex_model_provider::SharedModelProvider;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
@@ -59,6 +60,9 @@ pub(crate) struct StepContext {
     pub(crate) realtime: RealtimeConversationSnapshot,
     /// One immutable settings version captured before request preparation.
     pub(crate) settings: Arc<ResolvedStepSettings>,
+    /// Provider and account frozen under the same activation lock as the settings.
+    pub(crate) model_provider: SharedModelProvider,
+    pub(crate) model_provider_id: String,
     /// None until the first Plan turn. Carried into replacement context during compaction.
     pub(crate) active_collaboration_mode: Option<ModeKind>,
     /// Frozen turn preferences resolved against this step's captured model.
@@ -102,7 +106,7 @@ impl StepContext {
         if self.settings.model_info.use_responses_lite {
             Some(Feature::IncrementalTools)
         } else {
-            match self.turn.config.model_provider_id.as_str() {
+            match self.model_provider_id.as_str() {
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID => {
                     Some(Feature::IncrementalToolsLegacy)
                 }

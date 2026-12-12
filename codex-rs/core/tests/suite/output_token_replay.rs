@@ -153,6 +153,12 @@ async fn output_token_replay_respects_provider_and_preserves_history(
             .collect::<Vec<_>>();
         let mut expected = json!(expected);
         if !keep_ciphertext {
+            expected
+                .as_array_mut()
+                .expect("expected items")
+                .retain(|item| item["type"] != "reasoning");
+        }
+        if !keep_ciphertext {
             for item in expected.as_array_mut().expect("expected items") {
                 if item["type"] != "reasoning" {
                     item.as_object_mut()

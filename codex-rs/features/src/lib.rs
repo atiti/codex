@@ -530,6 +530,12 @@ pub enum Feature {
     Goals,
     /// Load native goal tool definitions on demand when tool search is available.
     DeferGoalTools,
+    /// Independently review the direction of long-running root threads.
+    ProgressReview,
+    /// Allow isolated reviewers to query GitHub through the bounded host bridge.
+    ReviewGithubEvidence,
+    /// Local current-task titles and exact resource ownership across independent tasks.
+    TaskAwareness,
     /// Add current context-window metadata to model-visible context.
     TokenBudget,
     /// Enables experimental context management.
@@ -640,6 +646,8 @@ pub enum Feature {
     /// Removed compatibility flag retained as a no-op now that workspace owner
     /// usage nudges are always enabled.
     WorkspaceOwnerUsageNudge,
+    /// Allow a guarded continuation of a quota-failed turn.
+    AgentRouteQuotaContinuation,
     /// Legacy rollout flag for Responses API WebSocket transport experiments.
     ResponsesWebsockets,
     /// Legacy rollout flag for Responses API WebSocket transport v2 experiments.
@@ -2527,6 +2535,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::TaskAwareness,
+        key: "task_awareness",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::Goals,
         key: "goals",
         stage: Stage::Stable,
@@ -2537,6 +2551,18 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "defer_goal_tools",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::ReviewGithubEvidence,
+        key: "review_github_evidence",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ProgressReview,
+        key: "progress_review",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::TokenBudget,
@@ -2698,6 +2724,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         } else {
             Stage::UnderDevelopment
         },
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::AgentRouteQuotaContinuation,
+        key: "agentroute_quota_continuation",
+        stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {

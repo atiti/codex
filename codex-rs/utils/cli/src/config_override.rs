@@ -296,6 +296,36 @@ mod tests {
     }
 
     #[test]
+    fn agentroute_launcher_overrides_are_accepted_without_opening_unknown_fields() {
+        let overrides = CliConfigOverrides {
+            raw_overrides: [
+                "features.task_awareness=true",
+                "progress_review_provider=openai",
+                "progress_review_model=gpt-6.3-astra",
+                "progress_review_routes={}",
+            ]
+            .map(String::from)
+            .into(),
+        };
+        assert_eq!(
+            overrides.legacy_keys().expect("AgentRoute launcher keys"),
+            BTreeSet::from([
+                "features.task_awareness".to_string(),
+                "progress_review_model".to_string(),
+                "progress_review_provider".to_string(),
+                "progress_review_routes".to_string(),
+            ])
+        );
+        assert!(
+            CliConfigOverrides {
+                raw_overrides: vec!["features.unrecognized_route=true".into()],
+            }
+            .legacy_keys()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn malformed_overrides_do_not_hide_unknown_fields() {
         let overrides = CliConfigOverrides {
             raw_overrides: vec!["missing-equals".into(), "future_setting=true".into()],

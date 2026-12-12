@@ -4,6 +4,7 @@ use codex_login::AuthDotJson;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use core_test_support::responses::sse_response;
+use pretty_assertions::assert_eq;
 use wiremock::ResponseTemplate;
 
 use crate::guardian::reviewer_profiles::GuardianReviewerProfile;

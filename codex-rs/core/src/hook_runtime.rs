@@ -108,6 +108,24 @@ pub(crate) struct HookRuntimeOutcome {
     pub settings_updated: bool,
 }
 
+fn fallback_route_notice(
+    outcome: &HookRuntimeOutcome,
+    model: &str,
+    provider: &str,
+) -> Option<String> {
+    (outcome.model.is_some()
+        || outcome.model_provider.is_some()
+        || outcome.reasoning_effort.is_some())
+    .then(|| {
+        let effort = outcome
+            .reasoning_effort
+            .as_ref()
+            .map(|effort| format!(" · {} reasoning", effort.as_str()))
+            .unwrap_or_default();
+        format!("◆ MODEL ROUTE · using {model} · backend {provider}{effort} for this turn")
+    })
+}
+
 #[derive(Clone, Debug)]
 struct AgentRouteApplicationReceipt {
     status: String,
@@ -1074,22 +1092,16 @@ pub(crate) async fn inspect_pending_input(
         let requested_model = outcome
             .model
             .clone()
-            .unwrap_or_else(|| turn_context.model_info().slug.clone());
+            .unwrap_or_else(|| turn_context.capture_current_model_info().slug.clone());
         let requested_provider = outcome
             .model_provider
             .clone()
             .unwrap_or_else(|| turn_context.model_provider_id());
         let requested_reasoning_effort = outcome.reasoning_effort.as_ref().map(ToString::to_string);
-        let route_notice = outcome.route_message.take().or_else(|| {
-            outcome.model.as_ref().map(|model| {
-                let effort = outcome
-                    .reasoning_effort
-                    .as_ref()
-                    .map(|effort| format!(" · {} reasoning", effort.as_str()))
-                    .unwrap_or_default();
-                format!("◆ MODEL ROUTE · using {model}{effort} for this turn")
-            })
-        });
+        let route_notice = outcome
+            .route_message
+            .take()
+            .or_else(|| fallback_route_notice(&outcome, &requested_model, &requested_provider));
         let update = TurnSettingsUpdate {
             model: outcome.model.take(),
             effort: outcome.reasoning_effort.take().map(Some),
@@ -1685,9 +1697,11 @@ mod tests {
     use opentelemetry_sdk::metrics::data::SumDataPoint;
     use pretty_assertions::assert_eq;
 
+    use super::HookRuntimeOutcome;
     use super::additional_context_messages;
     use super::emit_hook_completed_events;
     use super::emit_hook_started_events;
+    use super::fallback_route_notice;
     use super::hook_run_analytics_payload;
     use super::hook_run_metric_tags;
     use super::routing_prompt_for_pending_input;
@@ -1698,6 +1712,33 @@ mod tests {
     use codex_protocol::protocol::HookRunSummary;
     use codex_utils_absolute_path::test_support::PathBufExt;
     use codex_utils_absolute_path::test_support::test_path_buf;
+
+    #[test]
+    fn fallback_route_notice_includes_provider_and_effort_only_changes() {
+        let provider_only = HookRuntimeOutcome {
+            model_provider: Some("agentroute-azure".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fallback_route_notice(&provider_only, "gpt-6.1-terra", "agentroute-azure"),
+            Some(
+                "◆ MODEL ROUTE · using gpt-6.1-terra · backend agentroute-azure for this turn"
+                    .to_string()
+            )
+        );
+        let effort_only = HookRuntimeOutcome {
+            reasoning_effort: Some(codex_protocol::openai_models::ReasoningEffort::Max),
+            ..Default::default()
+        };
+        assert_eq!(
+            fallback_route_notice(&effort_only, "gpt-6.1-terra", "openai"),
+            Some("◆ MODEL ROUTE · using gpt-6.1-terra · backend openai · max reasoning for this turn".to_string())
+        );
+        assert_eq!(
+            fallback_route_notice(&HookRuntimeOutcome::default(), "model", "provider"),
+            None
+        );
+    }
 
     #[test]
     fn additional_context_messages_stay_separate_and_ordered() {

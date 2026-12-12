@@ -4889,6 +4889,71 @@ async fn status_line_model_uses_the_routed_turn_provider() {
 }
 
 #[tokio::test]
+async fn routed_status_models_match_turn_and_reset_for_next_turn() {
+    let route_item = |id: &str, text: &str| AgentMessageItem {
+        id: id.into(),
+        content: vec![AgentMessageContent::Text { text: text.into() }],
+        moderation: None,
+        phase: None,
+        memory_citation: None,
+        delivery: None,
+        questions: None,
+    };
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-6.1-terra")).await;
+    chat.show_welcome_banner = false;
+    chat.local_settings.tui.status_line = Some(vec!["model-with-reasoning".to_string()]);
+    chat.set_reasoning_effort(Some(ReasoningEffortConfig::Medium));
+    chat.on_task_started();
+    chat.on_agent_message_item_completed(
+        route_item(
+            "agentroute-route-test",
+            "◆ MODEL ROUTE · SMART → gpt-6.2-sol · max reasoning · backend azure/agentroute-azure · scope root",
+        ),
+        "turn-test",
+        /*from_replay*/ false,
+    );
+    assert_eq!(
+        chat.status_line_value_for_item(StatusLineItem::ModelName),
+        Some("GPT-6.2-Sol · agentroute-azure".to_string())
+    );
+    assert_eq!(
+        chat.status_line_value_for_item(StatusLineItem::ModelWithReasoning),
+        Some("GPT-6.2-Sol · agentroute-azure · max".to_string())
+    );
+    let width = 80;
+    let height = chat.desired_height(width);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("create terminal");
+    terminal
+        .draw(|frame| chat.render(frame.area(), frame.buffer_mut()))
+        .expect("draw routed footer");
+    assert_chatwidget_snapshot!(
+        "routed_model_status_line",
+        normalized_backend_snapshot(terminal.backend())
+    );
+    chat.on_agent_message_item_completed(
+        route_item(
+            "agentroute-route-update",
+            "◆ MODEL ROUTE · using gpt-6.1-terra · backend agentroute-azure for this turn",
+        ),
+        "turn-test",
+        /*from_replay*/ false,
+    );
+    assert_eq!(
+        chat.status_line_value_for_item(StatusLineItem::ModelWithReasoning),
+        Some("GPT-6.1 Terra · agentroute-azure · max".to_string())
+    );
+    chat.on_task_started();
+    assert_eq!(
+        chat.status_line_value_for_item(StatusLineItem::ModelName),
+        Some("GPT-6.1 Terra · openai".to_string())
+    );
+    assert_eq!(
+        chat.status_line_value_for_item(StatusLineItem::ModelWithReasoning),
+        Some("GPT-6.1 Terra · openai · medium".to_string())
+    );
+}
+
+#[tokio::test]
 async fn status_line_model_with_reasoning_plan_mode_footer_snapshot() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

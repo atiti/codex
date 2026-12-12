@@ -1,0 +1,13 @@
+---
+source: tui/src/chatwidget/tests/status_and_layout.rs
+assertion_line: 4927
+expression: normalized_backend_snapshot(terminal.backend())
+---
+"                                                                                "
+"• Working (0s • esc to interrupt)                                               "
+"                                                                                "
+"                                                                                "
+"› Ask Codex to do anything                                                      "
+"                                                                                "
+"  GPT-6.2-Sol · agentroute-azure · max                                          "
+"  ? for shortcuts                                                               "

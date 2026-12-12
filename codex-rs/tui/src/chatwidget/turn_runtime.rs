@@ -18,6 +18,7 @@ pub(crate) fn parse_model_route(
     let details = message
         .lines()
         .find_map(|line| line.strip_prefix(MODEL_ROUTE_PREFIX))?;
+    let details = details.strip_suffix(" for this turn").unwrap_or(details);
     let mut parts = details.split(" · ");
     let route = parts.next()?;
     // The fields after the route are optional and not always in the same order,
@@ -27,8 +28,7 @@ pub(crate) fn parse_model_route(
     let fields: Vec<&str> = parts.collect();
     let model_provider = fields.iter().find_map(|part| {
         part.strip_prefix("backend ")
-            .and_then(|backend| backend.split_once('/'))
-            .map(|(_, provider)| provider.to_string())
+            .map(|backend| backend.rsplit('/').next().unwrap_or(backend).to_string())
     });
     let model = route
         .split_once("→")
@@ -69,6 +69,22 @@ fn is_safety_access_block_message(message: &str) -> bool {
 }
 
 impl ChatWidget {
+    pub(super) fn update_routed_turn_display(
+        &mut self,
+        model: String,
+        model_provider: Option<String>,
+        effort: Option<ReasoningEffortConfig>,
+    ) {
+        self.routed_turn_model = Some(model);
+        if model_provider.is_some() {
+            self.routed_turn_model_provider = model_provider;
+        }
+        if effort.is_some() {
+            self.routed_turn_reasoning_effort = effort;
+        }
+        self.refresh_status_surfaces();
+    }
+
     fn clear_guardian_review_status(&mut self) {
         self.status_state.pending_guardian_review_status.clear();
         if self.status_state.current_status.is_guardian_review() {
@@ -663,10 +679,7 @@ impl ChatWidget {
             return;
         }
         if let Some((model, model_provider, effort)) = parse_model_route(&message) {
-            self.routed_turn_model = Some(model);
-            self.routed_turn_model_provider = model_provider;
-            self.routed_turn_reasoning_effort = effort;
-            self.refresh_status_surfaces();
+            self.update_routed_turn_display(model, model_provider, effort);
             self.add_to_history(history_cell::new_agentroute_route_event(message));
             self.request_redraw();
             return;
@@ -773,6 +786,24 @@ mod route_notice_tests {
                 "dev-gpt-6-astra".to_string(),
                 Some("agentroute-azure".to_string()),
                 Some(ReasoningEffortConfig::High)
+            ))
+        );
+    }
+
+    #[test]
+    fn parses_fallback_route_notices_with_and_without_effort() {
+        assert_eq!(
+            parse_model_route("◆ MODEL ROUTE · using gpt-6.2-sol for this turn"),
+            Some(("gpt-6.2-sol".to_string(), None, None))
+        );
+        assert_eq!(
+            parse_model_route(
+                "◆ MODEL ROUTE · using gpt-6.2-sol · backend agentroute-azure · max reasoning for this turn"
+            ),
+            Some((
+                "gpt-6.2-sol".to_string(),
+                Some("agentroute-azure".to_string()),
+                Some(ReasoningEffortConfig::Max)
             ))
         );
     }

@@ -817,7 +817,7 @@ impl ChatWidget {
         match item {
             StatusLineItem::ModelName => Some(format!(
                 "{} · {}",
-                self.status_model_display_name(),
+                self.routed_status_model_display_name(),
                 self.model_provider_display_name()
             )),
             StatusLineItem::ModelWithReasoning => {
@@ -829,7 +829,7 @@ impl ChatWidget {
                     .unwrap_or_default();
                 Some(format!(
                     "{} · {} · {label}{tier}",
-                    self.status_model_display_name(),
+                    self.routed_status_model_display_name(),
                     self.model_provider_display_name()
                 ))
             }
@@ -1087,6 +1087,12 @@ impl ChatWidget {
     fn status_model_display_name(&self) -> String {
         let (model, _) = self.selected_model_and_effort();
         self.model_display_name_for(&model).to_owned()
+    }
+
+    fn routed_status_model_display_name(&self) -> String {
+        let (selected_model, _) = self.selected_model_and_effort();
+        self.model_display_name_for(self.routed_turn_model.as_deref().unwrap_or(&selected_model))
+            .to_owned()
     }
 
     pub(super) fn accepted_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {

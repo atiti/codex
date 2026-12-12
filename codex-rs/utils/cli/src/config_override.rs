@@ -302,7 +302,7 @@ mod tests {
                 "features.task_awareness=true",
                 "progress_review_provider=openai",
                 "progress_review_model=gpt-6.3-astra",
-                "progress_review_routes={}",
+                "progress_review_routes=\"{}\"",
             ]
             .map(String::from)
             .into(),

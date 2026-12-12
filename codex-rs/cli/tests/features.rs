@@ -56,6 +56,36 @@ fn config_overrides_reject_new_fields_even_without_strict_config() -> Result<()>
 }
 
 #[test]
+fn agentroute_launcher_overrides_start_and_unknown_feature_stays_rejected() -> Result<()> {
+    let home = TempDir::new()?;
+    let overrides = [
+        "-c",
+        "features.task_awareness=true",
+        "-c",
+        "progress_review_provider=\"openai\"",
+        "-c",
+        "progress_review_model=\"gpt-6.3-astra\"",
+        "-c",
+        "progress_review_routes=\"{}\"",
+    ];
+    codex_command(home.path())?
+        .args(overrides)
+        .args(["features", "list"])
+        .assert()
+        .success()
+        .stdout(contains("task_awareness"));
+    codex_command(home.path())?
+        .args(overrides)
+        .args(["-c", "features.unrecognized_route=true", "features", "list"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "unknown configuration field `features.unrecognized_route`",
+        ));
+    Ok(())
+}
+
+#[test]
 fn mcp_list_reports_invalid_keybinding_reason() -> Result<()> {
     for bindings in ["'backslash'", "['backslash']"] {
         let codex_home = TempDir::new()?;

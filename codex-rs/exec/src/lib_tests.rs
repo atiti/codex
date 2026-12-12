@@ -753,6 +753,7 @@ async fn thread_lifecycle_params_forward_compact_prompt() {
     let resume_params = thread_resume_params_from_config(
         &config,
         "thread-id".to_string(),
+        &ConfigOverrides::default(),
         /*approvals_reviewer_override*/ None,
     );
 

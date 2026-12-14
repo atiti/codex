@@ -1624,17 +1624,7 @@ impl ModelClient {
             // Filter only the request copy; persisted history remains unchanged.
             input.retain(|item| !matches!(item, ResponseItem::ConfigurationUpdate { .. }));
         } else {
-            input.dedup_by(|next, previous| {
-                if matches!(next, ResponseItem::ConfigurationUpdate { .. })
-                    && matches!(previous, ResponseItem::ConfigurationUpdate { .. })
-                {
-                    // Keep the latest update; dedup_by removes `next`.
-                    std::mem::swap(previous, next);
-                    true
-                } else {
-                    false
-                }
-            });
+            filter_reasoning_updates_for_model(&mut input, model_info);
         }
         let is_openai = self.state.provider.info().is_openai();
         let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
@@ -2155,6 +2145,35 @@ impl ModelClient {
         }
         headers
     }
+}
+
+/// Remove history controls unsupported by the destination model from a request copy.
+/// The persisted rollout remains unchanged for later use with another model.
+fn filter_reasoning_updates_for_model(input: &mut Vec<ResponseItem>, model_info: &ModelInfo) {
+    if !model_info.supported_reasoning_levels.is_empty() {
+        let supported: HashSet<_> = model_info
+            .supported_reasoning_levels
+            .iter()
+            .map(|preset| model_info.resolve_reasoning_effort(preset.effort.clone()))
+            .collect();
+        input.retain(|item| match item {
+            ResponseItem::ConfigurationUpdate { reasoning } => {
+                supported.contains(&reasoning.effort)
+            }
+            _ => true,
+        });
+    }
+    input.dedup_by(|next, previous| {
+        if matches!(next, ResponseItem::ConfigurationUpdate { .. })
+            && matches!(previous, ResponseItem::ConfigurationUpdate { .. })
+        {
+            // Keep the latest compatible update; dedup_by removes `next`.
+            std::mem::swap(previous, next);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 impl Drop for ModelClientSession {

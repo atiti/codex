@@ -3603,3 +3603,124 @@ fn foreign_plaintext_native_mail_preserves_harness_identity_after_ciphertext_rem
     );
     assert_eq!(input, vec![message]);
 }
+
+#[test]
+fn configuration_updates_follow_destination_effort_support() {
+    use codex_protocol::models::ConfigurationReasoning;
+
+    let update = |effort| ResponseItem::ConfigurationUpdate {
+        reasoning: ConfigurationReasoning { effort },
+    };
+    let disabled = ReasoningEffort::Custom("disabled".to_string());
+    let history = vec![
+        update(ReasoningEffort::High),
+        update(disabled.clone()),
+        ResponseItem::Message {
+            encrypted_content: None,
+            status: None,
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "keep".to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        },
+        update(ReasoningEffort::Low),
+        update(disabled.clone()),
+    ];
+    let mut terra = test_model_info();
+    terra.supported_reasoning_levels = vec![
+        ReasoningEffortPreset {
+            effort: ReasoningEffort::High,
+            description: String::new(),
+        },
+        ReasoningEffortPreset {
+            effort: ReasoningEffort::Low,
+            description: String::new(),
+        },
+    ];
+    let mut request = history.clone();
+    super::filter_reasoning_updates_for_model(&mut request, &terra);
+    assert_eq!(
+        request,
+        vec![history[0].clone(), history[2].clone(), history[3].clone()]
+    );
+    let mut astra = terra.clone();
+    astra
+        .supported_reasoning_levels
+        .push(ReasoningEffortPreset {
+            effort: ReasoningEffort::Persistent,
+            description: String::new(),
+        });
+    let mut replay = history.clone();
+    super::filter_reasoning_updates_for_model(&mut replay, &astra);
+    assert_eq!(
+        replay,
+        vec![history[1].clone(), history[2].clone(), history[4].clone()]
+    );
+    assert_eq!(history[1], update(disabled));
+}
+
+#[test]
+fn reasoning_update_filter_handles_unknown_custom_and_ultra_efforts() {
+    use codex_protocol::models::ConfigurationReasoning;
+
+    let update = |effort| ResponseItem::ConfigurationUpdate {
+        reasoning: ConfigurationReasoning { effort },
+    };
+    let custom = ReasoningEffort::Custom("provider-custom".to_string());
+    let disabled = ReasoningEffort::Custom("disabled".to_string());
+    let mut model = test_model_info();
+    model.supported_reasoning_levels = vec![
+        ReasoningEffortPreset {
+            effort: ReasoningEffort::Ultra,
+            description: String::new(),
+        },
+        ReasoningEffortPreset {
+            effort: ReasoningEffort::High,
+            description: String::new(),
+        },
+        ReasoningEffortPreset {
+            effort: custom.clone(),
+            description: String::new(),
+        },
+    ];
+    model.multi_agent_reasoning_effort = Some(ReasoningEffort::High);
+    let separator = ResponseItem::FunctionCallOutput {
+        id: None,
+        call_id: Some("call".to_string()),
+        name: None,
+        namespace: None,
+        output: FunctionCallOutputPayload::from_text("ok".to_string()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let input = vec![
+        update(ReasoningEffort::High),
+        separator.clone(),
+        update(custom.clone()),
+        separator.clone(),
+        update(disabled.clone()),
+    ];
+    let mut filtered = input.clone();
+    super::filter_reasoning_updates_for_model(&mut filtered, &model);
+    assert_eq!(
+        filtered,
+        vec![
+            input[0].clone(),
+            separator.clone(),
+            input[2].clone(),
+            separator
+        ]
+    );
+    model
+        .supported_reasoning_levels
+        .retain(|preset| preset.effort == ReasoningEffort::Ultra);
+    let mut ultra = vec![update(ReasoningEffort::Medium)];
+    super::filter_reasoning_updates_for_model(&mut ultra, &model);
+    assert_eq!(ultra, vec![update(ReasoningEffort::Medium)]);
+    model.supported_reasoning_levels.clear();
+    let mut unknown = input.clone();
+    super::filter_reasoning_updates_for_model(&mut unknown, &model);
+    assert_eq!(unknown, input);
+}

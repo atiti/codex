@@ -102,6 +102,7 @@ pub(crate) struct HookRuntimeOutcome {
     pub strip_prompt_prefix_bytes: Option<usize>,
     pub strip_provider_state: bool,
     pub require_applied_route: bool,
+    pub coherent_required_route: bool,
     pub chatgpt_profile_home: Option<String>,
     pub reviewer_profile_name: Option<String>,
     pub reviewer_fallback_profiles: Vec<codex_hooks::ReviewerFallbackProfile>,
@@ -154,6 +155,7 @@ impl From<SessionStartOutcome> for ContextInjectingHookOutcome {
                 strip_prompt_prefix_bytes: None,
                 strip_provider_state: false,
                 require_applied_route: false,
+                coherent_required_route: false,
                 chatgpt_profile_home: None,
                 reviewer_profile_name: None,
                 reviewer_fallback_profiles: Vec::new(),
@@ -177,6 +179,7 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
             strip_prompt_prefix_bytes,
             strip_provider_state,
             require_applied_route,
+            coherent_required_route,
             chatgpt_profile_home,
             reviewer_profile_name,
             reviewer_fallback_profiles,
@@ -194,6 +197,7 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
                 strip_prompt_prefix_bytes,
                 strip_provider_state,
                 require_applied_route,
+                coherent_required_route,
                 chatgpt_profile_home,
                 reviewer_profile_name,
                 reviewer_fallback_profiles,
@@ -931,15 +935,24 @@ fn routing_provider_context_for_pending_input(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedInputRoute {
+    Ordinary,
+    QuotaContinuation,
+    ModelUpgrade,
+}
+
 pub(crate) async fn inspect_pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     pending_input_item: &TurnInput,
-    quota_continuation: bool,
+    guarded_route: GuardedInputRoute,
 ) -> HookRuntimeOutcome {
+    let quota_continuation = guarded_route == GuardedInputRoute::QuotaContinuation;
+    let model_upgrade = guarded_route == GuardedInputRoute::ModelUpgrade;
     let Some(prompt) = routing_prompt_for_pending_input(turn_context, pending_input_item) else {
         return HookRuntimeOutcome {
-            should_stop: quota_continuation,
+            should_stop: guarded_route != GuardedInputRoute::Ordinary,
             additional_contexts: Vec::new(),
             deferred_context_items: Vec::new(),
             model: None,
@@ -949,6 +962,7 @@ pub(crate) async fn inspect_pending_input(
             strip_prompt_prefix_bytes: None,
             strip_provider_state: false,
             require_applied_route: false,
+            coherent_required_route: false,
             chatgpt_profile_home: None,
             reviewer_profile_name: None,
             reviewer_fallback_profiles: Vec::new(),
@@ -1065,6 +1079,9 @@ pub(crate) async fn inspect_pending_input(
     {
         outcome.should_stop = true;
     }
+    if model_upgrade && !outcome.coherent_required_route {
+        outcome.should_stop = true;
+    }
     if !outcome.should_stop
         && (outcome.model.is_some()
             || outcome.model_provider.is_some()
@@ -1105,6 +1122,23 @@ pub(crate) async fn inspect_pending_input(
             .await
         {
             TurnSettingsUpdateOutcome::Applied => {
+                if model_upgrade
+                    && !sess
+                        .live_turn_settings(&turn_context.sub_id)
+                        .await
+                        .is_some_and(|live| {
+                            live.current.model_info.slug == requested_model
+                                && live.turn.model_provider_id() == requested_provider
+                                && requested_reasoning_effort.as_ref().is_none_or(|effort| {
+                                    live.current
+                                        .effective_reasoning_effort()
+                                        .is_some_and(|actual| actual.as_str() == effort)
+                                })
+                        })
+                {
+                    outcome.should_stop = true;
+                    return outcome;
+                }
                 if let Some(destination) = destination {
                     turn_context.extension_data.insert(destination);
                 }

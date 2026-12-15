@@ -516,6 +516,16 @@ mod tests {
                     should_stop: false,
                     stop_reason: None,
                     additional_contexts_for_model: Vec::new(),
+                    model: None,
+                    model_provider: None,
+                    reasoning_effort: None,
+                    route_message: None,
+                    strip_prompt_prefix_bytes: None,
+                    strip_provider_state: false,
+                    require_applied_route: false,
+                    chatgpt_profile_home: None,
+                    reviewer_profile_name: None,
+                    reviewer_fallback_profiles: Vec::new(),
                 }
             );
             assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);

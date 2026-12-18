@@ -5091,6 +5091,7 @@ impl Session {
                 .enabled(Feature::InstantInterrupt)
                 .then(CancellationToken::new),
             realtime: self.conversation.snapshot().await,
+            model_provider_owner: codex_model_provider::request_auth_owner(model_provider.as_ref()),
             model_provider,
             model_provider_id,
             settings,

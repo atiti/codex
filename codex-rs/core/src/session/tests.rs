@@ -316,6 +316,7 @@ impl StepContext {
                 turn.use_model_token_budget_defaults,
                 settings.model_info.as_ref(),
             ),
+            model_provider_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
             model_provider: turn.model_provider(),
             model_provider_id: turn.model_provider_id(),
             settings: Arc::new(settings),
@@ -9571,7 +9572,7 @@ pub(crate) async fn make_session_and_context_with_rx() -> (
 }
 
 // Wrap an existing session without starting a submission loop, so tests control its queue.
-pub(super) async fn make_thread_for_session(
+pub(crate) async fn make_thread_for_session(
     session: Arc<Session>,
     turn_context: &TurnContext,
     rx_event: async_channel::Receiver<Event>,

@@ -41,6 +41,7 @@ pub(crate) use score_authorization::ServingAssessment;
 #[cfg(test)]
 pub(crate) mod test_host;
 
+use codex_model_provider::SharedModelProvider;
 use codex_protocol::RequestCountry;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::openai_models::CatalogModel;
@@ -123,6 +124,10 @@ pub(crate) struct GuardianReviewContext {
     pub(crate) enclosing_invocation_id: Option<String>,
     pub(crate) encrypted_mcp_call: Option<EncryptedMcpCall>,
     turn: Arc<TurnContext>,
+    /// Provider and account captured with the issuing step.
+    model_provider: SharedModelProvider,
+    model_provider_id: String,
+    model_provider_owner: Option<codex_login::AuthOwner>,
     /// Analytics lineage of the action, which can come from an earlier turn.
     reviewed_action_root_turn_id: Option<String>,
     review_execution: Option<codex_direct_tool_timing::ReviewExecution>,
@@ -186,12 +191,27 @@ impl GuardianReviewContext {
             personality: settings.personality(),
             approval_policy: settings.approval_policy(),
             approvals_reviewer: settings.approvals_reviewer(),
+            model_provider_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
+            model_provider: turn.model_provider(),
+            model_provider_id: turn.model_provider_id(),
             turn,
         }
     }
 
     pub(crate) fn turn(&self) -> &Arc<TurnContext> {
         &self.turn
+    }
+
+    pub(crate) fn model_provider(&self) -> &SharedModelProvider {
+        &self.model_provider
+    }
+
+    pub(crate) fn model_provider_owner_is_current(&self) -> bool {
+        self.model_provider_owner.as_ref().is_none_or(codex_login::AuthOwner::is_current)
+    }
+
+    pub(crate) fn model_provider_id(&self) -> &str {
+        &self.model_provider_id
     }
 
     pub(crate) fn environments(&self) -> &TurnEnvironmentSnapshot {
@@ -213,6 +233,9 @@ impl From<&Arc<StepContext>> for GuardianReviewContext {
             encrypted_mcp_call: None,
             parent_response: step.turn.extension_data.get::<ParentResponse>(),
             turn: Arc::clone(&step.turn),
+            model_provider: Arc::clone(&step.model_provider),
+            model_provider_id: step.model_provider_id.clone(),
+            model_provider_owner: step.model_provider_owner.clone(),
             reviewed_action_root_turn_id: step.turn.turn_metadata_state.root_turn_id(),
             environments: step.environments.clone(),
             project_instructions: Some(step.loaded_agents_md.clone().unwrap_or_default()),
@@ -248,6 +271,9 @@ impl From<Arc<TurnContext>> for GuardianReviewContext {
             approval_policy: turn.approval_policy(),
             approvals_reviewer: turn.config.approvals_reviewer,
             reviewed_action_root_turn_id: turn.turn_metadata_state.root_turn_id(),
+            model_provider_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
+            model_provider: turn.model_provider(),
+            model_provider_id: turn.model_provider_id(),
             turn,
         }
     }

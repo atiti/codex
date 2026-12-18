@@ -69,6 +69,15 @@ impl GuardianV2Extension {
             return;
         };
         let score_progress = Arc::clone(&conversation.progress);
+        if !conversation.accepts_binding(input.guardian_provider_binding) {
+            // A classifier bound to a different provider/account cannot authorize this action.
+            // Invalidate its current evidence and leave the decision to synchronous Guardian.
+            let index = score_progress.observe(&input);
+            score_progress.invalidate(index);
+            conversation.invalidate_binding();
+            input.thread_store.remove::<GuardianV2Enabled>();
+            return;
+        }
         let is_js_execution = input.mcp_tool.is_some_and(|tool| {
             let info = tool.tool_info();
             is_node_repl_backed_connector(info.server_name(), info.connector_id.as_deref())

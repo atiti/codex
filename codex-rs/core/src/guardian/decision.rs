@@ -206,6 +206,7 @@ pub(crate) fn decide_approval(
         let request = Arc::new(request);
         let decision = codex_guardian_reviewer::ReviewRequest {
             sampling_model: &context.model_info.slug,
+            guardian_provider_binding: None,
             turn_id: &turn.sub_id,
             serving_assessment: context.serving_assessment.as_ref().map(|value| value.requires_review),
             host: ReviewRuntime {

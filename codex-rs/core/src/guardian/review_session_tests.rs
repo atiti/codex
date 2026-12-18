@@ -1302,3 +1302,30 @@ async fn compaction_and_review_submissions_share_execution_observer() {
     assert_eq!(totals.auto_review, Duration::from_millis(100));
     assert_eq!(totals.auto_review_overhead, Some(Duration::from_millis(50)));
 }
+
+#[tokio::test]
+async fn guardian_review_reuse_key_tracks_reviewer_and_provider() {
+    let mut reviewer_config = crate::config::test_config().await;
+    reviewer_config.model = Some("reviewer-a".to_string());
+    let key = |config: Config| {
+        GuardianReviewSessionReuseKey::from_spawn_config(
+            &config,
+            SessionInstructions::default(),
+            /*parent_history_version*/ 0,
+            GuardianContextMode::Legacy,
+        )
+    };
+    let baseline = key(reviewer_config.clone());
+
+    let mut changed_reviewer = reviewer_config.clone();
+    changed_reviewer.model = Some("reviewer-b".to_string());
+    assert_ne!(baseline, key(changed_reviewer));
+
+    let mut changed_provider = reviewer_config.clone();
+    changed_provider.model_provider_id = "other-provider".to_string();
+    assert_ne!(baseline, key(changed_provider));
+
+    let mut changed_provider_config = reviewer_config;
+    changed_provider_config.model_provider.approval_review_model = Some("reviewer-b".to_string());
+    assert_ne!(baseline, key(changed_provider_config));
+}

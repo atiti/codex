@@ -128,6 +128,7 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
                 store.get::<LunaSampler>().unwrap(),
                 /*revision*/ 0,
                 Some(metrics.clone()),
+                /*binding*/ None,
             ),
         );
         let backend = ConversationBackend::for_turn(store, store).unwrap();
@@ -290,6 +291,7 @@ async fn soft_reset_uses_latest_usage_but_bounds_growth_from_the_fresh_request()
         Arc::new(LunaSampler::new(sampler_config(server.uri()))),
         /*revision*/ 0,
         /*metrics*/ None,
+        /*binding*/ None,
     );
     // A 2k report beats the 10k image reservation. Crossing the limit on a
     // continuation still resets. Only the fresh 150k request gets room to grow,
@@ -369,6 +371,7 @@ async fn fixed_window_eviction_limits_growth(tokens: i64, expected: [&str; 4]) -
         Arc::new(LunaSampler::new(sampler_config(server.uri()))),
         /*revision*/ 0,
         /*metrics*/ None,
+        /*binding*/ None,
     );
     let events = ["seed", "next"].map(|id| {
         responses::sse(vec![
@@ -427,6 +430,7 @@ async fn policy_revisions_keep_separate_classifier_history() -> Result<()> {
         Arc::new(LunaSampler::new(sampler_config(server.uri()))),
         /*revision*/ 0,
         /*metrics*/ None,
+        /*binding*/ None,
     );
     let classify = async |backend: &ConversationBackend, label| -> Result<()> {
         let (mut request, score) = pending_request(&fixture, label).await?;
@@ -474,6 +478,7 @@ async fn changing_transcript_sources_rebuilds_classifier_history() -> Result<()>
         Arc::new(LunaSampler::new(sampler_config(server.uri()))),
         /*revision*/ 0,
         /*metrics*/ None,
+        /*binding*/ None,
     );
     let mut first = responses::ev_function_call("a", "read_file", r#"{"path":"a"}"#);
     let mut second = responses::ev_function_call("b", "read_file", r#"{"path":"b"}"#);
@@ -559,7 +564,9 @@ async fn delayed_preparation_does_not_block_newer_requests_and_capacity_is_bound
         .remove::<ConversationBackend>();
     ConversationBackend::install(
         fixture.test.codex.thread_extension_data(),
-        ConversationBackend::new(sampler, /*revision*/ 0, /*metrics*/ None),
+        ConversationBackend::new(
+            sampler, /*revision*/ 0, /*metrics*/ None, /*binding*/ None,
+        ),
     );
     let events = ["C", "B", "A", "D"].map(|label| {
         responses::sse(vec![
@@ -678,7 +685,9 @@ async fn stale_authorization_expiry_and_stopped_generations_reject_preparation()
         .remove::<ConversationBackend>();
     ConversationBackend::install(
         fixture.test.codex.thread_extension_data(),
-        ConversationBackend::new(sampler, /*revision*/ 0, /*metrics*/ None),
+        ConversationBackend::new(
+            sampler, /*revision*/ 0, /*metrics*/ None, /*binding*/ None,
+        ),
     );
     let thread_store = fixture.test.codex.thread_extension_data();
     let backend = ConversationBackend::for_turn(thread_store, thread_store).unwrap();
@@ -747,7 +756,9 @@ async fn prepared_reviews_recheck_expiry_authorization_and_stopped_generations()
         .remove::<ConversationBackend>();
     ConversationBackend::install(
         fixture.test.codex.thread_extension_data(),
-        ConversationBackend::new(sampler, /*revision*/ 0, /*metrics*/ None),
+        ConversationBackend::new(
+            sampler, /*revision*/ 0, /*metrics*/ None, /*binding*/ None,
+        ),
     );
     let thread_store = fixture.test.codex.thread_extension_data();
     let backend = ConversationBackend::for_turn(thread_store, thread_store).unwrap();
@@ -838,6 +849,7 @@ async fn preflight_skips_only_after_score_and_history_are_superseded() -> Result
             Arc::new(LunaSampler::new(sampler_config(server.uri()))),
             /*revision*/ 0,
             /*metrics*/ None,
+            /*binding*/ None,
         );
         let (request, older_score) = pending_request(&fixture, "older").await?;
         let older = backend
@@ -939,6 +951,7 @@ async fn delayed_classification_skips_after_newer_score_and_history_complete() -
             store.get::<LunaSampler>().unwrap(),
             /*revision*/ 0,
             Some(store.get::<RecordingMetrics>().unwrap()),
+            /*binding*/ None,
         ),
     );
     let backend = ConversationBackend::for_turn(store, store).unwrap();
@@ -957,9 +970,11 @@ async fn delayed_classification_skips_after_newer_score_and_history_complete() -
         arguments: r#"{"path":"README.md"}"#.to_owned(),
     };
     let history = fixture.test.codex.conversation_history_snapshot().await;
+    let binding = test_binding(store);
     let observe = |call_id, permissions| {
         fixture.registry.tool_lifecycle_contributors()[0].on_tool_start(ToolStartInput {
             sampling_model: "gpt-5.5",
+            guardian_provider_binding: Some(binding.as_ref()),
             serving_assessment: None,
             guardian_probe: Some(true),
             permissions,
@@ -1085,7 +1100,9 @@ async fn concurrent_requests_retain_only_the_newest_completed_history() -> Resul
         let mut config = sampler_config(format!("{}/v1", server.uri()));
         config.metrics = Some(metrics.clone());
         let sampler = Arc::new(LunaSampler::new(config));
-        let backend = ConversationBackend::new(sampler, /*revision*/ 0, /*metrics*/ None);
+        let backend = ConversationBackend::new(
+            sampler, /*revision*/ 0, /*metrics*/ None, /*binding*/ None,
+        );
         let (request, score) = pending_request(&fixture, "seed").await?;
         let reservation = backend.reserve(|| 0).1.unwrap();
         let prepared = reservation.prepare(request).await.unwrap();
@@ -1278,6 +1295,7 @@ async fn expiry_preserves_the_completed_checkpoint_and_transcript_cursor() -> Re
         )))),
         /*revision*/ 0,
         /*metrics*/ None,
+        /*binding*/ None,
     );
     let (mut request, score) = pending_request(&fixture, "checkpoint").await?;
     let (index, reservation) = backend.reserve(|| observe_unscored_call(&progress, store));
@@ -1372,6 +1390,7 @@ async fn expiry_discards_a_queued_score_without_recording_success() -> Result<()
         Arc::new(LunaSampler::new(config)),
         /*revision*/ 0,
         /*metrics*/ None,
+        /*binding*/ None,
     );
     let (mut request, score) = pending_request(&fixture, "queued").await?;
     request.pending_score.max_lag = 0;

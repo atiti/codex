@@ -86,8 +86,8 @@ impl ReviewerProfiles {
     pub(super) fn capture(context: &GuardianReviewContext) -> Option<Self> {
         let turn = context.turn();
         let profiles = turn.extension_data.get::<GuardianReviewerProfiles>()?;
-        let provider_id = turn.model_provider_id();
-        let provider = turn.model_provider();
+        let provider_id = context.model_provider_id().to_owned();
+        let provider = Arc::clone(context.model_provider());
         if turn.config.guardian_model_provider.is_some()
             || turn.config.features.enabled(Feature::RuntimeAgentInstances)
             || provider.runtime_auth().is_some()

@@ -7,6 +7,37 @@ use codex_protocol::ThreadId;
 
 use crate::ExtensionData;
 
+/// Host-owned identity for the reviewer provider and credential owner.
+/// A clone retains identity; a new provider or account must receive a new binding.
+/// The validity callback must return false when credential ownership changes or is unknown.
+#[derive(Clone)]
+pub struct GuardianProviderBinding {
+    identity: Arc<()>,
+    valid: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl GuardianProviderBinding {
+    /// Construct a new binding for one verified provider/account generation.
+    pub fn new(valid: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            identity: Arc::new(()),
+            valid: Arc::new(valid),
+        }
+    }
+
+    /// Only the same, still-valid provider/account generation may share async scores.
+    pub fn is_compatible(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity) && (self.valid)() && (other.valid)()
+    }
+}
+
+impl std::fmt::Debug for GuardianProviderBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardianProviderBinding")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Thread-local state installed only after Guardian V2's async classifier initializes.
 pub struct GuardianV2Enabled;
 
@@ -35,6 +66,8 @@ pub trait SynchronousApprovalReviewer: Send + Sync {
 pub struct ApprovalDecisionInput<'a> {
     /// Final serving value for this action. The host still requires fresh review when stale.
     pub serving_assessment: Option<bool>,
+    /// Frozen issuing-step binding; absence requires synchronous review.
+    pub guardian_provider_binding: Option<&'a GuardianProviderBinding>,
     pub approval_id: &'a str,
     /// Host tool invocation being approved, absent for approvals without a tool call.
     pub tool_call_id: Option<&'a str>,
@@ -54,4 +87,26 @@ pub struct ApprovalDecisionInput<'a> {
     pub full_access: bool,
     pub metrics: Option<Arc<dyn crate::ExtensionMetrics>>,
     pub synchronous_reviewer: &'a dyn SynchronousApprovalReviewer,
+}
+
+#[cfg(test)]
+mod provider_binding_tests {
+    use super::GuardianProviderBinding;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn binding_requires_same_live_owner_generation() {
+        let owner_valid = Arc::new(AtomicBool::new(true));
+        let valid = Arc::clone(&owner_valid);
+        let original = GuardianProviderBinding::new(move || valid.load(Ordering::SeqCst));
+        let clone = original.clone();
+        let switched = GuardianProviderBinding::new(|| true);
+        assert!(original.is_compatible(&clone));
+        assert!(!original.is_compatible(&switched));
+        owner_valid.store(false, Ordering::SeqCst);
+        assert!(!original.is_compatible(&clone));
+    }
 }

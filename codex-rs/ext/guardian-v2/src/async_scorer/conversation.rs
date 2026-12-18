@@ -23,6 +23,7 @@ use codex_core::CodexThread;
 use codex_core::config::Config;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionMetrics;
+use codex_extension_api::GuardianProviderBinding;
 use codex_guardian_context::ContextProfile;
 use codex_guardian_reviewer::ConversationState;
 use codex_protocol::models::ResponseItem;
@@ -53,6 +54,8 @@ pub(super) struct ConversationBackend {
     capacity: Arc<Mutex<Arc<Semaphore>>>,
     generation: Arc<()>,
     active: watch::Sender<bool>,
+    /// The sampler may only score the provider/account generation it was created for.
+    binding: Option<Arc<GuardianProviderBinding>>,
 }
 
 struct CompletedConversation {
@@ -115,6 +118,7 @@ impl ConversationBackend {
         sampler: Arc<LunaSampler>,
         revision: u64,
         metrics: Option<Arc<dyn ExtensionMetrics>>,
+        binding: Option<Arc<GuardianProviderBinding>>,
     ) -> Self {
         Self {
             revision,
@@ -124,7 +128,24 @@ impl ConversationBackend {
             capacity: Arc::new(Mutex::new(Arc::new(Semaphore::new(MAX_OUTSTANDING)))),
             generation: Arc::new(()),
             active: watch::Sender::new(/*init*/ true),
+            binding,
         }
+    }
+
+    /// Unknown, stale, or different provider/account generations must be synchronous.
+    pub(super) fn accepts_binding(&self, binding: Option<&GuardianProviderBinding>) -> bool {
+        self.is_active()
+            && self
+                .binding
+                .as_deref()
+                .zip(binding)
+                .is_some_and(|(stored, current)| stored.is_compatible(current))
+    }
+
+    /// Retire every in-flight classification when its provider ownership changes.
+    pub(super) fn invalidate_binding(&self) {
+        self.progress.retire();
+        self.active.send_replace(/*value*/ false);
     }
 
     pub(super) fn install(thread: &ExtensionData, backend: Self) {
@@ -204,6 +225,7 @@ impl ConversationBackend {
             capacity: Arc::clone(&self.capacity),
             generation: Arc::new(()),
             active: self.active.clone(),
+            binding: self.binding.clone(),
         }
     }
 

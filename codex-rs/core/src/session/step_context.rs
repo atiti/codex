@@ -63,6 +63,8 @@ pub(crate) struct StepContext {
     /// Provider and account frozen under the same activation lock as the settings.
     pub(crate) model_provider: SharedModelProvider,
     pub(crate) model_provider_id: String,
+    /// Credential owner frozen alongside the issuing provider, when available.
+    pub(crate) model_provider_owner: Option<codex_login::AuthOwner>,
     /// None until the first Plan turn. Carried into replacement context during compaction.
     pub(crate) active_collaboration_mode: Option<ModeKind>,
     /// Frozen turn preferences resolved against this step's captured model.

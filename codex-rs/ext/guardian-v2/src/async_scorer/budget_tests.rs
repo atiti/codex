@@ -52,6 +52,7 @@ async fn catalog_budget_fixture(base_url: String, window: i64) -> Result<Guardia
     test.codex
         .thread_extension_data()
         .insert(test.config.clone());
+    test_binding(test.codex.thread_extension_data());
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &test.config,
@@ -241,6 +242,7 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
                 sampling_model: "gpt-5.5",
+                guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),

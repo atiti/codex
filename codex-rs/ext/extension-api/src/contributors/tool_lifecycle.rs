@@ -163,6 +163,8 @@ impl McpToolContext {
 pub struct ToolStartInput<'a> {
     /// Model that issued this call or its enclosing code cell, preserved across yields and waits.
     pub sampling_model: &'a str,
+    /// Frozen issuing-step reviewer binding; absence disables async scoring.
+    pub guardian_provider_binding: Option<&'a crate::GuardianProviderBinding>,
     /// Final serving assessment for the unchanged action, including its code cell's value.
     /// When present, replaces asynchronous scoring; it does not grant execution permission.
     pub serving_assessment: Option<bool>,

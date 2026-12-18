@@ -71,6 +71,31 @@ impl GuardianApprovalReviewer {
         {
             return ApprovalDecision::AskUser;
         }
+        let backend = ConversationBackend::for_turn(input.thread_store, input.turn_store);
+        let binding_matches = backend
+            .as_ref()
+            .is_some_and(|backend| backend.accepts_binding(input.guardian_provider_binding));
+        if !binding_matches {
+            if let Some(backend) = backend {
+                backend.invalidate_binding();
+            }
+            input
+                .thread_store
+                .remove::<codex_extension_api::GuardianV2Enabled>();
+            // Never accept a score from a different or unknown provider/account generation.
+            // No async future is offered, so a late classifier cannot race the synchronous review.
+            return match input
+                .synchronous_reviewer
+                .review(
+                    GuardianReviewReason::AuthorizationChanged,
+                    /*async_approval*/ None,
+                )
+                .await
+            {
+                Some(decision) => ApprovalDecision::Reviewed(decision),
+                None => ApprovalDecision::AskUser,
+            };
+        }
         let model = input
             .thread_store
             .get::<codex_protocol::openai_models::ModelInfo>();

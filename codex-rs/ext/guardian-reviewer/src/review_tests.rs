@@ -228,6 +228,7 @@ async fn review_handles_async_approval_and_timeout(state: ApprovalState) {
         sampling_model: "test",
         turn_id: "turn",
         serving_assessment: None,
+        guardian_provider_binding: None,
         host: host.clone(),
         approval_id: "approval",
         tool_call_id: Some("call"),

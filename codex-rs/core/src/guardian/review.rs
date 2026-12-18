@@ -141,8 +141,11 @@ pub(super) async fn guardian_review_session_config(
     reviewer: Option<&ReviewerIdentity>,
 ) -> anyhow::Result<GuardianReviewSessionConfig> {
     let turn = context.turn();
+    if !context.model_provider_owner_is_current() {
+        anyhow::bail!("issuing provider credential owner changed before review");
+    }
     let (provider_id, provider) = reviewer.map_or_else(
-        || (turn.model_provider_id(), turn.model_provider()),
+        || (context.model_provider_id().to_owned(), Arc::clone(context.model_provider())),
         |reviewer| (reviewer.provider_id.clone(), Arc::clone(&reviewer.provider)),
     );
     let network_proxy = session.services.network_proxy.load_full();

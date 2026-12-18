@@ -71,7 +71,15 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                 model.as_deref(),
                 input.config.config_layer_stack.requirements(),
             );
-            let scoring_enabled = policy.scoring_enabled();
+            // A host that cannot bind the sampler to a verified provider/account
+            // must not prewarm or enable asynchronous scoring.
+            let binding = input
+                .thread_store
+                .get::<codex_extension_api::GuardianProviderBinding>();
+            let scoring_enabled = policy.scoring_enabled()
+                && binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.is_compatible(binding));
             let should_start_scoring = scoring_enabled
                 && background_scoring_allowed(input.config.approvals_reviewer, || {
                     has_full_access(
@@ -114,6 +122,7 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                     Arc::clone(&sampler),
                     input.config.guardian_policy_revision,
                     input.extension_metrics.clone(),
+                    binding,
                 ),
             );
             input

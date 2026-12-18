@@ -65,6 +65,7 @@ impl PendingScore {
 
 #[derive(Default)]
 struct ScoreState {
+    retired: bool,
     score: Option<SecurityRiskScore>,
     score_index: usize,
     latest_scored_tool_call: usize,
@@ -171,6 +172,9 @@ impl GuardianV2ScoreProgress {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.retired {
+            return false;
+        }
         let accepted = state
             .score
             .as_ref()
@@ -206,6 +210,18 @@ impl GuardianV2ScoreProgress {
         {
             state.score = Some(score);
         }
+        self.updates.send_replace(());
+    }
+
+    /// Permanently fence late classifier publications under the same lock as publish.
+    pub(super) fn retire(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retired = true;
+        state.score = None;
+        state.authorization = None;
         self.updates.send_replace(());
     }
 

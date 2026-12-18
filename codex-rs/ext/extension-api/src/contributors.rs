@@ -28,6 +28,7 @@ mod world_state;
 
 pub use approval_review::ApprovalDecision;
 pub use approval_review::ApprovalDecisionInput;
+pub use approval_review::GuardianProviderBinding;
 pub use approval_review::GuardianV2Enabled;
 pub use approval_review::SynchronousApprovalReviewer;
 pub use context::TurnContextContributionInput;

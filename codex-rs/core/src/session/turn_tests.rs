@@ -176,6 +176,7 @@ async fn realtime_sampling_pairs_history_with_confirmed_input() {
                 turn.model_info(),
                 codex_history::ResponseItemEnvelope::new(item),
                 InputOrigin::transcript(Some(call)),
+                /*persistence_permit*/ None,
             )
             .await
             .unwrap();

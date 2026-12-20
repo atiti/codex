@@ -161,7 +161,7 @@ pub(super) async fn acquire_persistence_lock(session: &Session) -> SemaphorePerm
 }
 
 /// Keep checkpoint ordering when a history write outlives its caller.
-pub(super) async fn acquire_owned_persistence_lock(session: &Session) -> OwnedSemaphorePermit {
+pub(crate) async fn acquire_owned_persistence_lock(session: &Session) -> OwnedSemaphorePermit {
     Arc::clone(&session.thread_settings_persistence)
         .acquire_owned()
         .await

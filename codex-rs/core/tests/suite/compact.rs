@@ -160,6 +160,21 @@ fn disabled_permission_user_turn(
     })
 }
 
+fn overflow_recovery_tool_turn(text: &str, cwd: &Path) -> TurnInputRequest {
+    let (sandbox_policy, permission_profile) =
+        turn_permission_fields(PermissionProfile::Disabled, cwd);
+    TurnInputRequest::user_input(vec![UserInput::Text {
+        text: text.to_string(),
+        text_elements: Vec::new(),
+    }])
+    .with_thread_settings(ThreadSettingsOverrides {
+        approval_policy: Some(AskForApproval::Never),
+        sandbox_policy: Some(sandbox_policy),
+        permission_profile,
+        ..Default::default()
+    })
+}
+
 fn auto_summary(summary: &str) -> String {
     summary.to_string()
 }
@@ -316,6 +331,16 @@ fn openai_model_provider(server: &MockServer) -> ModelProviderInfo {
 fn invalid_request_response(message: impl Into<String>) -> wiremock::ResponseTemplate {
     wiremock::ResponseTemplate::new(/*status*/ 400).set_body_json(json!({
         "detail": message.into(),
+    }))
+}
+
+fn litellm_context_overflow_response() -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(/*status*/ 400).set_body_json(json!({
+        "error": {
+            "code": "400",
+            "type": "invalid_request_error",
+            "message": "litellm.ContextWindowExceededError: litellm.BadRequestError: Context Window exceeded for given call. Max Input Tokens=922000, Got=922339"
+        }
     }))
 }
 
@@ -1711,6 +1736,501 @@ async fn terminal_compaction_failure_preserves_usage_and_history(
             "DISCARDED_FAILED_SUMMARY",
         ));
     }
+    Ok(())
+}
+
+#[test_case::test_case(None, Some(FINAL_REPLY); "compaction and resume")]
+#[test_case::test_case(
+    Some(json!({"hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": "OVERFLOW_COMPACT_HOOK_CONTEXT"
+    }})),
+    Some(FINAL_REPLY);
+    "compact hook adds context before continuation"
+)]
+#[test_case::test_case(
+    Some(json!({"continue": false, "stopReason": "Stop after compact"})),
+    None;
+    "compact hook stops continuation"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_context_overflow_compacts_and_resumes_turn(
+    hook_output: Option<Value>,
+    expected_reply: Option<&str>,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut replies = vec![
+        litellm_context_overflow_response(),
+        sse_response(sse(vec![
+            ev_assistant_message("summary", SUMMARY_TEXT),
+            ev_completed("summary"),
+        ])),
+    ];
+    if let Some(reply) = expected_reply {
+        replies.push(sse_response(sse(vec![
+            ev_assistant_message("answer", reply),
+            ev_completed("answer"),
+        ])));
+    }
+    let expected_request_count = replies.len();
+    mount_response_sequence(&server, replies).await;
+    let provider = non_openai_model_provider(&server);
+    let expected_hook_context = hook_output
+        .as_ref()
+        .and_then(|output| output["hookSpecificOutput"]["additionalContext"].as_str())
+        .map(str::to_string);
+    let test = test_codex()
+        .with_pre_build_hook(move |home| {
+            if let Some(output) = hook_output {
+                let script_path = home.join("overflow_compact_session_start.py");
+                let output_string = json!(output.to_string());
+                fs::write(
+                    &script_path,
+                    format!("import json, sys\nassert json.load(sys.stdin)['source'] == 'compact'\nprint({output_string})\n"),
+                )
+                .expect("write overflow compact hook script");
+                fs::write(
+                    home.join("hooks.json"),
+                    json!({"hooks": {"SessionStart": [{
+                        "matcher": "compact",
+                        "hooks": [{"type": "command", "command": python_hook_command(&script_path)}]
+                    }]}})
+                    .to_string(),
+                )
+                .expect("write overflow compact hooks.json");
+            }
+        })
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.features.disable(Feature::TokenBudget).unwrap();
+            set_test_compact_prompt(config);
+            trust_discovered_hooks(config);
+        })
+        .build(&server)
+        .await?;
+    let user_message = "Continue my original request";
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: user_message.to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let completed = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::Error(error) => panic!("recovered turn emitted an error: {error:?}"),
+        EventMsg::TurnComplete(completed) => Some(completed.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(completed.error, None);
+    assert_eq!(completed.last_agent_message.as_deref(), expected_reply);
+
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), expected_request_count);
+    let compact_input = requests[1].message_input_texts("user");
+    assert!(compact_input.iter().any(|text| text == user_message));
+    assert!(
+        compact_input
+            .iter()
+            .any(|text| text == SUMMARIZATION_PROMPT)
+    );
+    if let Some(resumed) = requests.get(2) {
+        let resumed_input = resumed.message_input_texts("user");
+        assert_eq!(
+            resumed_input
+                .iter()
+                .filter(|text| text.as_str() == user_message)
+                .count(),
+            1,
+        );
+        assert!(resumed_input.contains(&summary_with_prefix(SUMMARY_TEXT)));
+        if let Some(context) = expected_hook_context {
+            assert!(resumed.message_input_texts("developer").contains(&context));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_context_overflow_recovers_again_after_tool_execution() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const CALL_ID: &str = "execute-once";
+    const TOOL_RESULT: &str = "OVERFLOW_TOOL_RESULT";
+    let tool_summary = format!("The completed command returned {TOOL_RESULT}.");
+    let server = start_mock_server().await;
+    let request_log = mount_response_sequence(
+        &server,
+        vec![
+            litellm_context_overflow_response(),
+            sse_response(sse(vec![
+                ev_assistant_message("first-summary", FIRST_AUTO_SUMMARY),
+                ev_completed("first-summary"),
+            ])),
+            sse_response(sse(vec![
+                ev_exec_command_call(CALL_ID, &format!("echo {TOOL_RESULT}")),
+                ev_completed("tool-step"),
+            ])),
+            litellm_context_overflow_response(),
+            sse_response(sse(vec![
+                ev_assistant_message("tool-summary", &tool_summary),
+                ev_completed("tool-summary"),
+            ])),
+            sse_response(sse(vec![
+                ev_assistant_message("answer", FINAL_REPLY),
+                ev_completed("answer"),
+            ])),
+        ],
+    )
+    .await;
+    let provider = non_openai_model_provider(&server);
+    let test = test_codex()
+        .with_pre_build_hook(allow_echo_commands)
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.features.disable(Feature::TokenBudget).unwrap();
+            set_test_compact_prompt(config);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(overflow_recovery_tool_turn(
+            "Run a command and report its result",
+            test.config.cwd.as_path(),
+        ))
+        .await?;
+    let mut executed_calls = Vec::new();
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
+        match event {
+            EventMsg::ExecCommandEnd(command) => executed_calls.push(command.call_id.clone()),
+            EventMsg::Error(error) => panic!("recovered turn emitted an error: {error:?}"),
+            _ => {}
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(executed_calls, vec![CALL_ID.to_string()]);
+    assert_eq!(completed.error, None);
+    assert_eq!(completed.last_agent_message.as_deref(), Some(FINAL_REPLY));
+
+    let requests = request_log.requests();
+    assert_eq!(requests.len(), 6);
+    let rejected_tool_output = requests[3].function_call_output(CALL_ID);
+    assert!(body_contains_text(
+        &rejected_tool_output["output"].to_string(),
+        TOOL_RESULT,
+    ));
+    assert_eq!(
+        requests[4].function_call_output(CALL_ID)["output"],
+        rejected_tool_output["output"],
+    );
+    assert!(
+        requests[4]
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == SUMMARIZATION_PROMPT)
+    );
+    assert!(
+        requests[5]
+            .message_input_texts("user")
+            .contains(&summary_with_prefix(&tool_summary))
+    );
+    Ok(())
+}
+
+#[test_case::test_case(true; "second overflow in the same step")]
+#[test_case::test_case(false; "summarization disabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_context_overflow_stops_without_another_compaction(
+    summarization_enabled: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut replies = vec![litellm_context_overflow_response()];
+    if summarization_enabled {
+        replies.extend([
+            sse_response(sse(vec![
+                ev_assistant_message("summary", SUMMARY_TEXT),
+                ev_completed("summary"),
+            ])),
+            litellm_context_overflow_response(),
+        ]);
+    }
+    let expected_request_count = replies.len();
+    mount_response_sequence(&server, replies).await;
+    let provider = non_openai_model_provider(&server);
+    let test = test_codex()
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.model_provider.stream_max_retries = Some(0);
+            if summarization_enabled {
+                config.features.disable(Feature::TokenBudget).unwrap();
+            } else {
+                config.features.enable(Feature::TokenBudget).unwrap();
+            }
+            set_test_compact_prompt(config);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue despite the context limit".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let completed = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnComplete(completed) => Some(completed.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        completed.error.and_then(|error| error.codex_error_info),
+        Some(CodexErrorInfo::ContextWindowExceeded),
+    );
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), expected_request_count);
+    if summarization_enabled {
+        assert!(
+            requests[2]
+                .message_input_texts("user")
+                .contains(&summary_with_prefix(SUMMARY_TEXT))
+        );
+    }
+    Ok(())
+}
+
+#[test_case::test_case(sse(vec![ev_completed("empty-compaction")]), CodexErrorInfo::Other; "empty summary")]
+#[test_case::test_case(
+    sse_failed("compactor-overflow", "context_length_exceeded", CONTEXT_LIMIT_MESSAGE),
+    CodexErrorInfo::ContextWindowExceeded;
+    "compactor overflow"
+)]
+#[test_case::test_case(
+    sse(vec![
+        ev_assistant_message("discarded-summary", "DISCARDED_PARTIAL_SUMMARY"),
+        json!({
+            "type": "response.failed",
+            "response": {"id": "failed-compaction", "error": {
+                "code": "inference_hook_denied", "message": "Compaction blocked."
+            }}
+        }),
+    ]),
+    CodexErrorInfo::InferenceHookDenied;
+    "denied after partial summary"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_context_overflow_failed_compaction_preserves_history(
+    failed_compaction: String,
+    expected_error: CodexErrorInfo,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const CALL_ID: &str = "retained-tool";
+    const TOOL_RESULT: &str = "RETAINED_TOOL_RESULT";
+    let server = start_mock_server().await;
+    let request_log = mount_response_sequence(
+        &server,
+        vec![
+            sse_response(sse(vec![
+                ev_assistant_message("previous-answer", FIRST_REPLY),
+                ev_completed("previous-answer"),
+            ])),
+            sse_response(sse(vec![
+                ev_exec_command_call(CALL_ID, &format!("echo {TOOL_RESULT}")),
+                ev_completed("tool-step"),
+            ])),
+            litellm_context_overflow_response(),
+            sse_response(failed_compaction),
+            sse_response(sse(vec![
+                ev_assistant_message("manual-summary", SUMMARY_TEXT),
+                ev_completed("manual-summary"),
+            ])),
+        ],
+    )
+    .await;
+    let provider = non_openai_model_provider(&server);
+    let test = test_codex()
+        .with_pre_build_hook(allow_echo_commands)
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.features.disable(Feature::TokenBudget).unwrap();
+            set_test_compact_prompt(config);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("Keep the earlier prompt and answer")
+        .await?;
+    let rejected_prompt = "Continue the earlier work";
+    test.codex
+        .start_or_steer_turn(overflow_recovery_tool_turn(
+            rejected_prompt,
+            test.config.cwd.as_path(),
+        ))
+        .await?;
+    let completed = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnComplete(completed) => Some(completed.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        completed.error.and_then(|error| error.codex_error_info),
+        Some(expected_error),
+    );
+    assert_eq!(
+        responses::received_responses_requests(&server).await.len(),
+        4
+    );
+
+    test.codex.submit(Op::Compact).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let requests = request_log.requests();
+    assert_eq!(requests.len(), 5);
+    let preserved_history = requests[4].body_json().to_string();
+    assert!(body_contains_text(
+        &preserved_history,
+        "Keep the earlier prompt and answer"
+    ));
+    assert!(body_contains_text(&preserved_history, FIRST_REPLY));
+    assert!(body_contains_text(&preserved_history, rejected_prompt));
+    assert!(!body_contains_text(
+        &preserved_history,
+        "DISCARDED_PARTIAL_SUMMARY"
+    ));
+    let rejected_tool_output = requests[2].function_call_output(CALL_ID);
+    assert!(body_contains_text(
+        &rejected_tool_output["output"].to_string(),
+        TOOL_RESULT,
+    ));
+    assert_eq!(
+        requests[3].function_call_output(CALL_ID)["output"],
+        rejected_tool_output["output"],
+    );
+    assert_eq!(
+        requests[4].function_call_output(CALL_ID)["output"],
+        rejected_tool_output["output"],
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_context_overflow_rejects_summary_if_history_changes() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const CALL_ID: &str = "completed-before-compaction";
+    const TOOL_RESULT: &str = "ORIGINAL_OVERFLOW_TOOL_RESULT";
+    const LATE_INPUT: &str = "History appended while the compactor was running.";
+    const STALE_SUMMARY: &str = "Summary of the history before the appended input.";
+    let server = start_mock_server().await;
+    mount_response_sequence(
+        &server,
+        vec![
+            sse_response(sse(vec![
+                ev_exec_command_call(CALL_ID, &format!("echo {TOOL_RESULT}")),
+                ev_completed("tool-step"),
+            ])),
+            litellm_context_overflow_response(),
+        ],
+    )
+    .await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let compactions = responses::mount_response_handler(&server, {
+        let held = Arc::clone(&held);
+        move |request| {
+            if request
+                .message_input_texts("user")
+                .iter()
+                .any(|text| text == LATE_INPUT)
+            {
+                return sse_response(sse(vec![
+                    ev_assistant_message("manual-summary", SUMMARY_TEXT),
+                    ev_completed("manual-summary"),
+                ]));
+            }
+            held.notify_one();
+            let _ = gate.lock().unwrap().recv();
+            sse_response(sse(vec![
+                ev_assistant_message("stale-summary", STALE_SUMMARY),
+                ev_completed("stale-summary"),
+            ]))
+        }
+    })
+    .await;
+    let provider = non_openai_model_provider(&server);
+    let test = test_codex()
+        .with_pre_build_hook(allow_echo_commands)
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.features.disable(Feature::TokenBudget).unwrap();
+            set_test_compact_prompt(config);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(overflow_recovery_tool_turn(
+            "Run a command and report its result",
+            test.config.cwd.as_path(),
+        ))
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), held.notified()).await?;
+    test.codex
+        .inject_response_items(vec![responses::user_message_item(LATE_INPUT)])
+        .await?;
+    release.send(())?;
+    drop(release);
+
+    let completed = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnComplete(completed) => Some(completed.clone()),
+        _ => None,
+    })
+    .await;
+    let error = completed.error.expect("stale summary must fail");
+    assert!(error.message.contains("history changed during compaction"));
+    assert_eq!(compactions.requests().len(), 1);
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    assert!(
+        !history
+            .items
+            .iter()
+            .any(|item| matches!(item, RolloutItem::Compacted(_)))
+    );
+
+    test.codex.submit(Op::Compact).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let requests = compactions.requests();
+    assert_eq!(requests.len(), 2);
+    let previous_window = requests[0]
+        .header("x-codex-window-id")
+        .expect("context window ID");
+    assert_eq!(
+        requests[1].header("x-codex-window-id"),
+        Some(previous_window)
+    );
+    let original_tool_output = requests[0].function_call_output(CALL_ID);
+    assert!(body_contains_text(
+        &original_tool_output["output"].to_string(),
+        TOOL_RESULT
+    ));
+    assert_eq!(
+        requests[1].function_call_output(CALL_ID)["output"],
+        original_tool_output["output"]
+    );
+    let retained_input = requests[1].message_input_texts("user");
+    assert!(retained_input.iter().any(|text| text == LATE_INPUT));
+    assert!(!retained_input.contains(&summary_with_prefix(STALE_SUMMARY)));
     Ok(())
 }
 

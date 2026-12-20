@@ -381,6 +381,7 @@ impl Session {
         model_info: &ModelInfo,
         item: ResponseItemEnvelope,
         origin: InputOrigin,
+        persistence_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> std::io::Result<()> {
         let sealed_chunk = matches!(origin, InputOrigin::Transcript(_))
             && item
@@ -401,6 +402,7 @@ impl Session {
             images,
             sealed_chunk.then_some(RealtimeRecord::Chunk),
             Some(origin),
+            persistence_permit,
         )
         .await
         .map(|_| ())

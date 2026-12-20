@@ -125,6 +125,10 @@ fn assemble_compaction_history(
         .collect()
 }
 
+/// A rejected normal request needs a fresh summary of all its retained evidence.
+/// If that summary cannot fit, fail without silently removing tool results.
+pub(crate) struct PreserveOverflowHistory;
+
 pub(crate) async fn run_inline_auto_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
@@ -145,7 +149,7 @@ pub(crate) async fn run_inline_auto_compact_task(
 
     run_compact_task_inner(
         sess,
-        step_context,
+        Arc::clone(&step_context),
         replacement_step_context,
         client_session,
         input,
@@ -241,7 +245,7 @@ async fn run_compact_task_inner(
     }
     let result = run_compact_task_inner_impl(
         Arc::clone(&sess),
-        step_context,
+        Arc::clone(&step_context),
         replacement_step_context,
         client_session,
         input,
@@ -277,6 +281,10 @@ async fn run_compact_task_inner(
     // back to the root if the deadline permits its final answer.
     let result = sess.finish_compaction(&turn_context, phase, result.map(|_| true));
     if let Err(err) = &result
+        && step_context
+            .extension_data
+            .get::<PreserveOverflowHistory>()
+            .is_none()
         && !matches!(phase, CompactionPhase::PostTurn)
         && !matches!(err.details(), CodexErrorDetails::Interrupted)
         && !crate::tasks::ends_turn_as_interrupted(err)
@@ -314,6 +322,10 @@ async fn run_compact_task_inner_impl(
         ResolvedUserInput::into_message(&input, LocalImagePreparation::Process);
 
     let mut history = sess.clone_history().await;
+    let overflow_snapshot = step_context
+        .extension_data
+        .get::<PreserveOverflowHistory>()
+        .map(|_| history.clone());
     let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
     let model_info = &step_context.settings.model_info;
 
@@ -345,7 +357,7 @@ async fn run_compact_task_inner_impl(
                 sess.services.image_store.as_ref(),
             )
             .await;
-        if budget_audio {
+        if budget_audio && overflow_snapshot.is_none() {
             crate::compact_audio::trim_request(&mut turn_input, &history.file_audio_durations);
         }
         let (mut turn_input, mut metadata): (Vec<_>, Vec<_>) = turn_input
@@ -391,6 +403,7 @@ async fn run_compact_task_inner_impl(
             )
             .await;
             if budget_audio
+                && overflow_snapshot.is_none()
                 && let Err(error) = &result
                 && crate::compact_audio::retry_compaction(
                     error.details(),
@@ -450,6 +463,13 @@ async fn run_compact_task_inner_impl(
                 return Err(e);
             }
             Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
+                if step_context
+                    .extension_data
+                    .get::<PreserveOverflowHistory>()
+                    .is_some()
+                {
+                    return Err(e);
+                }
                 if turn_input_len > 1 {
                     // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
                     error!(
@@ -478,13 +498,16 @@ async fn run_compact_task_inner_impl(
     };
 
     let history_snapshot = sess.clone_history().await;
-    let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
+    let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn)
+        || step_context
+            .extension_data
+            .get::<PreserveOverflowHistory>()
+            .is_some()
+    {
         get_last_assistant_message_from_turn(compaction_response.output.iter())
             .filter(|summary| !summary.trim().is_empty())
             .ok_or_else(|| {
-                CodexErr::Stream(
-                    "Post-turn compaction completed without an assistant summary".to_string(),
-                )
+                CodexErr::Stream("Compaction completed without an assistant summary".to_string())
             })?
     } else {
         get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
@@ -534,7 +557,13 @@ async fn run_compact_task_inner_impl(
             crate::compact_pending_input::insert_summary(new_history, summary, pending_sequence);
     }
     let rendered = world_state.render_full_with_host_roster().await;
-    let (window_number, window_ids) = sess.advance_auto_compact_window().await;
+    let (window_number, window_ids) = if overflow_snapshot.is_some() {
+        // Overflow installation assigns the new window only after its atomic check.
+        let (_, number, id) = sess.current_window().await;
+        (number, AutoCompactWindowIds::new_initial(id))
+    } else {
+        sess.advance_auto_compact_window().await
+    };
     let (updates, world_state_baseline) = sess
         .assemble_initial_context(&replacement_step_context, rendered)
         .await;
@@ -551,26 +580,37 @@ async fn run_compact_task_inner_impl(
         sess.emit_turn_item_started(&turn_context, &compaction_item)
             .await;
     }
-    sess.replace_compacted_history(
-        new_history,
-        replacement_step_context.to_turn_context_item(),
-        world_state_baseline,
-        /*rejected_audio_file_ids*/ Default::default(),
-        crate::session::CompactedHistoryInstallation::Complete(
-            CompactedHistoryMetadata {
-                input_goal_ids,
-                message: summary_text,
-                window_number,
-                window_ids,
-                compaction_response_id: Some(compaction_response.response_id),
-                compaction_model_hash: model_info.comp_hash.clone(),
-                reviewer_compaction_hash: None,
-                model_provider_id: step_context.model_provider_id.clone(),
-            },
-            None,
-        ),
-    )
-    .await;
+    let metadata = CompactedHistoryMetadata {
+        input_goal_ids,
+        message: summary_text,
+        window_number,
+        window_ids,
+        compaction_response_id: Some(compaction_response.response_id),
+        compaction_model_hash: model_info.comp_hash.clone(),
+        reviewer_compaction_hash: None,
+        model_provider_id: step_context.model_provider_id.clone(),
+    };
+    let installation = match &overflow_snapshot {
+        Some(snapshot) => {
+            crate::session::CompactedHistoryInstallation::Overflow { snapshot, metadata }
+        }
+        None => crate::session::CompactedHistoryInstallation::Complete(metadata, None),
+    };
+    let installed = sess
+        .replace_compacted_history(
+            new_history,
+            replacement_step_context.to_turn_context_item(),
+            world_state_baseline,
+            /*rejected_audio_file_ids*/ Default::default(),
+            installation,
+        )
+        .await;
+    if !installed {
+        return Err(CodexErr::Stream(
+            "Context overflow recovery declined because history changed during compaction"
+                .to_string(),
+        ));
+    }
     sess.recompute_token_usage(&replacement_step_context).await;
 
     sess.emit_turn_item_completed(&turn_context, compaction_item)
@@ -1032,7 +1072,12 @@ async fn drain_to_completed(
                 usage_metadata,
                 ..
             }) => {
-                if !matches!(phase, CompactionPhase::PostTurn) {
+                if !matches!(phase, CompactionPhase::PostTurn)
+                    && step_context
+                        .extension_data
+                        .get::<PreserveOverflowHistory>()
+                        .is_none()
+                {
                     for item in std::mem::take(&mut output) {
                         sess.record_annotated_conversation_items(
                             turn_context,

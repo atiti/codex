@@ -179,6 +179,15 @@ pub(crate) fn parse_terminal_provider_error(
         ("context_length_exceeded", None | Some(StatusCode::BAD_REQUEST)) => {
             Some(ApiError::ContextWindowExceeded)
         }
+        ("400", None | Some(StatusCode::BAD_REQUEST))
+            if error.get("type").and_then(Value::as_str) == Some("invalid_request_error")
+                && message.is_some_and(|message| {
+                    message.starts_with("litellm.ContextWindowExceededError:")
+                        && message.contains("Context Window exceeded for given call.")
+                }) =>
+        {
+            Some(ApiError::ContextWindowExceeded)
+        }
         // A non-streaming 400 already follows the ordinary invalid-request path.
         ("invalid_access_program" | "unsupported_access_program", None) => {
             Some(ApiError::InvalidRequest {
@@ -249,5 +258,42 @@ pub(crate) fn parse_terminal_provider_error(
 impl From<crate::AuthError> for ApiError {
     fn from(error: crate::AuthError) -> Self {
         Self::Transport(error.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recognizes_litellm_context_overflow_without_retaining_provider_message() {
+        let error = json!({
+            "code": "400",
+            "type": "invalid_request_error",
+            "message": "litellm.ContextWindowExceededError: litellm.BadRequestError: Context Window exceeded for given call. Max Input Tokens=922000, Got=922339"
+        });
+        for status in [None, Some(StatusCode::BAD_REQUEST)] {
+            assert!(matches!(
+                parse_terminal_provider_error(Some(&error), status),
+                Some(ApiError::ContextWindowExceeded)
+            ));
+        }
+        assert!(parse_terminal_provider_error(Some(&error), Some(StatusCode::FORBIDDEN)).is_none());
+    }
+
+    #[test]
+    fn does_not_classify_unrelated_gateway_errors_as_context_overflow() {
+        for error in [
+            json!({"code":"400", "type":"invalid_request_error", "message":"Context Window exceeded for given call."}),
+            json!({"code":"400", "type":"invalid_request_error", "message":"litellm.BadRequestError: Context Window exceeded for given call."}),
+            json!({"code":"400", "type":"invalid_request_error", "message":"litellm.ContextWindowExceededError: invalid configuration"}),
+            json!({"code":"400", "type":"server_error", "message":"litellm.ContextWindowExceededError: Context Window exceeded for given call."}),
+        ] {
+            assert!(
+                parse_terminal_provider_error(Some(&error), Some(StatusCode::BAD_REQUEST))
+                    .is_none()
+            );
+        }
     }
 }

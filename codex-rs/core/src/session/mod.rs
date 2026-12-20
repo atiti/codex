@@ -306,7 +306,7 @@ pub(crate) mod startup_prewarm;
 mod step_activation;
 pub(crate) mod step_context;
 pub(crate) mod step_settings;
-mod thread_settings;
+pub(crate) mod thread_settings;
 pub(crate) mod time_reminder;
 mod token_budget;
 pub(crate) mod turn;
@@ -535,6 +535,11 @@ pub(crate) struct CompactionPrefix {
 }
 
 pub(crate) enum CompactedHistoryInstallation<'a> {
+    /// Reactive recovery installs only if the compactor's exact input is current.
+    Overflow {
+        snapshot: &'a ContextManager,
+        metadata: CompactedHistoryMetadata,
+    },
     /// Install a local audio-only checkpoint if this exact history is still current.
     AudioBudget {
         snapshot: &'a ContextManager,
@@ -4380,6 +4385,7 @@ impl Session {
             image_preparations,
             /*realtime*/ None,
             /*origin*/ None,
+            /*persistence_permit*/ None,
         )
         .await
         .unwrap_or_default()
@@ -4397,6 +4403,7 @@ impl Session {
         image_preparations: Vec<ImagePreparationMetadata>,
         realtime: Option<RealtimeRecord<'_>>,
         origin: Option<InputOrigin>,
+        persistence_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
         // Preserve any existing tool-specific override.
@@ -4424,10 +4431,17 @@ impl Session {
             .any(|envelope| crate::context_manager::is_user_turn_boundary(&envelope.item));
         // Prepare settings before publishing review evidence so there is no await
         // between recording the revision and handing the append to the session.
-        let prepare_before_recording = realtime.is_some() || self.preserve_review_writes;
-        let mut early_guard = if prepare_before_recording
-            && has_user_turn_boundary
-            && self.reference_context_item().await.is_none()
+        let prepare_before_recording =
+            persistence_permit.is_some() || realtime.is_some() || self.preserve_review_writes;
+        // Realtime admission persists under the history lock. Order it with
+        // checkpoint installation through its append, so replay cannot lose a
+        // chunk written after the live swap but before the checkpoint record.
+        let mut early_guard = if persistence_permit.is_some() {
+            persistence_permit
+        } else if realtime.is_some()
+            || (prepare_before_recording
+                && has_user_turn_boundary
+                && self.reference_context_item().await.is_none())
         {
             Some(thread_settings::acquire_owned_persistence_lock(self).await)
         } else {
@@ -4554,7 +4568,8 @@ impl Session {
         if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
             self.finish_realtime_handoff(prepared, &items[0]).await;
         } else if !matches!(&realtime, Some(RealtimeRecord::Chunk)) {
-            let settings_guard = if !prepare_before_recording
+            let settings_guard = if early_guard.is_none()
+                && !prepare_before_recording
                 && has_user_turn_boundary
                 && self.reference_context_item().await.is_none()
             {
@@ -5303,6 +5318,9 @@ impl Session {
     ) -> bool {
         let installation = installation.into();
         let (compaction_model_hash, trace) = match &installation {
+            CompactedHistoryInstallation::Overflow { metadata, .. } => {
+                (Some(&metadata.compaction_model_hash), None)
+            }
             CompactedHistoryInstallation::Complete(metadata, trace) => {
                 (Some(&metadata.compaction_model_hash), *trace)
             }
@@ -5313,6 +5331,9 @@ impl Session {
             CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
         let provider_id = match &installation {
+            CompactedHistoryInstallation::Overflow { metadata, .. } => {
+                metadata.model_provider_id.clone()
+            }
             CompactedHistoryInstallation::Complete(metadata, _) => {
                 metadata.model_provider_id.clone()
             }
@@ -5354,6 +5375,27 @@ impl Session {
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
+                CompactedHistoryInstallation::Overflow {
+                    snapshot,
+                    mut metadata,
+                } => {
+                    if !state.history.same_audio_input(snapshot) {
+                        return false;
+                    }
+                    let (window_number, window_ids) = state.advance_auto_compact_window();
+                    metadata.window_number = window_number;
+                    metadata.window_ids = window_ids;
+                    let mut world_state_baseline = world_state_baseline;
+                    if let Some(previous) = state.history.world_state_baseline() {
+                        world_state_baseline.retain_input_context(previous);
+                    }
+                    CompactedHistoryReplacement {
+                        items,
+                        world_state_baseline,
+                        metadata,
+                        started_item: None,
+                    }
+                }
                 CompactedHistoryInstallation::AudioBudget {
                     snapshot,
                     turn_context,
@@ -6614,6 +6656,7 @@ impl Session {
                 realtime.as_ref().map(RealtimeRecord::Handoff),
                 (!input.is_empty())
                     .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
+                /*persistence_permit*/ None,
             )
             .await
         }

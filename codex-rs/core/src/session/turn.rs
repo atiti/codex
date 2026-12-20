@@ -642,6 +642,7 @@ pub(crate) async fn run_turn(
     let mut next_step_context = Some(first_step_context);
     let mut guardian_budget_compacted = false;
     let mut image_budget_compacted = false;
+    let mut context_overflow_compacted = false;
     let mut unfinished_plan_id = None;
     loop {
         // Note that pending_input would be something like a message the user
@@ -830,6 +831,7 @@ pub(crate) async fn run_turn(
             Ok(Some((sampling_request_output, notify_messages, next))) => {
                 guardian_budget_compacted = false;
                 image_budget_compacted = false;
+                context_overflow_compacted = false;
 
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
@@ -1197,6 +1199,44 @@ pub(crate) async fn run_turn(
                     /*candidate*/ None,
                 )
                 .await?;
+                can_drain_pending_input = false;
+                continue;
+            }
+            Err(err)
+                if auto_summarization_enabled
+                    && matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
+                    && !context_overflow_compacted
+                    && !crate::guardian::is_basic_session_source(&turn_context.session_source) =>
+            {
+                // Recover inside the same turn so completed tool results and pending
+                // input remain owned by this step. Never replay the user's turn.
+                // Reset only after successful sampling; ineffective compaction must
+                // not cause an unbounded sequence of rejected requests.
+                context_overflow_compacted = true;
+                step_context
+                    .extension_data
+                    .insert(crate::compact::PreserveOverflowHistory);
+                let compacted = run_auto_compact(
+                    &sess,
+                    Arc::clone(&step_context),
+                    Arc::clone(&step_context),
+                    &mut client_session,
+                    CompactionReason::ContextLimit,
+                    CompactionPhase::MidTurn,
+                    /*candidate*/ None,
+                )
+                .await;
+                step_context
+                    .extension_data
+                    .remove::<crate::compact::PreserveOverflowHistory>();
+                let installed = compacted?;
+                if !installed {
+                    return Err(err);
+                }
+                if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await
+                {
+                    return Ok(None);
+                }
                 can_drain_pending_input = false;
                 continue;
             }
@@ -2395,7 +2435,11 @@ async fn run_auto_compact(
         return Ok(true);
     }
 
-    match if client_session.requires_portable_compaction()
+    match if step_context
+        .extension_data
+        .get::<crate::compact::PreserveOverflowHistory>()
+        .is_some()
+        || client_session.requires_portable_compaction()
         || crate::client_provider_history::auto_compaction_is_portable(
             turn_context.config.compact_prompt.as_deref(),
             sess.clone_history().await.annotated_items(),

@@ -94,6 +94,8 @@ mod caller_sideband;
 mod existing_call;
 mod sideband;
 mod transcript_tail;
+#[cfg(test)]
+pub(crate) use transcript_tail::record as record_transcript_tail_for_test;
 
 use self::bem::ChannelParser as BemChannelParser;
 use self::bem::message_phase as bem_message_phase;

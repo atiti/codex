@@ -2,7 +2,126 @@
 #![cfg(test)]
 
 use super::*;
+use codex_history::RealtimeSessionInputMetadata;
+use codex_protocol::protocol::ThreadHistoryMode;
 use pretty_assertions::assert_eq;
+
+#[test_case::test_case(ThreadHistoryMode::Legacy, None; "legacy transcript")]
+#[test_case::test_case(
+    ThreadHistoryMode::Paginated,
+    Some(RealtimeSessionInputMetadata {
+        event_id: "transcript-receipt".into(),
+        realtime_session_id: "call".into(),
+        observed_at_ms: 100,
+        source_event_ids: vec!["source-transcript".into()],
+    });
+    "sealed transcript"
+)]
+#[tokio::test]
+async fn audio_checkpoint_orders_transcript_tail_for_cold_replay(
+    history_mode: ThreadHistoryMode,
+    metadata: Option<RealtimeSessionInputMetadata>,
+) -> anyhow::Result<()> {
+    const TRANSCRIPT: &str = "remember the transcript after the checkpoint";
+    let (mut session, mut turn) = make_session_and_context().await;
+    session
+        .state
+        .lock()
+        .await
+        .session_configuration
+        .history_mode = history_mode;
+    turn.history_mode = history_mode;
+    let path = attach_thread_persistence(&mut session).await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let snapshot = session.clone_history().await;
+    let permit = crate::session::thread_settings::acquire_persistence_lock(&session).await;
+    let mut checkpoint = Box::pin(crate::compact_audio::install_checkpoint(
+        &session,
+        &step,
+        &snapshot,
+        vec![user_message("kept").into()],
+    ));
+    let mut transcript = Box::pin(
+        crate::realtime_conversation::record_transcript_tail_for_test(
+            &session,
+            TRANSCRIPT.into(),
+            metadata.clone(),
+            /*media_call_id*/ None,
+        ),
+    );
+    assert!(futures::poll!(&mut checkpoint).is_pending());
+    assert!(futures::poll!(&mut transcript).is_pending());
+    assert!(
+        session.active_turn.try_lock().is_ok(),
+        "transcript must wait for the checkpoint without locking the active turn"
+    );
+    drop(permit);
+    let (installed, saved) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(checkpoint, transcript)
+    })
+    .await?;
+    assert!(installed);
+    saved?;
+
+    let live = session.clone_history().await;
+    let rollout = read_review_history(&session, &path).await;
+    let restored = session
+        .reconstruct_history_from_rollout(&step.turn, rollout.get_rollout_items())
+        .await;
+    let [kept, transcript] = live.annotated_items() else {
+        panic!("expected one retained item followed by one transcript");
+    };
+    assert!(serde_json::to_string(&kept.item)?.contains("kept"));
+    assert!(serde_json::to_string(&transcript.item)?.contains(TRANSCRIPT));
+    assert_eq!(
+        restored
+            .history
+            .iter()
+            .map(|entry| &entry.item)
+            .collect::<Vec<_>>(),
+        live.raw_items().collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        restored.history[1]
+            .metadata
+            .as_ref()
+            .and_then(|entry| entry.realtime_session_input.as_deref()),
+        metadata.as_ref(),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_transcript_tail_records_before_any_reference_context() -> anyhow::Result<()> {
+    let (mut session, _) = make_session_and_context().await;
+    let path = attach_thread_persistence(&mut session).await;
+    assert!(session.reference_context_item().await.is_none());
+    let transcript = "legacy transcript in a fresh thread";
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::realtime_conversation::record_transcript_tail_for_test(
+            &session,
+            transcript.into(),
+            /*metadata*/ None,
+            /*media_call_id*/ None,
+        ),
+    )
+    .await??;
+    let rollout = read_review_history(&session, &path).await;
+    let saved = rollout
+        .get_rollout_items()
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::ResponseItem(envelope) => Some(&envelope.item),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let live = session.clone_history().await;
+    assert_eq!(saved, live.raw_items().collect::<Vec<_>>());
+    assert_eq!(saved.len(), 1);
+    assert!(serde_json::to_string(saved[0])?.contains(transcript));
+    Ok(())
+}
 
 #[tokio::test]
 async fn audio_checkpoint_orders_realtime_carryover_for_cold_replay() -> anyhow::Result<()> {
@@ -20,7 +139,7 @@ async fn audio_checkpoint_orders_realtime_carryover_for_cold_replay() -> anyhow:
         .lock()
         .await
         .session_configuration
-        .history_mode = codex_protocol::protocol::ThreadHistoryMode::Paginated;
+        .history_mode = ThreadHistoryMode::Paginated;
     let path = attach_thread_persistence(&mut session).await;
     let mut history = RealtimeHistoryState::default();
     history.frame_enrollment = Some(true);

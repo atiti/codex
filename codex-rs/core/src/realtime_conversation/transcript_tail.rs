@@ -21,12 +21,16 @@ use std::sync::Arc;
     clippy::await_holding_invalid_type,
     reason = "record history before the owning task can finish or a new task can start"
 )]
-pub(super) async fn record(
+pub(crate) async fn record(
     session: &Session,
     text: String,
     metadata: Option<RealtimeSessionInputMetadata>,
     media_call_id: Option<&str>,
 ) -> std::io::Result<()> {
+    // Checkpoints and settings use permit -> active turn -> history order.
+    // Keep this permit through persistence for both legacy and sealed chunks.
+    let persistence_permit =
+        crate::session::thread_settings::acquire_owned_persistence_lock(session).await;
     let mut recording_context = session.new_inject_items_context().await;
     Arc::get_mut(&mut recording_context)
         .ok_or_else(|| std::io::Error::other("realtime transcript context is shared"))?
@@ -72,6 +76,7 @@ pub(super) async fn record(
             turn.model_info(),
             envelope,
             InputOrigin::transcript(media_call_id),
+            Some(persistence_permit),
         )
         .await?;
 

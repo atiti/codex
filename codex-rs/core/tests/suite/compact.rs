@@ -1775,6 +1775,7 @@ async fn litellm_context_overflow_compacts_and_resumes_turn(
         ])));
     }
     let expected_request_count = replies.len();
+    let has_hook = hook_output.is_some();
     mount_response_sequence(&server, replies).await;
     let provider = non_openai_model_provider(&server);
     let expected_hook_context = hook_output
@@ -1806,7 +1807,9 @@ async fn litellm_context_overflow_compacts_and_resumes_turn(
             config.model_provider = provider;
             config.features.disable(Feature::TokenBudget).unwrap();
             set_test_compact_prompt(config);
-            trust_discovered_hooks(config);
+            if has_hook {
+                trust_discovered_hooks(config);
+            }
         })
         .build(&server)
         .await?;
@@ -2129,39 +2132,29 @@ async fn litellm_context_overflow_rejects_summary_if_history_changes() -> Result
     const LATE_INPUT: &str = "History appended while the compactor was running.";
     const STALE_SUMMARY: &str = "Summary of the history before the appended input.";
     let server = start_mock_server().await;
-    mount_response_sequence(
-        &server,
-        vec![
-            sse_response(sse(vec![
+    let request_index = std::sync::atomic::AtomicUsize::new(0);
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let request_log = responses::mount_response_handler(&server, move |_| {
+        match request_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => sse_response(sse(vec![
                 ev_exec_command_call(CALL_ID, &format!("echo {TOOL_RESULT}")),
                 ev_completed("tool-step"),
             ])),
-            litellm_context_overflow_response(),
-        ],
-    )
-    .await;
-    let held = Arc::new(tokio::sync::Notify::new());
-    let (release, gate) = std::sync::mpsc::channel();
-    let gate = std::sync::Mutex::new(gate);
-    let compactions = responses::mount_response_handler(&server, {
-        let held = Arc::clone(&held);
-        move |request| {
-            if request
-                .message_input_texts("user")
-                .iter()
-                .any(|text| text == LATE_INPUT)
-            {
-                return sse_response(sse(vec![
-                    ev_assistant_message("manual-summary", SUMMARY_TEXT),
-                    ev_completed("manual-summary"),
-                ]));
+            1 => litellm_context_overflow_response(),
+            2 => {
+                // Dropping the sender also releases the mock if an assertion fails.
+                let _ = gate.lock().unwrap().recv();
+                sse_response(sse(vec![
+                    ev_assistant_message("stale-summary", STALE_SUMMARY),
+                    ev_completed("stale-summary"),
+                ]))
             }
-            held.notify_one();
-            let _ = gate.lock().unwrap().recv();
-            sse_response(sse(vec![
-                ev_assistant_message("stale-summary", STALE_SUMMARY),
-                ev_completed("stale-summary"),
-            ]))
+            3 => sse_response(sse(vec![
+                ev_assistant_message("manual-summary", SUMMARY_TEXT),
+                ev_completed("manual-summary"),
+            ])),
+            _ => panic!("unexpected model request"),
         }
     })
     .await;
@@ -2181,10 +2174,30 @@ async fn litellm_context_overflow_rejects_summary_if_history_changes() -> Result
             test.config.cwd.as_path(),
         ))
         .await?;
-    tokio::time::timeout(std::time::Duration::from_secs(15), held.notified()).await?;
+    let held = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        request_log.wait_for_request(/*index*/ 2),
+    )
+    .await?;
+    let held_input = held.body_json().to_string();
+    assert!(body_contains_text(&held_input, SUMMARIZATION_PROMPT));
+    assert!(!body_contains_text(&held_input, LATE_INPUT));
+    // A client message injection during an active turn queues the message.
+    // A user goal update appends to live history before returning.
     test.codex
-        .inject_response_items(vec![responses::user_message_item(LATE_INPUT)])
+        .record_user_goal_update(codex_core::context::UserGoalUpdate::Set {
+            objective: Some(LATE_INPUT.into()),
+            status: None,
+        })
         .await?;
+    let after_append = test.codex.conversation_history_snapshot().await;
+    assert!(after_append.items().any(|item| matches!(
+        item,
+        ResponseItem::Message { role, content, .. } if role == "user" && content.iter().any(|part| matches!(
+            part,
+            codex_protocol::models::ContentItem::InputText { text } if text.contains(LATE_INPUT)
+        ))
+    )));
     release.send(())?;
     drop(release);
 
@@ -2195,7 +2208,7 @@ async fn litellm_context_overflow_rejects_summary_if_history_changes() -> Result
     .await;
     let error = completed.error.expect("stale summary must fail");
     assert!(error.message.contains("history changed during compaction"));
-    assert_eq!(compactions.requests().len(), 1);
+    assert_eq!(request_log.requests().len(), 3);
     test.codex.flush_rollout().await?;
     let history = test.codex.load_history(/*include_archived*/ false).await?;
     assert!(
@@ -2210,26 +2223,26 @@ async fn litellm_context_overflow_rejects_summary_if_history_changes() -> Result
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
-    let requests = compactions.requests();
-    assert_eq!(requests.len(), 2);
-    let previous_window = requests[0]
+    let requests = request_log.requests();
+    assert_eq!(requests.len(), 4);
+    let previous_window = requests[2]
         .header("x-codex-window-id")
         .expect("context window ID");
     assert_eq!(
-        requests[1].header("x-codex-window-id"),
+        requests[3].header("x-codex-window-id"),
         Some(previous_window)
     );
-    let original_tool_output = requests[0].function_call_output(CALL_ID);
+    let original_tool_output = requests[2].function_call_output(CALL_ID);
     assert!(body_contains_text(
         &original_tool_output["output"].to_string(),
         TOOL_RESULT
     ));
     assert_eq!(
-        requests[1].function_call_output(CALL_ID)["output"],
+        requests[3].function_call_output(CALL_ID)["output"],
         original_tool_output["output"]
     );
-    let retained_input = requests[1].message_input_texts("user");
-    assert!(retained_input.iter().any(|text| text == LATE_INPUT));
+    let retained_input = requests[3].message_input_texts("user");
+    assert!(retained_input.iter().any(|text| text.contains(LATE_INPUT)));
     assert!(!retained_input.contains(&summary_with_prefix(STALE_SUMMARY)));
     Ok(())
 }

@@ -322,8 +322,8 @@ async fn confirmed_root_delivery_invalidates_root_and_worker_cached_approvals() 
         );
     }
     // Missing retained root instructions must not permanently veto a matching LOW score.
+    // The worker ran its only turn and was awaited above.
     ThreadIdle::wait(&test.codex).await;
-    ThreadIdle::wait(&worker).await;
     test.codex
         .inject_response_items(
             (0..20)

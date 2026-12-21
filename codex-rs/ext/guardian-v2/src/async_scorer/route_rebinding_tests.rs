@@ -621,12 +621,20 @@ async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Resu
     let sampler = LunaSampler::with_expected_owner(sampler_config, route.reviewer_owner().cloned());
 
     let assert_no_transcript = || async {
-        // A hosted reviewer can fetch its model catalog independently of a
-        // review. No classification or other request body may reach it.
+        // A hosted reviewer can fetch its model catalog and prewarm a
+        // websocket independently of a review. The mock never upgrades, so no
+        // frame follows a handshake. No transcript may reach it.
         for request in reviewer.received_requests().await.unwrap() {
             assert_eq!(request.method, http::Method::GET);
-            assert!(request.url.path().ends_with("/models"));
+            let path = request.url.path();
+            let websocket_handshake = path == "/v1/responses"
+                && request
+                    .headers
+                    .get("upgrade")
+                    .is_some_and(|value| value == "websocket");
+            assert!(path.ends_with("/models") || websocket_handshake);
             assert!(request.body.is_empty());
+            assert!(!format!("{:?}", request.headers).contains("Keep the transcript private."));
         }
     };
     let blocked = async {

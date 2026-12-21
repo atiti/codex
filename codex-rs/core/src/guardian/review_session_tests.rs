@@ -289,7 +289,9 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
                 codex_login::AuthCredentialsStoreMode::File,
                 codex_login::AuthKeyringBackendKind::default(),
             )?;
-            assert!(manager.reload().await);
+            // `reload` compares API keys by auth mode only, so its return value
+            // cannot show an account change. The captured owner does.
+            manager.reload().await;
             assert!(!producing_owner.is_current());
             params.parent_context = GuardianReviewContext::from(Arc::clone(&turn));
             params.reviewer_owner = params.parent_context.model_provider_owner.clone();

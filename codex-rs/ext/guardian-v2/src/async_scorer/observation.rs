@@ -519,7 +519,6 @@ impl GuardianV2Extension {
                 .get::<super::decisions::DecisionsSampler>(),
             guardian_config,
             score_progress,
-            hosted_classifier_model: guardian_classifier_model.map(|model| model.model),
             parent_model,
             metrics,
             analytics,

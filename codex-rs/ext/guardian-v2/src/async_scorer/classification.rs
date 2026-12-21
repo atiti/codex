@@ -64,7 +64,6 @@ pub(super) struct Classification {
     pub(super) guardian_config: GuardianV2Config,
     pub(super) score_progress: Arc<GuardianV2ScoreProgress>,
     pub(super) parent_model: Option<Arc<ModelInfo>>,
-    pub(super) hosted_classifier_model: Option<Arc<ModelInfo>>,
     pub(super) metrics: Option<Arc<dyn ExtensionMetrics>>,
     pub(super) analytics: Option<Arc<AnalyticsEventsClient>>,
     pub(super) sampled_at: SystemTime,
@@ -120,7 +119,6 @@ impl Classification {
             guardian_config,
             score_progress,
             parent_model,
-            hosted_classifier_model,
             metrics,
             analytics,
             sampled_at,
@@ -329,14 +327,24 @@ impl Classification {
         let mut classification_finished_at = None;
         let mut classifier_turn_id = None;
         let result: Result<ClassificationOutcome, String> = async {
-            let policy_model = if let Some(model) = hosted_classifier_model {
-                Some(model)
-            } else if config.guardian_policy_config.is_none()
-                && let Some(parent_model) = parent_model.as_ref()
-            {
-                Some(codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model)).await.map_err(|error| error.to_string())?)
+            // The classifier's model settings are resolved separately. The
+            // hosted approval policy belongs to the configured reviewer.
+            let hosted = config.guardian_model_provider.is_some();
+            let use_catalog_policy = if hosted {
+                config.config_layer_stack.requirements_toml().guardian_policy_config.is_none()
             } else {
-                None
+                config.guardian_policy_config.is_none()
+            };
+            let policy_model = match parent_model.as_ref() {
+                Some(parent_model) if use_catalog_policy => Some(
+                    codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model))
+                        .await
+                        .map_err(|error| error.to_string())?,
+                ),
+                None if hosted && use_catalog_policy => {
+                    return Err("Guardian cannot resolve the hosted reviewer's policy without parent model metadata".to_owned());
+                }
+                _ => None,
             };
             let model_messages = policy_model
                 .as_deref()

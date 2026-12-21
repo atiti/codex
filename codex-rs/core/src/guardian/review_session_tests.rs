@@ -9,7 +9,9 @@ use codex_guardian_reviewer::GuardianReviewResponse;
 use codex_guardian_reviewer::ReviewerRequest;
 use codex_guardian_reviewer::guardian_output_contract_prompt;
 use codex_history::CodexHarnessMetadata;
+use codex_history::InitialHistory;
 use codex_history::ResponseItemEnvelope;
+use codex_history::ResumedHistory;
 use codex_models_manager::model_info::model_info_from_slug;
 use codex_prompts::GuardianPolicyInstructions;
 use codex_prompts::ResolvedModelMessages;
@@ -226,6 +228,7 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
         params.reviewer_owner = Some(owner.clone());
     }
     params.parent_session = parent;
+    let mut resumed_thread = None;
     match route {
         CheckpointReviewRoute::Unchanged
         | CheckpointReviewRoute::StaticUnchanged
@@ -253,16 +256,66 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
             params.parent_history.replace_annotated(history);
         }
         CheckpointReviewRoute::RecompactedUnattributed => {
-            // Replay restores the opaque model window, but not the process-local proof.
-            let items = params.parent_history.raw_items().cloned().collect();
-            params.parent_session.replace_history(items, None).await;
-            assert!(
-                params
-                    .parent_session
-                    .clone_history()
-                    .await
-                    .compaction_checkpoint_account
-                    .is_none()
+            let parent = &params.parent_session;
+            let history = serde_json::from_slice::<Vec<RolloutItem>>(&serde_json::to_vec(
+                &parent.guardian_fork_history().await,
+            )?)?;
+            let mut config = turn.config.as_ref().clone();
+            config.ephemeral = true;
+            let manager = crate::ThreadManager::new(
+                &config,
+                crate::build_startup_models(
+                    &config,
+                    Arc::clone(&parent.services.auth_manager),
+                    parent.installation_id.clone(),
+                    crate::test_support::fixed_model_catalog(Arc::clone(
+                        &parent.services.models_manager,
+                    )),
+                ),
+                crate::CodexAppsToolsCache::default(),
+                codex_protocol::protocol::SessionSource::Exec,
+                parent.services.turn_environments.environment_manager(),
+                codex_extension_api::empty_extension_registry(),
+                Arc::new(codex_home::CodexHomeUserInstructionsProvider::new(
+                    config.codex_home.clone(),
+                )),
+                /*analytics_events_client*/ None,
+                crate::passthrough_image_store(),
+                Arc::clone(&parent.services.thread_store),
+                /*agent_graph_store*/ None,
+                /*attestation_provider*/ None,
+                /*external_time_provider*/ None,
+            );
+            let mut options = crate::StartThreadOptions::new(config);
+            options.initial_history = InitialHistory::Resumed(ResumedHistory {
+                history_revision: None,
+                conversation_id: parent.thread_id,
+                history: Arc::new(history),
+                rollout_path: None,
+            });
+            let thread = manager.start_thread(options).await?.thread;
+            let resumed = &thread.session;
+            let replayed = resumed.clone_history().await;
+            assert!(replayed.compaction_checkpoint_account.is_none());
+            assert_eq!(
+                replayed.annotated_items().iter().find_map(|envelope| {
+                    if matches!(envelope.item, ResponseItem::Compaction { .. }) {
+                        envelope.metadata.as_ref()?.model_provider_id.as_deref()
+                    } else {
+                        None
+                    }
+                }),
+                Some(step.model_provider_id.as_str()),
+                "replay must preserve the compaction provider attribution"
+            );
+            let resumed_turn = resumed.new_default_turn().await;
+            let resumed_step = resumed
+                .capture_step_context(Arc::clone(&resumed_turn), &CancellationToken::new())
+                .await?;
+            params.parent_context = GuardianReviewContext::from(resumed_turn);
+            assert_eq!(
+                params.parent_context.model_provider_owner, params.reviewer_owner,
+                "replay and recompaction use the original account"
             );
             let requests = core_test_support::responses::mount_sse_once(
                 &bridge,
@@ -275,8 +328,8 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
             )
             .await;
             crate::compact_remote_v2::run_remote_compact_task(
-                Arc::clone(&params.parent_session),
-                Arc::clone(&step),
+                Arc::clone(resumed),
+                resumed_step,
                 Arc::new(crate::context::world_state::WorldState::default()),
             )
             .await?;
@@ -285,7 +338,7 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
                 requests.single_request().inputs_of_type("compaction")[0]["encrypted_content"],
                 "opaque parent evidence"
             );
-            params.parent_history = params.parent_session.clone_history().await;
+            params.parent_history = resumed.clone_history().await;
             assert!(
                 params
                     .parent_history
@@ -293,9 +346,14 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
                     .is_none(),
                 "recompaction must not infer ownership of its opaque ancestor"
             );
+            params.parent_session = Arc::clone(resumed);
+            resumed_thread = Some((manager, thread));
         }
     }
     let prepared = setup::prepare_review(params).await;
+    if let Some((_manager, thread)) = resumed_thread {
+        thread.shutdown_and_wait().await?;
+    }
     if matches!(
         route,
         CheckpointReviewRoute::Unchanged | CheckpointReviewRoute::StaticUnchanged

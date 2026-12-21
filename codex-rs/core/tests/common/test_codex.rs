@@ -963,27 +963,15 @@ impl TestCodexBuilder {
         };
 
         let new_conversation = match (resume_from, user_shell_override) {
-            (Some(path), Some(user_shell_override)) => {
+            (Some(path), user_shell_override) => {
                 let auth_manager = self.auth.manager_for_home(config.codex_home.as_path());
-                Box::pin(
-                    codex_core::test_support::resume_legacy_thread_from_rollout_with_user_shell_override(
-                        thread_manager.as_ref(),
-                        config.clone(),
-                        path,
-                        auth_manager,
-                        user_shell_override,
-                        self.supports_openai_form_elicitation,
-                    ),
-                )
-                .await?
-            }
-            (Some(path), None) => {
-                let auth_manager = self.auth.manager_for_home(config.codex_home.as_path());
-                Box::pin(thread_manager.resume_legacy_thread_from_rollout(
+                Box::pin(codex_core::test_support::resume_legacy_thread_from_rollout(
+                    thread_manager.as_ref(),
                     config.clone(),
                     path,
                     auth_manager,
-                    /*parent_trace*/ None,
+                    user_shell_override,
+                    std::mem::take(&mut self.thread_extension_init),
                     client_mcp_extensions(),
                 ))
                 .await?

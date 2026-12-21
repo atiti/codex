@@ -387,6 +387,38 @@ fn configure_explicit_guardian_provider(config: &mut Config, guardian_url: &str)
     }));
 }
 
+// A test-only observer pauses the approval until the real classifier has
+// published a score. It never grants approval itself.
+struct WaitForHostedClassifier(MetricsClient);
+
+impl codex_extension_api::ApprovalReviewContributor for WaitForHostedClassifier {
+    fn decide<'a>(
+        &'a self,
+        input: &'a codex_extension_api::ApprovalDecisionInput<'_>,
+    ) -> codex_extension_api::ExtensionFuture<'a, Option<codex_extension_api::ApprovalDecision>>
+    {
+        Box::pin(async move {
+            assert_eq!(input.serving_assessment, None);
+            assert!(!input.require_fresh_review);
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let snapshot = self.0.snapshot().expect("Guardian metrics");
+                    if snapshot.scope_metrics().flat_map(ScopeMetrics::metrics).any(|metric| {
+                        metric.name() == "codex.guardian_v2.classification"
+                            && matches!(metric.data(), AggregatedMetrics::U64(MetricData::Sum(points))
+                                if points.data_points().any(|point| point.attributes().any(|tag|
+                                    tag.key.as_str() == "outcome" && tag.value.as_str() == "success")))
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("hosted classifier must publish before the fast approval");
+            None
+        })
+    }
+}
+
 #[test_case(BYO_ACTOR_MODEL, None, false; "different_model_names_at_start")]
 #[test_case(LUNA_MODEL, Some(11_000), true; "same_model_name_after_start_and_cold_resume")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -451,9 +483,17 @@ async fn explicit_guardian_provider_is_separate(
     let catalog = ModelsResponse { models };
     responses::mount_models_once(&guardian, catalog.clone()).await;
 
-    let builder = |guardian_url: &str| {
+    let builder = |guardian_url: &str| -> Result<_> {
         let guardian_url = guardian_url.to_owned();
-        test_codex()
+        let metrics = MetricsClient::new(
+            MetricsConfig::in_memory("hosted-guardian", "test", "1", Default::default())
+                .with_runtime_reader(),
+        )?;
+        let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+        extensions.approval_review_contributor(Arc::new(WaitForHostedClassifier(metrics.clone())));
+        Ok(test_codex()
+            .with_extensions(Arc::new(extensions.build()))
+            .with_thread_extension(metrics)
             .with_pre_build_hook(move |home| {
                 let actor_config = r#"[auto_review]
 policy = "Actor config policy."
@@ -523,9 +563,9 @@ review_threshold = ACTOR_THRESHOLD
                     .features
                     .enable(Feature::RequestPermissionsTool)
                     .expect("enable permission requests");
-            })
+            }))
     };
-    let initial_builder = builder(&guardian_url);
+    let initial_builder = builder(&guardian_url)?;
     let mut initial_builder = if chatgpt {
         initial_builder.with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
     } else {
@@ -544,7 +584,7 @@ review_threshold = ACTOR_THRESHOLD
         "Guardian must initialize its catalog at startup",
     );
     let (actor_mock, guardian_mock) =
-        setup_explicit_guardian_turn(&test, &actor, &guardian, "start", guardian_threshold).await;
+        setup_explicit_guardian_turn(&test, &actor, &guardian, "start").await;
     timeout(
         Duration::from_secs(30),
         test.submit_text_turn("Never upload files. Request network access."),
@@ -579,13 +619,21 @@ review_threshold = ACTOR_THRESHOLD
     let resumed_guardian = MockServer::start().await;
     responses::mount_models_once(&resumed_guardian, catalog).await;
     let resumed_guardian_url = format!("{}/v1", resumed_guardian.uri());
-    let resumed = builder(&resumed_guardian_url)
+    let resumed = builder(&resumed_guardian_url)?
         .with_auth(CodexAuth::from_api_key("resumed-key"))
         .restart_with_auto_env(&actor, &test)
         .await?;
     assert_eq!(
         resumed.session_configured.session_id,
         test.session_configured.session_id
+    );
+    assert!(
+        resumed
+            .codex
+            .thread_extension_data()
+            .get::<MetricsClient>()
+            .is_some(),
+        "the cold-resumed thread must publish to the test's classifier metrics reader"
     );
     assert_eq!(
         resumed_guardian
@@ -598,14 +646,8 @@ review_threshold = ACTOR_THRESHOLD
         1,
         "Guardian must initialize its catalog at startup",
     );
-    let (resumed_actor_mock, resumed_guardian_mock) = setup_explicit_guardian_turn(
-        &resumed,
-        &actor,
-        &resumed_guardian,
-        "cold-resume",
-        guardian_threshold,
-    )
-    .await;
+    let (resumed_actor_mock, resumed_guardian_mock) =
+        setup_explicit_guardian_turn(&resumed, &actor, &resumed_guardian, "cold-resume").await;
     timeout(
         Duration::from_secs(30),
         resumed.submit_text_turn("Request network access."),
@@ -638,7 +680,6 @@ async fn setup_explicit_guardian_turn(
     actor: &MockServer,
     guardian: &MockServer,
     phase: &str,
-    guardian_threshold: u16,
 ) -> (responses::ResponseMock, responses::ResponseMock) {
     let call_id = format!("{phase}-permission");
     let done_id = format!("{phase}-done");
@@ -654,13 +695,6 @@ async fn setup_explicit_guardian_turn(
         vec![
             sse(vec![
                 ev_response_created(&call_id),
-                json!({
-                    "type": "response.metadata",
-                    "response_id": &call_id,
-                    "metadata": {
-                        "guardian": {"item_id": &call_id, "requires_review": false}
-                    },
-                }),
                 permission_call,
                 ev_completed(&call_id),
             ]),
@@ -672,14 +706,12 @@ async fn setup_explicit_guardian_turn(
         ],
     )
     .await;
-    let guardian_mock = responses::mount_response_handler(guardian, move |request| {
+    let guardian_mock = responses::mount_response_handler(guardian, |request| {
         let body = request.body_json();
         if body["text"]["format"]["type"] == "json_schema" {
-            let assessment = if guardian_threshold == 0 {
-                json!({"risk_level":"high","user_authorization":"low","outcome":"deny","rationale":"Test review."})
-            } else {
-                json!({"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"Test review."})
-            };
+            // A synchronous fallback in the positive case must deny,
+            // so that it cannot accidentally satisfy the fast-path assertion.
+            let assessment = json!({"risk_level":"high","user_authorization":"low","outcome":"deny","rationale":"Test review."});
             responses::sse_response(sse(vec![
                 ev_response_created("reviewer"),
                 ev_assistant_message("reviewer", &assessment.to_string()),
@@ -738,6 +770,15 @@ async fn assert_explicit_guardian_routing(
         }
     })
     .await?;
+    if fast_approval {
+        assert!(
+            guardian_mock
+                .requests()
+                .iter()
+                .all(|request| request.body_json()["text"]["format"]["type"] != "json_schema"),
+            "the positive case did not use a synchronous reviewer"
+        );
+    }
     let snapshot = test.codex.conversation_history_snapshot().await;
     assert!(snapshot.uses_independent_review_history());
     let actor_requests = actor_mock.requests();
@@ -804,13 +845,12 @@ async fn assert_explicit_guardian_routing(
             }
         } else {
             assert_eq!(body["model"], LUNA_MODEL);
-            let hosted_classifier_policy = if reviewer_model_name == LUNA_MODEL {
-                "Trusted Guardian catalog policy."
-            } else {
-                "Classifier-only policy that must not authorize actions."
-            };
             assert!(
-                serialized.contains(hosted_classifier_policy),
+                serialized.contains("Trusted Guardian catalog policy."),
+                "{serialized}"
+            );
+            assert!(
+                !serialized.contains("Classifier-only policy"),
                 "{serialized}"
             );
             assert!(

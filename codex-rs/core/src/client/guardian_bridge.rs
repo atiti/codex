@@ -16,6 +16,7 @@ use codex_api::TransportError;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::HttpTransport;
 use codex_http_client::ReqwestTransport;
 use codex_http_client::RouteAwareClientPool;
 use codex_model_provider::SharedModelProvider;

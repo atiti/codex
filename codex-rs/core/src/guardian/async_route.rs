@@ -405,12 +405,12 @@ impl Session {
         };
         let turn = &task.turn_context;
         let (provider_id, provider) = turn.model_provider_route();
-        let settings = turn.next_step_settings.load();
+        let model_info = turn.capture_current_model_info();
         if turn.sub_id != step.turn.sub_id
             || provider_id != step.model_provider_id
             || provider.info() != step.model_provider.info()
-            || settings.model_info.slug != step.settings.model_info.slug
-            || settings.model_info.auto_review_model_override
+            || model_info.slug != step.settings.model_info.slug
+            || model_info.auto_review_model_override
                 != step.settings.model_info.auto_review_model_override
             || GuardianBridgeEndpoint::from_provider(provider.info()).as_ref() != Some(endpoint)
         {
@@ -425,7 +425,7 @@ impl Session {
             &turn.config,
             &provider_id,
             &provider,
-            Some(&settings.model_info),
+            Some(model_info.as_ref()),
             Some((endpoint, receipt)),
             &self.services.thread_extension_data,
         );

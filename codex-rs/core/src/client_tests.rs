@@ -27,6 +27,7 @@ use crate::test_support::responses_metadata as test_responses_metadata;
 use base64::Engine;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
+use codex_api::AuthProvider;
 use codex_api::ResponseEvent;
 use codex_api::TransportError;
 use codex_features::RuntimeAuthMode;

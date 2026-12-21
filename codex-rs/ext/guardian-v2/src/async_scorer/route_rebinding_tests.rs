@@ -1,7 +1,9 @@
 use super::*;
+use crate::async_scorer::startup::sampler_config;
 use codex_core::GuardianAsyncRoute;
 use codex_protocol::turn_input::TurnInputRequest;
 use codex_protocol::user_input::UserInput;
+use pretty_assertions::assert_eq;
 use wiremock::Mock;
 use wiremock::matchers::body_partial_json;
 use wiremock::matchers::method;
@@ -590,8 +592,7 @@ async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Resu
         })
         .build_with_auto_env(&actor)
         .await?;
-    test.codex
-        .submit_text_turn("Keep the transcript private.")
+    test.submit_text_turn("Keep the transcript private.")
         .await?;
     ThreadIdle::wait(&test.codex).await;
     let thread_store = test.codex.thread_extension_data();
@@ -601,7 +602,7 @@ async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Resu
     assert_eq!(route.reviewer_provider_id(), "hosted-openai");
     assert!(!route.bridge().unwrap().reviews_on_bridge());
     let session_store = ExtensionData::new("hosted-bridge-verification");
-    let sampler_config = super::super::startup::sampler_config(
+    let sampler_config = sampler_config(
         &ThreadStartInput {
             config: &test.config,
             session_source: &SessionSource::Exec,
@@ -615,10 +616,7 @@ async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Resu
         Some(&route),
     )
     .await?;
-    assert_eq!(
-        sampler_config.classifier_model,
-        super::super::sampler::MODEL
-    );
+    assert_eq!(sampler_config.classifier_model, MODEL);
     let sampler = LunaSampler::with_expected_owner(sampler_config, route.reviewer_owner().cloned());
 
     let blocked = async {

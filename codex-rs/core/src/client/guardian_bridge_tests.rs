@@ -208,8 +208,8 @@ async fn managed_guardian_dispatch_waits_for_the_issuing_bridge_receipt(
     let reviewer = responses::start_mock_server().await;
     let actor = bridge_provider(&bridge.uri());
     let thread = ThreadId::new();
-    let receipt = GuardianBridgeReviewBinding::new(
-        GuardianBridgeEndpoint::from_provider(&actor).unwrap(),
+    let receipt = super::super::GuardianBridgeReviewBinding::new(
+        super::super::GuardianBridgeEndpoint::from_provider(&actor).unwrap(),
         thread,
         ISSUING_RESPONSE,
     )?;

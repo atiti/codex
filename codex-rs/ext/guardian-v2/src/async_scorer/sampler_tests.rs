@@ -52,6 +52,7 @@ use super::LunaSampler;
 use super::LunaSamplerConfig;
 use super::LunaSamplerError;
 use super::LunaSamplingRequest;
+use super::MODEL;
 
 #[path = "request_tests.rs"]
 mod request;

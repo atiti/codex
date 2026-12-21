@@ -1755,6 +1755,12 @@ fn reasoning_effort_for_requests_preserves_non_ultra_and_persistent_behavior() {
     let mut model_info = test_model_info();
     model_info.multi_agent_reasoning_effort = Some(ReasoningEffort::Low);
 
+    model_info.supported_reasoning_levels =
+        vec![codex_protocol::openai_models::ReasoningEffortPreset {
+            effort: ReasoningEffort::Persistent,
+            description: String::new(),
+        }];
+
     assert_eq!(
         (
             reasoning_effort_in_request(&model_info, SessionSource::Cli, ReasoningEffort::High,),

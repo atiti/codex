@@ -50,3 +50,20 @@ fn preserves_native_efforts_and_translates_persistent_mode() {
         ReasoningEffort::Custom("disabled".to_string()),
     );
 }
+
+#[test]
+fn persistent_effort_falls_back_on_models_that_do_not_list_it() {
+    let mut model = test_model(/*spec*/ None);
+    model.supported_reasoning_levels = [ReasoningEffort::High, ReasoningEffort::Max]
+        .into_iter()
+        .map(|effort| ReasoningEffortPreset {
+            effort,
+            description: String::new(),
+        })
+        .collect();
+    model.default_reasoning_level = Some(ReasoningEffort::High);
+    assert_eq!(
+        model.resolve_reasoning_effort(ReasoningEffort::Persistent),
+        ReasoningEffort::High,
+    );
+}

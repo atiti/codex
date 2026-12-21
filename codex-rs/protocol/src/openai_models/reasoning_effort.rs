@@ -34,7 +34,22 @@ impl ModelInfo {
                 })
                 .unwrap_or(ReasoningEffort::Medium),
             // Keep "persistent" in local settings; the Responses API calls it "disabled".
-            ReasoningEffort::Persistent => ReasoningEffort::Custom("disabled".to_string()),
+            // A model switch can carry the selection to a model that does not accept it.
+            ReasoningEffort::Persistent
+                if self.supported_reasoning_levels.is_empty()
+                    || self
+                        .supported_reasoning_levels
+                        .iter()
+                        .any(|preset| preset.effort == ReasoningEffort::Persistent) =>
+            {
+                ReasoningEffort::Custom("disabled".to_string())
+            }
+            ReasoningEffort::Persistent => self
+                .default_reasoning_level
+                .clone()
+                .filter(|effort| *effort != ReasoningEffort::Persistent)
+                .map(|effort| self.resolve_reasoning_effort(effort))
+                .unwrap_or(ReasoningEffort::Medium),
             effort => effort,
         }
     }

@@ -128,6 +128,7 @@ jobs:
             test(delayed_tool_review_keeps_the_issuing_response) |
             test(reviewer_transport_preserves_its_captured_account) |
             test(reviewer_transport_pins_direct_azure_credentials) |
+            test(managed_guardian_dispatch_waits_for_the_issuing_bridge_receipt) |
             test(unauthenticated_managed_route_has_no_request_owner) |
             test(static_guardian_credential_checks_resolved_and_attached_auth) |
             test(managed_checkpoint_requires_authorization_applied_by_its_provider) |
@@ -153,6 +154,7 @@ jobs:
           core_filter='test(queued_user_prompt_provider_route_replaces_active_client_session) |
             test(resumed_provider_switch_compacts_to_portable_plaintext_summary) |
             test(guardian_review_recovers_after_compaction) |
+            test(explicit_guardian_provider_is_separate) |
             test(required_model_bypasses_extension_approval_when_guardian_v2_is_disabled) |
             test(guardian_saves_each_completed_review_before_releasing_its_action)'
           just test --locked --target '${{ matrix.target }}' -p codex-core --test all \

@@ -665,7 +665,7 @@ async fn guardian_review_recovers_after_compaction(
             ),
         );
     }
-    let builder = builder
+    let mut builder = builder
         .with_thread_store(store.clone())
         .with_history_mode(codex_protocol::protocol::ThreadHistoryMode::Legacy)
         .with_model_info_override("gpt-5.5", move |model| {

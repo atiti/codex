@@ -4,6 +4,7 @@ use crate::async_scorer::conversation::ConversationBackend;
 use crate::async_scorer::startup::rebind_classifier;
 
 use super::*;
+use codex_core::GuardianAsyncRoute;
 use codex_core::TurnInputRequest;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses::ev_custom_tool_call;

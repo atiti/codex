@@ -87,6 +87,8 @@ fn provider_for(base_url: String) -> ModelProviderInfo {
         location: None,
         credential_file: None,
         include_internal_metadata: false,
+        tool_compatibility: None,
+        approval_review_model: None,
     }
 }
 

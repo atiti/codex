@@ -117,15 +117,17 @@ pub(super) struct ClassifierStartup {
 struct ClassifierRebindLock(tokio::sync::Mutex<()>);
 
 pub(super) async fn rebind_classifier(
-    input: &codex_extension_api::ToolStartInput<'_>,
+    session_store: &codex_extension_api::ExtensionData,
+    thread_store: &codex_extension_api::ExtensionData,
+    turn_store: &codex_extension_api::ExtensionData,
     binding: &codex_extension_api::GuardianProviderBinding,
 ) -> Option<Arc<super::conversation::ConversationBackend>> {
     use super::conversation::ConversationBackend;
     use super::sampler::LunaSampler;
-    let store = input.thread_store;
+    let store = thread_store;
     let lock = store.get_or_init(ClassifierRebindLock::default);
     let _guard = lock.0.lock().await;
-    if let Some(cache) = ConversationBackend::for_turn(store, input.turn_store)
+    if let Some(cache) = ConversationBackend::for_turn(store, turn_store)
         && cache.accepts_binding(Some(binding))
     {
         return Some(cache);
@@ -140,7 +142,7 @@ pub(super) async fn rebind_classifier(
         return None;
     }
     let startup = store.get::<ClassifierStartup>()?;
-    let config = input.turn_store.get::<Config>()?;
+    let config = turn_store.get::<Config>()?;
     let settings = ThreadStartInput {
         config: config.as_ref(),
         session_source: &startup.session_source,
@@ -148,7 +150,7 @@ pub(super) async fn rebind_classifier(
         environments: &[],
         mcp_resource_client: None,
         extension_metrics: startup.metrics.clone(),
-        session_store: input.session_store,
+        session_store,
         thread_store: store,
     };
     let sampler_config = sampler_config(&settings, Some(&route)).await.ok()?;
@@ -172,7 +174,7 @@ pub(super) async fn rebind_classifier(
             Some(Arc::new(binding.clone())),
         ),
     );
-    ConversationBackend::for_turn(store, input.turn_store)
+    ConversationBackend::for_turn(store, turn_store)
         .filter(|cache| cache.accepts_binding(Some(binding)))
 }
 

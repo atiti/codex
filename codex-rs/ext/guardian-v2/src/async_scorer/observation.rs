@@ -67,7 +67,14 @@ impl GuardianV2Extension {
             if let Some(cache) = existing.filter(|cache| cache.accepts_binding(binding)) {
                 cache
             } else if let Some(binding) = binding {
-                let Some(cache) = super::startup::rebind_classifier(&input, binding).await else {
+                let Some(cache) = super::startup::rebind_classifier(
+                    input.session_store,
+                    input.thread_store,
+                    input.turn_store,
+                    binding,
+                )
+                .await
+                else {
                     return;
                 };
                 cache

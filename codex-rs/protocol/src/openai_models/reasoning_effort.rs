@@ -44,11 +44,18 @@ impl ModelInfo {
             {
                 ReasoningEffort::Custom("disabled".to_string())
             }
+            // Persistent asks for sustained work, so take the highest listed effort.
             ReasoningEffort::Persistent => self
-                .default_reasoning_level
-                .clone()
-                .filter(|effort| *effort != ReasoningEffort::Persistent)
-                .map(|effort| self.resolve_reasoning_effort(effort))
+                .supported_reasoning_levels
+                .iter()
+                .find(|preset| preset.effort == ReasoningEffort::Max)
+                .or_else(|| {
+                    self.supported_reasoning_levels
+                        .iter()
+                        .rev()
+                        .find(|preset| preset.effort != ReasoningEffort::Ultra)
+                })
+                .map(|preset| preset.effort.clone())
                 .unwrap_or(ReasoningEffort::Medium),
             effort => effort,
         }

@@ -64,6 +64,6 @@ fn persistent_effort_falls_back_on_models_that_do_not_list_it() {
     model.default_reasoning_level = Some(ReasoningEffort::High);
     assert_eq!(
         model.resolve_reasoning_effort(ReasoningEffort::Persistent),
-        ReasoningEffort::High,
+        ReasoningEffort::Max,
     );
 }

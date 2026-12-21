@@ -1836,7 +1836,11 @@ async fn persistent_history_is_filtered_for_terra_and_restored_for_astra() -> an
             ReasoningEffort::Persistent,
             "Persistent work.",
         ),
-        ("gpt-6.1-terra", ReasoningEffort::High, "Continue on Terra."),
+        (
+            "gpt-6.1-terra",
+            ReasoningEffort::Persistent,
+            "Continue on Terra.",
+        ),
         ("gpt-6.3-astra", ReasoningEffort::High, "Return to Astra."),
     ];
     let mut requests = Vec::new();
@@ -1864,6 +1868,7 @@ async fn persistent_history_is_filtered_for_terra_and_restored_for_astra() -> an
     let disabled = effort_update(ReasoningEffort::Custom("disabled".to_string()));
     assert!(effort_updates(&requests[0]).contains(&disabled));
     assert!(!effort_updates(&requests[1]).contains(&disabled));
+    assert_eq!(requests[1].body_json()["reasoning"]["effort"], "high");
     assert!(effort_updates(&requests[2]).contains(&disabled));
     assert_eq!(
         requests[2]

@@ -126,6 +126,7 @@ jobs:
             test(guardian_review_sends_private_headers_only_to_the_bound_bridge) |
             test(guardian_review_sends_configured_reviewer_to_routed_provider) |
             test(delayed_tool_review_keeps_the_issuing_response) |
+            test(review_uses_the_owning_calls_account) |
             test(reviewer_transport_preserves_its_captured_account) |
             test(reviewer_transport_pins_direct_azure_credentials) |
             test(header_auth_owns_only_the_current_credential_snapshot) |

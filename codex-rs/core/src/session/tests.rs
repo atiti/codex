@@ -12053,9 +12053,9 @@ async fn recv_terminal_event(
 }
 
 #[derive(Clone, Copy)]
-struct NeverEndingTask {
-    kind: TaskKind,
-    listen_to_cancellation_token: bool,
+pub(crate) struct NeverEndingTask {
+    pub(crate) kind: TaskKind,
+    pub(crate) listen_to_cancellation_token: bool,
 }
 
 impl SessionTask for NeverEndingTask {

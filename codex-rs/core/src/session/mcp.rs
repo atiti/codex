@@ -1145,6 +1145,13 @@ async fn review_guardian_mcp_elicitation(
                 /*reviewed_action_root_turn_id*/ None,
             )
         });
+    // A request that names no call borrows the route and account of the one call
+    // running on its server. A named call that is no longer running borrows nothing.
+    if call_id.is_none()
+        && let Some(owner) = session.sole_mcp_tool_approval_metadata(&request.server_key)
+    {
+        review_context.adopt_issuer(owner.review_context.clone());
+    }
     // A live Browser invocation can review a nested action with its own identity.
     // Other hosted connectors must still review their registered outer invocation.
     let review_outer_invocation =

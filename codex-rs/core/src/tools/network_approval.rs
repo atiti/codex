@@ -4,6 +4,7 @@ use crate::guardian::GuardianNetworkAccessTrigger;
 use crate::guardian::GuardianReviewContext;
 use crate::network_policy_decision::denied_network_policy_message;
 use crate::session::session::Session;
+use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::approvals::ApprovalAction;
@@ -297,6 +298,8 @@ struct ActiveNetworkApprovalCall {
     permission_profile: PermissionProfile,
     environments: TurnEnvironmentSnapshot,
     cancellation_token: CancellationToken,
+    /// Step that issued the call. Without it, no review can borrow the call's account.
+    issuer: Option<Arc<StepContext>>,
 }
 
 enum ActiveNetworkApprovalAttribution {
@@ -851,12 +854,15 @@ impl NetworkApprovalService {
             pending_owner.complete(PendingApprovalDecision::Deny);
             return NetworkDecision::deny(REASON_NOT_ALLOWED);
         }
-        let review_context = GuardianReviewContext::from_resolved_settings(
+        let mut review_context = GuardianReviewContext::from_resolved_settings(
             Arc::clone(&turn_context),
             &settings,
             review_environments,
             reviewed_action_root_turn_id,
         );
+        if let Some(issuer) = owner_call.as_ref().and_then(|call| call.issuer.as_ref()) {
+            review_context.adopt_issuer(GuardianReviewContext::from(issuer));
+        }
         if !allows_network_approval_flow(review_context.approval_policy) {
             if let Some(owner_call) = owner_call.as_ref() {
                 self.record_call_outcome(&owner_call.registration_id, policy_denial_message);
@@ -1234,11 +1240,12 @@ pub(crate) fn build_network_policy_decider(
 
 pub(crate) fn begin_network_approval(
     session: &Arc<Session>,
-    turn: &TurnContext,
-    environments: &TurnEnvironmentSnapshot,
+    step_context: &Arc<StepContext>,
     managed_network_active: bool,
     spec: Option<NetworkApprovalSpec>,
 ) -> Result<Option<ActiveNetworkApproval>, ToolError> {
+    let turn = step_context.turn.as_ref();
+    let environments = &step_context.environments;
     let NetworkApprovalSpec {
         network,
         trigger,
@@ -1296,6 +1303,7 @@ pub(crate) fn begin_network_approval(
             permission_profile,
             environments: environments.clone(),
             cancellation_token: cancellation_token.clone(),
+            issuer: Some(Arc::clone(step_context)),
         });
 
     Ok(Some(ActiveNetworkApproval {

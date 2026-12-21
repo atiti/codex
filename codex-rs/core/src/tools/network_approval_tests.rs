@@ -1,4 +1,6 @@
 use super::*;
+use crate::guardian::tool_owner_test_support::ToolOwnerRoute;
+use crate::guardian::tool_owner_test_support::ToolOwnerSession;
 use crate::sandboxing::SandboxPermissions;
 use codex_direct_tool_timing::ToolBatchTiming;
 use codex_network_proxy::BlockedRequestArgs;
@@ -818,6 +820,7 @@ async fn register_call_with_default_shell_trigger(
         permission_profile: PermissionProfile::workspace_write(),
         environments: TurnEnvironmentSnapshot::default(),
         cancellation_token: cancellation_token.clone(),
+        issuer: None,
     });
     (registration, cancellation_token)
 }
@@ -848,6 +851,7 @@ async fn active_call_preserves_triggering_command_context() {
         permission_profile: PermissionProfile::workspace_write(),
         environments: TurnEnvironmentSnapshot::default(),
         cancellation_token: CancellationToken::new(),
+        issuer: None,
     });
 
     let request = NetworkPolicyRequest {
@@ -1140,4 +1144,99 @@ async fn deferred_registration_keeps_attribution_until_last_owner_drops() {
     drop(observer);
     assert!(service.resolve_single_active_call().await.is_none());
     assert_eq!(service.take_call_outcome("registration-1").await, None);
+}
+
+#[test_case::test_case(ToolOwnerRoute::ClaudeBridge, true; "claude session with an owning call")]
+#[test_case::test_case(ToolOwnerRoute::StaticKey, true; "static key session with an owning call")]
+#[test_case::test_case(ToolOwnerRoute::ClaudeBridge, false; "claude session without an owning call")]
+#[test_case::test_case(ToolOwnerRoute::StaticKey, false; "static key session without an owning call")]
+#[tokio::test]
+async fn network_review_uses_the_owning_calls_account(
+    route: ToolOwnerRoute,
+    owned: bool,
+) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let fixture = ToolOwnerSession::start(route, |_| {}).await?;
+    fixture
+        .session
+        .spawn_task(
+            Arc::clone(&fixture.turn),
+            Vec::new(),
+            crate::session::tests::NeverEndingTask {
+                kind: crate::state::TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    let service = &fixture.session.services.network_approval;
+    let _registration = service.register_call(ActiveNetworkApprovalCall {
+        registration_id: "execution-1".to_string(),
+        turn_id: fixture.turn.sub_id.clone(),
+        root_turn_id: None,
+        tool_name: ToolName::plain("exec_command"),
+        trigger: GuardianNetworkAccessTrigger {
+            call_id: "call-1".to_string(),
+            tool_name: "exec_command".to_string(),
+            command: vec!["curl".to_string(), "https://example.com".to_string()],
+            cwd: PathUri::from_abs_path(&test_path_buf("/tmp").abs()),
+            sandbox_permissions: SandboxPermissions::UseDefault,
+            additional_permissions: None,
+            justification: None,
+            tty: None,
+        },
+        command: "curl https://example.com".to_string(),
+        environment_id: "local".to_string(),
+        permission_profile: PermissionProfile::workspace_write(),
+        environments: fixture.issuing_step.environments.clone(),
+        cancellation_token: CancellationToken::new(),
+        issuer: owned.then(|| Arc::clone(&fixture.issuing_step)),
+    });
+    let decision = service.handle_inline_policy_request(
+        Arc::clone(&fixture.session),
+        NetworkPolicyRequest {
+            protocol: NetworkProtocol::Http,
+            host: "example.com".to_string(),
+            port: 80,
+            environment_id: Some("local".to_string()),
+            execution_id: Some("execution-1".to_string()),
+            client_addr: None,
+            method: None,
+            command: None,
+            exec_policy_hint: None,
+            disconnect: None,
+            cancellation: None,
+        },
+    );
+    tokio::pin!(decision);
+    let decision = timeout(Duration::from_secs(30), async {
+        loop {
+            tokio::select! {
+                decision = &mut decision => break decision,
+                event = fixture.events.recv() => {
+                    // Without an owner the request may only fall back to the user.
+                    if let EventMsg::ExecApprovalRequest(approval) = event.unwrap().msg {
+                        assert!(!owned, "an owned call is reviewed automatically");
+                        fixture
+                            .session
+                            .resolve_exec_approval(
+                                approval.effective_approval_id(),
+                                Some(approval.turn_id),
+                                ReviewDecision::Abort,
+                                /*submissions*/ None,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    })
+    .await?;
+    if owned {
+        assert_eq!(decision, NetworkDecision::Allow);
+        fixture.assert_reviewed_by_owner().await;
+    } else {
+        assert_ne!(decision, NetworkDecision::Allow);
+        fixture.assert_nothing_sent_for_review().await;
+    }
+    Ok(())
 }

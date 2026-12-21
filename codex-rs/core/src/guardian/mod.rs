@@ -47,6 +47,8 @@ pub use score_authorization::ScoreAuthorization;
 pub(crate) use score_authorization::ServingAssessment;
 #[cfg(test)]
 pub(crate) mod test_host;
+#[cfg(test)]
+pub(crate) mod tool_owner_test_support;
 
 use codex_model_provider::SharedModelProvider;
 use codex_protocol::RequestCountry;
@@ -288,6 +290,20 @@ impl GuardianReviewContext {
             .as_ref()
             .ok_or(GuardianBridgeReviewUnavailable)?;
         GuardianBridgeReviewBinding::new(endpoint.clone(), parent_thread, &response.id).map(Some)
+    }
+
+    /// Reviews a request raised by a running tool call on the route and account that issued
+    /// the call. Approval settings and environments stay as resolved by the caller.
+    pub(crate) fn adopt_issuer(&mut self, issuer: Self) {
+        self.model_provider = issuer.model_provider;
+        self.model_provider_id = issuer.model_provider_id;
+        self.model_provider_owner = issuer.model_provider_owner;
+        self.parent_response = issuer.parent_response;
+        self.issuing_bridge_endpoint = issuer.issuing_bridge_endpoint;
+        self.static_guardian_credential = issuer.static_guardian_credential;
+        self.model_info = issuer.model_info;
+        self.reasoning_effort = issuer.reasoning_effort;
+        self.reasoning_summary = issuer.reasoning_summary;
     }
 
     pub(crate) fn model_provider_id(&self) -> &str {

@@ -992,7 +992,10 @@ async fn reviewer_transport_preserves_its_captured_account(
     Arc::get_mut(&mut client.state).unwrap().provider =
         create_model_provider(provider, Some(Arc::clone(&manager)));
     let store = codex_extension_api::ExtensionData::new("reviewer-transport-test".to_owned());
-    store.insert(super::RequiredModelAuthOwner(manager.auth_owner()));
+    store.insert(super::RequiredModelAuthOwner {
+        owner: manager.auth_owner(),
+        replays_opaque_checkpoint: false,
+    });
     let (tx_event, _rx_event) = async_channel::unbounded();
     client = client.with_session_context(
         crate::PromptCacheKey::default(),
@@ -1298,7 +1301,7 @@ async fn managed_checkpoint_requires_authorization_applied_by_its_provider() {
     let missing = super::OwnerBoundRequestAuth {
         owner: manager.auth_owner(),
         inner: codex_model_provider::unauthenticated_auth_provider(),
-        require_authorization: true,
+        protects_checkpoint: true,
     };
     assert!(missing.apply_auth_headers(headers.clone()).await.is_err());
     let selected = super::OwnerBoundRequestAuth {
@@ -1306,7 +1309,7 @@ async fn managed_checkpoint_requires_authorization_applied_by_its_provider() {
         inner: Arc::new(codex_model_provider::BearerAuthProvider::new(
             "actual-key".into(),
         )),
-        require_authorization: true,
+        protects_checkpoint: true,
     };
     let request = codex_client::Request {
         method: http::Method::POST,
@@ -1322,6 +1325,204 @@ async fn managed_checkpoint_requires_authorization_applied_by_its_provider() {
         attached.headers[http::header::AUTHORIZATION],
         "Bearer actual-key"
     );
+}
+
+#[test_case::test_case(codex_client::OPENAI_ORGANIZATION_HEADER; "organization")]
+#[test_case::test_case(codex_client::OPENAI_PROJECT_HEADER; "project")]
+#[tokio::test]
+async fn managed_checkpoint_transport_rejects_an_account_scope_added_after_capture(header: &str) {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("same-account"));
+    let auth = super::OwnerBoundRequestAuth {
+        owner: manager.auth_owner(),
+        inner: Arc::new(codex_model_provider::BearerAuthProvider::new(
+            "same-account".into(),
+        )),
+        protects_checkpoint: true,
+    };
+    let mut headers = http::HeaderMap::new();
+    let unscoped = auth.apply_auth_headers(headers.clone()).await.unwrap();
+    assert_eq!(unscoped[http::header::AUTHORIZATION], "Bearer same-account");
+    headers.insert(
+        http::HeaderName::try_from(header).unwrap(),
+        http::HeaderValue::from_static("different-account-scope"),
+    );
+    let handshake_error = auth.apply_auth_headers(headers.clone()).await.unwrap_err();
+    let request = codex_client::Request {
+        method: http::Method::POST,
+        url: "https://example.invalid/responses".into(),
+        headers,
+        body: None,
+        compression: codex_client::RequestCompression::None,
+        timeout: None,
+        response_body_limit_bytes: None,
+    };
+    for _ in 0..2 {
+        let http_error = auth.apply_auth(request.clone()).await.unwrap_err();
+        assert_eq!(http_error.to_string(), handshake_error.to_string());
+    }
+    assert!(
+        matches!(handshake_error, codex_api::AuthError::Build(message)
+        if message == "managed checkpoint request has an unverified organization or project")
+    );
+}
+
+#[test_case::test_case(false; "HTTP retries then rejects a scoped request")]
+#[test_case::test_case(true; "open websocket rejects a scoped continuation")]
+#[tokio::test]
+async fn managed_checkpoint_transport_rejects_scoped_replay(websocket: bool) -> anyhow::Result<()> {
+    use core_test_support::responses;
+    use http::HeaderMap;
+    use http::HeaderName;
+    use http::HeaderValue;
+    use wiremock::Mock;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::path;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let response = vec![
+        responses::ev_response_created("bound-review"),
+        responses::ev_completed("bound-review"),
+    ];
+    let (http, socket, base_url) = if websocket {
+        let server =
+            responses::start_websocket_server(vec![vec![response.clone(), response]]).await;
+        let base_url = format!("{}/v1", server.uri().replacen("ws://", "http://", 1));
+        (None, Some(server), base_url)
+    } else {
+        let server = responses::start_mock_server().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(responses::sse_response(responses::sse(response)))
+            .mount(&server)
+            .await;
+        let base_url = format!("{}/v1", server.uri());
+        (Some(server), None, base_url)
+    };
+
+    let login = codex_login::AuthHeaders::new(HeaderMap::from_iter([(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer managed-reviewer"),
+    )]));
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::Headers(login));
+    let mut provider = ModelProviderInfo::create_openai_provider(Some(base_url));
+    provider.supports_websockets = websocket;
+    provider.request_max_retries = Some(1);
+    // Keep this test independent of developers' OpenAI account selectors.
+    provider.env_http_headers = None;
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(Arc::clone(&manager)));
+    let attachments = codex_extension_api::ExtensionData::new("managed-checkpoint-test".to_owned());
+    attachments.insert(super::RequiredModelAuthOwner {
+        owner: manager.auth_owner(),
+        replays_opaque_checkpoint: true,
+    });
+    let (tx_event, _rx_event) = async_channel::unbounded();
+    let mut session = client
+        .with_session_context(
+            crate::PromptCacheKey::default(),
+            /*session_id_override*/ None,
+            tx_event,
+            &attachments,
+            crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+            /*required_cyber_access_programs*/ None,
+        )
+        .new_session();
+    let prompt = Arc::new(Prompt {
+        input: vec![serde_json::from_value(json!({
+            "type": "compaction", "id": "cmp-reviewer", "encrypted_content": "account-bound review evidence"
+        }))?],
+        ..Default::default()
+    });
+    let metadata = test_responses_metadata_for_client(
+        &session.client,
+        Some("guarded-review"),
+        format!("{}:0", session.client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let trace = InferenceTraceContext::disabled();
+    let sampling = super::SamplingOptions {
+        reasoning_effort: None,
+        reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
+        service_tier: None,
+    };
+    let response = session
+        .open_model_response(
+            &prompt,
+            &model,
+            &telemetry,
+            sampling.clone(),
+            &metadata,
+            &trace,
+        )
+        .await?;
+    let mut stream = response.into_raw_stream()?;
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        if matches!(event?, ResponseEvent::Completed { .. }) {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
+    assert_eq!(session.websocket_session.connection.is_some(), websocket);
+
+    let selector = HeaderName::from_static(codex_client::OPENAI_PROJECT_HEADER);
+    // Host Responses headers are merged inside the endpoint and are distinct from provider headers.
+    session.client.codex_responses_headers = Some(Arc::new(crate::CodexResponsesHeaders {
+        model: model.slug.clone(),
+        headers: HeaderMap::from_iter([(
+            selector.clone(),
+            HeaderValue::from_static("different-project"),
+        )]),
+    }));
+    let rejected = session
+        .open_model_response(&prompt, &model, &telemetry, sampling, &metadata, &trace)
+        .await;
+    let error = rejected
+        .err()
+        .expect("scope change must refuse checkpoint replay");
+    assert!(
+        error
+            .to_string()
+            .contains("unverified organization or project"),
+        "{error}"
+    );
+
+    if let Some(server) = socket {
+        assert_eq!(server.single_handshake().header(selector.as_str()), None);
+        let requests = server.single_connection();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .body_json()
+                .to_string()
+                .contains("account-bound review evidence")
+        );
+        server.shutdown().await;
+    } else {
+        let requests = http.unwrap().received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "only the unscoped request and its retry reached the endpoint"
+        );
+        for request in requests {
+            assert!(!request.headers.contains_key(&selector));
+            assert!(
+                String::from_utf8_lossy(&request.body).contains("account-bound review evidence")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn test_responses_metadata_for_client(

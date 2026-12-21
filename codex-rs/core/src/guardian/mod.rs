@@ -81,6 +81,7 @@ pub(crate) use review::GuardianReviewOptions;
 pub(crate) use review::ReviewEvidenceFence;
 pub(crate) use review::new_guardian_review_id;
 pub(crate) use review::routes_approval_policy_to_guardian;
+pub use review_session::GuardianReviewHistoryFork;
 pub use review_session::GuardianReviewSession;
 pub(crate) use review_session::GuardianReviewSessionManager;
 pub use review_session::GuardianReviewState;

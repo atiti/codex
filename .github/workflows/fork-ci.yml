@@ -128,10 +128,15 @@ jobs:
             test(delayed_tool_review_keeps_the_issuing_response) |
             test(reviewer_transport_preserves_its_captured_account) |
             test(reviewer_transport_pins_direct_azure_credentials) |
+            test(header_auth_owns_only_the_current_credential_snapshot) |
+            test(housekeeper_uses_the_current_command_credential_for_each_batch) |
             test(managed_guardian_dispatch_waits_for_the_issuing_bridge_receipt) |
             test(unauthenticated_managed_route_has_no_request_owner) |
             test(static_guardian_credential_checks_resolved_and_attached_auth) |
             test(managed_checkpoint_requires_authorization_applied_by_its_provider) |
+            test(managed_checkpoint_transport_rejects_an_account_scope_added_after_capture) |
+            test(committed_guardian_snapshot_keeps_its_checkpoint_account_in_forks_and_rollback) |
+            test(managed_checkpoint_transport_rejects_scoped_replay) |
             test(ordinary_static_responses_can_follow_same_origin_redirect_without_proof) |
             test(parent_manager_account_change_invalidates_cached_reviewer_owner) |
             test(parent_routing_affinity_requires_the_same_current_account) |
@@ -148,7 +153,7 @@ jobs:
             test(non_utf8_cwd_preserves_approval_routing)'
           just test --locked --target '${{ matrix.target }}' \
             -p codex-core -p codex-guardian-v2 -p codex-guardian-reviewer \
-            -p codex-extension-api -p codex-model-provider \
+            -p codex-extension-api -p codex-model-provider -p codex-login -p codex-guardian-v3 \
             --lib --test-threads 2 -E "$filter"
           just test --locked --target '${{ matrix.target }}' -p codex-extension-api --test registry
           core_filter='test(queued_user_prompt_provider_route_replaces_active_client_session) |

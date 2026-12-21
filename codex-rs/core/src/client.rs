@@ -384,7 +384,7 @@ pub(crate) struct QuoteGuardianReplies;
 /// call site.
 #[derive(Debug, Clone)]
 pub struct ModelClient {
-    required_auth_owner: Option<AuthOwner>,
+    required_auth_owner: Option<Arc<RequiredModelAuthOwner>>,
     required_static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     guardian_bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     external_guardian_actor_bridge: Option<Arc<ExternalGuardianActorBridge>>,
@@ -408,7 +408,11 @@ pub struct ModelClient {
 }
 
 /// Startup binding for internal reviewer threads whose history belongs to one account.
-pub(crate) struct RequiredModelAuthOwner(pub(crate) AuthOwner);
+#[derive(Debug)]
+pub(crate) struct RequiredModelAuthOwner {
+    pub(crate) owner: AuthOwner,
+    pub(crate) replays_opaque_checkpoint: bool,
+}
 
 /// Startup binding for reviewer sessions using a directly configured credential.
 pub(crate) struct RequiredStaticGuardianCredential(
@@ -419,7 +423,18 @@ pub(crate) struct RequiredStaticGuardianCredential(
 struct OwnerBoundRequestAuth {
     owner: AuthOwner,
     inner: SharedAuthProvider,
-    require_authorization: bool,
+    protects_checkpoint: bool,
+}
+
+fn is_managed_checkpoint_scope_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case(codex_client::OPENAI_ORGANIZATION_HEADER)
+        || name.eq_ignore_ascii_case(codex_client::OPENAI_PROJECT_HEADER)
+}
+
+pub(crate) fn has_managed_checkpoint_scope(headers: &ApiHeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|name| is_managed_checkpoint_scope_header(name.as_str()))
 }
 
 impl OwnerBoundRequestAuth {
@@ -433,7 +448,7 @@ impl OwnerBoundRequestAuth {
 
     fn before_auth(&self, headers: &mut ApiHeaderMap) -> std::result::Result<(), AuthError> {
         self.ensure_current()?;
-        if self.require_authorization {
+        if self.protects_checkpoint {
             headers.remove(http::header::AUTHORIZATION);
         }
         Ok(())
@@ -441,14 +456,20 @@ impl OwnerBoundRequestAuth {
 
     fn after_auth(&self, headers: &ApiHeaderMap) -> std::result::Result<(), AuthError> {
         self.ensure_current()?;
-        if self.require_authorization
-            && headers
+        if self.protects_checkpoint {
+            if headers
                 .get(http::header::AUTHORIZATION)
                 .is_none_or(HeaderValue::is_empty)
-        {
-            return Err(AuthError::Build(
-                "managed checkpoint request is missing authorization".into(),
-            ));
+            {
+                return Err(AuthError::Build(
+                    "managed checkpoint request is missing authorization".into(),
+                ));
+            }
+            if has_managed_checkpoint_scope(headers) {
+                return Err(AuthError::Build(
+                    "managed checkpoint request has an unverified organization or project".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1155,9 +1176,7 @@ impl ModelClient {
         self.session_id_override = session_id_override;
         self.event_sender = Some(event_sender);
         self.codex_responses_headers = thread_extension_data.get::<CodexResponsesHeaders>();
-        self.required_auth_owner = thread_extension_data
-            .remove::<RequiredModelAuthOwner>()
-            .map(|owner| owner.0.clone());
+        self.required_auth_owner = thread_extension_data.remove::<RequiredModelAuthOwner>();
         self.required_static_guardian_credential = thread_extension_data
             .remove::<RequiredStaticGuardianCredential>()
             .map(|owner| owner.0.clone());
@@ -2064,17 +2083,24 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self, routing: ClientRouting) -> Result<CurrentClientSetup> {
-        self.check_required_auth_owner(self.required_auth_owner.as_ref())?;
+        self.check_required_auth_owner(
+            self.required_auth_owner
+                .as_ref()
+                .map(|binding| &binding.owner),
+        )?;
         let mut setup = self
             .provider_client_setup(routing, &self.state.provider)
             .await?;
         self.check_required_auth_owner(setup.auth_owner.as_ref())?;
-        if let Some(owner) = &self.required_auth_owner {
+        if let Some(binding) = &self.required_auth_owner {
             setup.api_auth = Arc::new(OwnerBoundRequestAuth {
-                owner: owner.clone(),
+                owner: binding.owner.clone(),
                 inner: setup.api_auth,
-                require_authorization: false,
+                protects_checkpoint: binding.replays_opaque_checkpoint,
             });
+            if binding.replays_opaque_checkpoint {
+                setup.redirect_policy = ClientRedirectPolicy::Reject;
+            }
         }
         let provider = self.state.provider.as_ref();
         if let Some(credential) = &self.required_static_guardian_credential {
@@ -2114,13 +2140,25 @@ impl ModelClient {
             None
         };
         let info = provider.info();
+        // The built-in OpenAI provider declares these selectors even when neither is set.
+        // Only the managed login may select the account for a checkpoint we can replay.
         let checkpoint_owner = if compaction
             && codex_model_provider::provider_uses_first_party_auth_path(info)
             && info.gateway_oauth.is_none()
-            && info
-                .env_http_headers
+            && info.env_http_headers.as_ref().is_none_or(|headers| {
+                headers
+                    .keys()
+                    .all(|name| is_managed_checkpoint_scope_header(name))
+            })
+            && !has_managed_checkpoint_scope(&setup.api_provider.headers)
+            && self
+                .codex_responses_headers
                 .as_ref()
-                .is_none_or(|headers| headers.is_empty())
+                .is_none_or(|config| !has_managed_checkpoint_scope(&config.headers))
+            && !setup
+                .api_auth
+                .to_auth_headers()
+                .is_ok_and(|headers| has_managed_checkpoint_scope(&headers))
             && let Some(owner) = setup.auth_owner.as_ref().filter(|owner| owner.is_current())
             && setup
                 .api_auth
@@ -2130,7 +2168,7 @@ impl ModelClient {
             setup.api_auth = Arc::new(OwnerBoundRequestAuth {
                 owner: owner.clone(),
                 inner: Arc::clone(&setup.api_auth),
-                require_authorization: true,
+                protects_checkpoint: true,
             });
             setup.redirect_policy = ClientRedirectPolicy::Reject;
             Some(owner.clone())
@@ -2144,7 +2182,7 @@ impl ModelClient {
         if self
             .required_auth_owner
             .as_ref()
-            .is_some_and(|expected| Some(expected) != actual || !expected.is_current())
+            .is_some_and(|binding| Some(&binding.owner) != actual || !binding.owner.is_current())
         {
             return Err(CodexErr::TurnAborted);
         }

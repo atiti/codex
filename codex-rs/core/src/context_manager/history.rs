@@ -133,7 +133,13 @@ pub(crate) enum CompactionCredential {
 impl CompactionCredential {
     pub(crate) fn is_current(&self, provider: &codex_model_provider::SharedModelProvider) -> bool {
         match self {
-            Self::Managed(owner) => owner.is_current(),
+            Self::Managed(owner) => {
+                owner.is_current()
+                    && provider
+                        .info()
+                        .build_header_map()
+                        .is_ok_and(|headers| !crate::client::has_managed_checkpoint_scope(&headers))
+            }
             Self::Static(credential) => credential.is_current(provider.as_ref()),
         }
     }

@@ -35,7 +35,7 @@ use codex_analytics::GuardianReviewSessionKind;
 use codex_extension_api::Instructions;
 #[cfg(test)]
 use codex_guardian_reviewer::ConversationState;
-use codex_guardian_reviewer::GuardianReviewForkSnapshot;
+use codex_guardian_reviewer::GuardianReviewForkSnapshot as ReviewerConversationSnapshot;
 pub use codex_guardian_reviewer::GuardianReviewState;
 use codex_guardian_reviewer::GuardianTranscriptSource;
 use codex_guardian_reviewer::PendingNodeReplEvidenceAdmission;
@@ -139,6 +139,31 @@ pub struct GuardianReviewSession {
     cancel_token: CancellationToken,
     reuse_key: GuardianReviewSessionReuseKey,
     state: Mutex<GuardianReviewState>,
+    // Read and publish under `state` so proof always describes the committed fork.
+    committed_checkpoint_account:
+        std::sync::Mutex<Option<crate::context_manager::CompactionCheckpointAccount>>,
+}
+
+#[derive(Clone)]
+pub struct GuardianReviewForkSnapshot {
+    conversation: ReviewerConversationSnapshot,
+    checkpoint_account: Option<crate::context_manager::CompactionCheckpointAccount>,
+}
+
+/// An attached reviewer's model window and the in-memory proof of its checkpoint account.
+#[derive(Clone)]
+pub struct GuardianReviewHistoryFork {
+    history: InitialHistory,
+    checkpoint_account: Option<crate::context_manager::CompactionCheckpointAccount>,
+}
+
+impl Default for GuardianReviewHistoryFork {
+    fn default() -> Self {
+        Self {
+            history: InitialHistory::New,
+            checkpoint_account: None,
+        }
+    }
 }
 
 fn had_prior_review_context(prompt_mode: &GuardianPromptMode) -> bool {
@@ -885,8 +910,12 @@ impl GuardianReviewSession {
     }
 
     /// Capture the idle reviewer's model window before admitting a new action.
-    pub async fn fork_history(&self) -> InitialHistory {
-        InitialHistory::Forked(self.session.guardian_fork_history().await)
+    pub async fn fork_history(&self) -> GuardianReviewHistoryFork {
+        let history = self.session.guardian_fork_history_with_account().await;
+        GuardianReviewHistoryFork {
+            history: InitialHistory::Forked(history.items),
+            checkpoint_account: history.checkpoint_account,
+        }
     }
 
     /// Returns the turn result and whether prompt finalization consumed its evidence.
@@ -1079,7 +1108,11 @@ impl codex_guardian_reviewer::ReviewerSession for GuardianReviewSession {
         &self.reuse_key
     }
     async fn snapshot(&self) -> Option<GuardianReviewForkSnapshot> {
-        self.state.lock().await.conversation.snapshot().cloned()
+        let state = self.state.lock().await;
+        Some(GuardianReviewForkSnapshot {
+            conversation: state.conversation.snapshot()?.clone(),
+            checkpoint_account: self.committed_checkpoint_account.lock().ok()?.clone(),
+        })
     }
 }
 

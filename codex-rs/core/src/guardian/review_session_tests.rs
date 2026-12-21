@@ -109,6 +109,7 @@ enum CheckpointReviewRoute {
     ChangedProvider,
     Unattributed,
     RecompactedUnattributed,
+    ManagedProject,
     StaticUnchanged,
     StaticChanged,
 }
@@ -118,6 +119,7 @@ enum CheckpointReviewRoute {
 #[test_case::test_case(CheckpointReviewRoute::ChangedProvider; "provider changed after transport")]
 #[test_case::test_case(CheckpointReviewRoute::Unattributed; "serialized history has no live account proof")]
 #[test_case::test_case(CheckpointReviewRoute::RecompactedUnattributed; "same account cannot attest a replayed checkpoint by recompacting")]
+#[test_case::test_case(CheckpointReviewRoute::ManagedProject; "active project selector cannot produce managed proof")]
 #[test_case::test_case(CheckpointReviewRoute::StaticUnchanged; "same explicit bearer credential")]
 #[test_case::test_case(CheckpointReviewRoute::StaticChanged; "different explicit bearer credential")]
 #[tokio::test]
@@ -145,6 +147,16 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
                     config.model_provider.requires_openai_auth = false;
                     config.model_provider.experimental_bearer_token =
                         Some("synthetic-static-checkpoint-owner".into());
+                }
+                if matches!(route, CheckpointReviewRoute::ManagedProject) {
+                    config
+                        .model_provider
+                        .http_headers
+                        .get_or_insert_with(Default::default)
+                        .insert(
+                            codex_client::OPENAI_PROJECT_HEADER.into(),
+                            "project-a".into(),
+                        );
                 }
                 config.features.disable(Feature::TokenBudget).unwrap();
                 config
@@ -180,7 +192,16 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
         Arc::new(crate::context::world_state::WorldState::default()),
     )
     .await?;
-    assert_eq!(requests.requests().len(), 1);
+    let request = requests.single_request();
+    let expected_key = if static_auth {
+        "Bearer synthetic-static-checkpoint-owner"
+    } else {
+        "Bearer checkpoint-producing-account"
+    };
+    assert_eq!(
+        request.header("authorization").as_deref(),
+        Some(expected_key)
+    );
     let mut params = test_review_params().await;
     params.spawn_config = build_guardian_review_session_config(
         crate::guardian::test_host::build_reviewer_config(turn.config.as_ref())?,
@@ -195,6 +216,31 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
     )?;
     params.parent_context = GuardianReviewContext::from(Arc::clone(&turn));
     params.parent_history = parent.clone_history().await;
+    if matches!(route, CheckpointReviewRoute::ManagedProject) {
+        assert_eq!(
+            request
+                .header(codex_client::OPENAI_PROJECT_HEADER)
+                .as_deref(),
+            Some("project-a")
+        );
+        assert!(
+            params
+                .parent_history
+                .compaction_checkpoint_account
+                .is_none()
+        );
+        params.reviewer_owner = params.parent_context.model_provider_owner.clone();
+        params.parent_session = parent;
+        let error = setup::prepare_review(params)
+            .await
+            .err()
+            .expect("a project-scoped checkpoint has no verified managed producer");
+        assert_eq!(
+            setup::reviewer_unavailability_reason(&error),
+            Some("the account that produced the opaque parent checkpoint could not be verified")
+        );
+        return Ok(());
+    }
     let proof = params
         .parent_history
         .compaction_checkpoint_account
@@ -231,6 +277,7 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
     let mut resumed_thread = None;
     match route {
         CheckpointReviewRoute::Unchanged
+        | CheckpointReviewRoute::ManagedProject
         | CheckpointReviewRoute::StaticUnchanged
         | CheckpointReviewRoute::StaticChanged => {}
         CheckpointReviewRoute::ChangedAccount => {
@@ -362,7 +409,14 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
         let (options, _) = prepared
             .setup()
             .thread_options(GuardianReviewSessionKind::TrunkNew, None)
-            .await;
+            .await?;
+        if matches!(route, CheckpointReviewRoute::Unchanged) {
+            let binding = options
+                .thread_extension_init
+                .get::<crate::client::RequiredModelAuthOwner>()
+                .expect("a reviewer that replays managed evidence must pin its transport");
+            assert!(binding.replays_opaque_checkpoint);
+        }
         assert!(
             options
                 .initial_history
@@ -385,6 +439,152 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
             Some("the account that produced the opaque parent checkpoint could not be verified")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_guardian_snapshot_keeps_its_checkpoint_account_in_forks_and_rollback()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (parent, turn, _events) =
+        crate::session::tests::make_session_and_context_with_auth_config_home_and_rx(
+            codex_login::CodexAuth::from_api_key("checkpoint-owner"),
+            Vec::new(),
+            home.path(),
+            |_| {},
+        )
+        .await;
+    let mut params = test_review_params().await;
+    params.spawn_config.model_provider_id = turn.model_provider_id().to_owned();
+    params.spawn_config.model_provider = turn.model_provider().info().clone();
+    params.reviewer_owner =
+        codex_model_provider::request_auth_owner(turn.model_provider().as_ref());
+    let owner = params
+        .reviewer_owner
+        .clone()
+        .expect("managed reviewer owner");
+    params.parent_context = GuardianReviewContext::from(Arc::clone(&turn));
+    params.parent_history = parent.clone_history().await;
+    params.parent_session = Arc::clone(&parent);
+    let prepared = setup::prepare_review(params).await?;
+
+    let checkpoint = serde_json::from_value(serde_json::json!({
+        "type": "compaction", "id": "cmp-reviewer", "encrypted_content": "committed review evidence"
+    }))?;
+    parent
+        .record_conversation_items(&turn, turn.model_info(), &[checkpoint])
+        .await;
+    let mut fork = parent.guardian_fork_history_with_account().await;
+    let items = fork.items.clone();
+    let RolloutItem::Compacted(compacted) = &mut fork.items[0] else {
+        panic!("reviewer snapshot must contain replacement history");
+    };
+    let saved_items = compacted
+        .replacement_history
+        .as_mut()
+        .expect("replacement history");
+    let saved_item = saved_items.last().expect("opaque checkpoint").clone();
+    let proof = crate::context_manager::CompactionCheckpointAccount {
+        item: Arc::new(saved_item.item.clone()),
+        provider_id: turn.model_provider_id().to_owned(),
+        provider: turn.model_provider(),
+        credential: crate::context_manager::CompactionCredential::Managed(owner.clone()),
+    };
+    saved_items.push(saved_item);
+
+    let (mut committed, _) = GuardianReviewState::for_session(
+        GuardianReviewSessionKind::TrunkNew,
+        /*snapshot*/ None,
+        codex_guardian_reviewer::ReviewerSelection::ReuseIfAvailable,
+        /*parent_compaction*/ None,
+    );
+    committed.commit_snapshot(
+        items,
+        fork.history_version,
+        /*checkpoint_recovery*/ None,
+    );
+    let verified = GuardianReviewForkSnapshot {
+        conversation: committed.conversation.snapshot().unwrap().clone(),
+        checkpoint_account: Some(proof.clone()),
+    };
+    committed.commit_snapshot(
+        fork.items,
+        fork.history_version,
+        /*checkpoint_recovery*/ None,
+    );
+    let multiple_checkpoints = GuardianReviewForkSnapshot {
+        conversation: committed.conversation.snapshot().unwrap().clone(),
+        checkpoint_account: Some(proof),
+    };
+    let other = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("different-checkpoint-owner"),
+    ));
+    let wrong_owner = crate::context_manager::CompactionCredential::Managed(other.auth_owner());
+    let mut wrong_proof = verified.clone();
+    wrong_proof.checkpoint_account.as_mut().unwrap().credential = wrong_owner;
+    let mut missing_proof = verified.clone();
+    missing_proof.checkpoint_account = None;
+
+    for kind in [
+        GuardianReviewSessionKind::EphemeralForked,
+        GuardianReviewSessionKind::TrunkNew,
+    ] {
+        let (options, _) = prepared
+            .setup()
+            .thread_options(kind, Some(verified.clone()))
+            .await?;
+        let binding = options
+            .thread_extension_init
+            .get::<crate::client::RequiredModelAuthOwner>()
+            .expect("verified snapshot must retain its account binding");
+        assert_eq!(binding.owner, owner);
+        assert!(binding.replays_opaque_checkpoint);
+
+        for snapshot in [&wrong_proof, &missing_proof, &multiple_checkpoints] {
+            let error = prepared
+                .setup()
+                .thread_options(kind, Some(snapshot.clone()))
+                .await
+                .err()
+                .expect("an unverified snapshot must not load");
+            assert_eq!(
+                setup::reviewer_unavailability_reason(&error),
+                Some(
+                    "the account that produced the opaque parent checkpoint could not be verified"
+                )
+            );
+        }
+    }
+
+    let attached = GuardianReviewHistoryFork {
+        history: verified.conversation.history().initial_history.clone(),
+        checkpoint_account: verified.checkpoint_account,
+    };
+    let setup = prepared.setup();
+    let (options, _) = setup.attached_thread_options(
+        GuardianReviewSessionKind::EphemeralForked,
+        Some(attached.clone()),
+    )?;
+    let binding = options
+        .thread_extension_init
+        .get::<crate::client::RequiredModelAuthOwner>()
+        .expect("an attached reviewer must pin its inherited checkpoint account");
+    assert_eq!(binding.owner, owner);
+    assert!(binding.replays_opaque_checkpoint);
+    let error = setup
+        .attached_thread_options(
+            GuardianReviewSessionKind::EphemeralForked,
+            Some(GuardianReviewHistoryFork {
+                checkpoint_account: None,
+                ..attached
+            }),
+        )
+        .err()
+        .expect("an attached reviewer must not load a checkpoint without proof");
+    assert_eq!(
+        setup::reviewer_unavailability_reason(&error),
+        Some("the account that produced the opaque parent checkpoint could not be verified")
+    );
     Ok(())
 }
 
@@ -670,6 +870,7 @@ async fn test_review_session() -> (
                 last_admitted_node_repl_response_sequence: 0,
                 pending_node_repl_evidence_admission: None,
             }),
+            committed_checkpoint_account: Default::default(),
         },
         tx_event,
         rx_sub,

@@ -69,6 +69,35 @@ fn auth_owner_generation_distinguishes_refreshes_from_identity_changes() {
 }
 
 #[test]
+fn header_auth_owns_only_the_current_credential_snapshot() {
+    let credential = |value| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "chatgpt-account-id",
+            http::HeaderValue::from_static("account"),
+        );
+        headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static(value),
+        );
+        CodexAuth::Headers(AuthHeaders::new(headers))
+    };
+    let original = credential("Bearer initial");
+    let manager = AuthManager::from_auth_for_testing(original.clone());
+    let owner = manager.auth_owner_for(&original).unwrap();
+    assert!(owner.is_current());
+
+    let replacement = credential("Bearer replacement");
+    manager.set_cached_auth(Some(replacement.clone()));
+    assert!(!owner.is_current());
+    assert!(manager.auth_owner_for(&original).is_none());
+    assert_eq!(
+        manager.auth_owner_for(&replacement),
+        Some(manager.auth_owner())
+    );
+}
+
+#[test]
 fn api_workload_identity_changes_retire_previous_owner() {
     let identity = ApiTokenMetadata {
         api_organization_id: "organization".into(),

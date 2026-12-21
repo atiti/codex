@@ -10,6 +10,8 @@ use codex_guardian_reviewer::ReviewDeadline;
 use std::sync::atomic::AtomicBool;
 
 use super::*;
+use crate::context_manager::CompactionCheckpointAccount;
+use crate::context_manager::CompactionCredential;
 use crate::guardian::input_budget::CheckpointRecovery;
 use crate::guardian::reviewer_profiles::ReviewerIdentity;
 use crate::guardian::reviewer_profiles::has_opaque_parent_checkpoint;
@@ -18,6 +20,7 @@ use codex_features::Feature;
 use codex_guardian_reviewer::ReviewerPool;
 use codex_guardian_reviewer::ReviewerRequest;
 use codex_guardian_reviewer::ReviewerSelection;
+use codex_history::RolloutItem;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 
 /// These sources can change accounts independently of the Codex auth manager.
@@ -32,6 +35,48 @@ pub(in crate::guardian) fn uses_unverifiable_credentials(info: &ModelProviderInf
 #[derive(Debug, thiserror::Error)]
 #[error("Guardian cannot verify the account that produced the opaque parent checkpoint")]
 struct ParentCheckpointOwnerUnavailable;
+
+fn is_opaque_checkpoint(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::Compaction {
+            encrypted_content, ..
+        }
+        | ResponseItem::ContextCompaction {
+            encrypted_content: Some(encrypted_content),
+            ..
+        } => !encrypted_content.is_empty(),
+        _ => false,
+    }
+}
+
+fn loaded_opaque_checkpoints(history: &InitialHistory) -> impl Iterator<Item = &ResponseItem> {
+    history.get_rollout_items().iter().flat_map(|item| {
+        let entries = match item {
+            RolloutItem::ResponseItem(entry) => std::slice::from_ref(entry),
+            RolloutItem::Compacted(compacted) => {
+                compacted.replacement_history.as_deref().unwrap_or_default()
+            }
+            _ => &[],
+        };
+        entries
+            .iter()
+            .map(|entry| &entry.item)
+            .filter(|item| is_opaque_checkpoint(item))
+    })
+}
+
+impl GuardianReviewSessionReuseKey {
+    fn compaction_credential(&self) -> Option<CompactionCredential> {
+        self.reviewer_owner
+            .clone()
+            .map(CompactionCredential::Managed)
+            .or_else(|| {
+                self.reviewer_static_credential
+                    .clone()
+                    .map(CompactionCredential::Static)
+            })
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("Guardian cannot verify the issuing static provider credentials")]
@@ -64,6 +109,7 @@ pub struct PreparedGuardianContext {
     context_policy: ReviewContextPolicy,
     key: GuardianReviewSessionReuseKey,
     parent_compaction: Option<codex_history::ResponseItemEnvelope>,
+    parent_checkpoint_account: Option<CompactionCheckpointAccount>,
     reviewer_selection: ReviewerSelection,
     pub history_reset: CancellationToken,
 }
@@ -145,17 +191,8 @@ impl PreparedGuardianContext {
         key.reviewer_static_credential = reviewer_static_credential;
         key.bridge_binding = bridge_binding;
         key.external_actor_bridge_binding = external_actor_bridge_binding;
-        if let Some(checkpoint) = &parent_compaction {
-            use crate::context_manager::CompactionCredential;
-            let credential = key
-                .reviewer_owner
-                .clone()
-                .map(CompactionCredential::Managed)
-                .or_else(|| {
-                    key.reviewer_static_credential
-                        .clone()
-                        .map(CompactionCredential::Static)
-                });
+        let parent_checkpoint_account = if let Some(checkpoint) = &parent_compaction {
+            let credential = key.compaction_credential();
             let verified = key.shares_parent_provider_owner(&context)
                 && credential.as_ref().is_some_and(|credential| {
                     history
@@ -175,7 +212,10 @@ impl PreparedGuardianContext {
             if !verified {
                 return Err(ParentCheckpointOwnerUnavailable.into());
             }
-        }
+            history.compaction_checkpoint_account.clone()
+        } else {
+            None
+        };
         // A different provider or account needs portable evidence. Discarding an opaque
         // checkpoint can also discard the only copy of a restriction or authorization.
         let requires_account_bound_evidence = context.encrypted_mcp_call.is_some()
@@ -224,6 +264,7 @@ impl PreparedGuardianContext {
             context_policy,
             key,
             parent_compaction,
+            parent_checkpoint_account,
             reviewer_selection: ReviewerSelection::ReuseIfAvailable,
             history_reset,
         })
@@ -279,13 +320,44 @@ impl PreparedGuardianContext {
         &self,
         kind: GuardianReviewSessionKind,
         snapshot: Option<GuardianReviewForkSnapshot>,
-    ) -> (crate::StartThreadOptions, GuardianReviewState) {
+    ) -> anyhow::Result<(crate::StartThreadOptions, GuardianReviewState)> {
+        let (snapshot, snapshot_account) = snapshot.map_or((None, None), |snapshot| {
+            (Some(snapshot.conversation), snapshot.checkpoint_account)
+        });
         let (state, initial_history) = GuardianReviewState::for_session(
             kind,
             snapshot,
             self.reviewer_selection,
             self.parent_compaction.as_ref(),
         );
+        self.options_for_history(state, initial_history, snapshot_account)
+    }
+
+    /// Attached reviewers use their own evidence source and can fork their live model window.
+    /// The fork's transport binding must be determined before handing history to ThreadManager.
+    pub fn attached_thread_options(
+        &self,
+        kind: GuardianReviewSessionKind,
+        history: Option<GuardianReviewHistoryFork>,
+    ) -> anyhow::Result<(crate::StartThreadOptions, GuardianReviewState)> {
+        let (history, account) = history.map_or((None, None), |fork| {
+            (Some(fork.history), fork.checkpoint_account)
+        });
+        let (state, _) = GuardianReviewState::for_session(
+            kind,
+            /*snapshot*/ None,
+            self.reviewer_selection,
+            /*parent_compaction*/ None,
+        );
+        self.options_for_history(state, history, account)
+    }
+
+    fn options_for_history(
+        &self,
+        state: GuardianReviewState,
+        initial_history: Option<InitialHistory>,
+        snapshot_account: Option<CompactionCheckpointAccount>,
+    ) -> anyhow::Result<(crate::StartThreadOptions, GuardianReviewState)> {
         let mut config = self.config.clone();
         if self.inference.is_none() {
             config.model_provider.supports_websockets &= self
@@ -365,10 +437,55 @@ impl PreparedGuardianContext {
                     credential.clone(),
                 ));
         }
+        let checkpoint_account = {
+            let mut opaque_checkpoints = loaded_opaque_checkpoints(&options.initial_history);
+            if let Some(checkpoint) = opaque_checkpoints.next() {
+                let mut proof = if state.fresh_parent_checkpoint {
+                    self.parent_checkpoint_account.clone()
+                } else {
+                    snapshot_account
+                }
+                .ok_or(ParentCheckpointOwnerUnavailable)?;
+                let provider = self.inference.as_ref().map_or_else(
+                    || {
+                        codex_model_provider::create_model_provider(
+                            options.config.model_provider.clone(),
+                            Some(Arc::clone(&self.auth_manager)),
+                        )
+                    },
+                    |inference| Arc::clone(&inference.provider),
+                );
+                let mut issuing_info = proof.provider.info().clone();
+                // Reviewers use their own retry policy and can disable WebSockets.
+                // These transport settings do not select a destination or account.
+                issuing_info.supports_websockets = provider.info().supports_websockets;
+                issuing_info.request_max_retries = provider.info().request_max_retries;
+                issuing_info.stream_max_retries = provider.info().stream_max_retries;
+                if opaque_checkpoints.next().is_some()
+                    || checkpoint != proof.item.as_ref()
+                    || options.config.model_provider_id != proof.provider_id
+                    || &issuing_info != provider.info()
+                    || self.key.compaction_credential().as_ref() != Some(&proof.credential)
+                    || !proof.credential.is_current(&provider)
+                {
+                    return Err(ParentCheckpointOwnerUnavailable.into());
+                }
+                proof.provider = provider;
+                Some(proof)
+            } else {
+                None
+            }
+        };
         if let Some(owner) = &self.key.reviewer_owner {
             options
                 .thread_extension_init
-                .insert(crate::client::RequiredModelAuthOwner(owner.clone()));
+                .insert(crate::client::RequiredModelAuthOwner {
+                    owner: owner.clone(),
+                    replays_opaque_checkpoint: checkpoint_account.is_some(),
+                });
+        }
+        if let Some(proof) = checkpoint_account {
+            options.thread_extension_init.insert(proof);
         }
         if let Some(inference) = &self.inference {
             options
@@ -377,7 +494,7 @@ impl PreparedGuardianContext {
                     inference,
                 )));
         }
-        (options, state)
+        Ok((options, state))
     }
 
     /// Binds context bookkeeping to an agent that Guardian has already started.
@@ -390,6 +507,12 @@ impl PreparedGuardianContext {
     ) -> GuardianReviewSession {
         let session = Arc::clone(&thread.session);
         let extensions = &session.services.thread_extension_data;
+        let checkpoint_account = extensions.remove::<CompactionCheckpointAccount>();
+        if let Some(proof) = &checkpoint_account {
+            session
+                .restore_guardian_checkpoint_account(proof.as_ref().clone())
+                .await;
+        }
         // Compaction can replay encrypted history between verdicts on this reviewer.
         if let Some((_, declaration)) = &context.encrypted_namespace {
             extensions.insert_arc(Arc::clone(declaration));
@@ -446,6 +569,9 @@ impl PreparedGuardianContext {
             cancel_token: cancellation,
             reuse_key: context,
             state: Mutex::new(state),
+            committed_checkpoint_account: std::sync::Mutex::new(
+                checkpoint_account.as_deref().cloned(),
+            ),
         }
     }
 }
@@ -517,9 +643,8 @@ impl ReviewerRequest for PreparedReview {
             && matches!(result.outcome, GuardianReviewSessionOutcome::Completed(_))
             && !matches!(kind, GuardianReviewSessionKind::EphemeralForked)
         {
-            let items = session.session.guardian_fork_history().await;
-            let history_version = session.session.clone_history().await.history_version();
-            Some((items, history_version, session.state.lock().await))
+            let history = session.session.guardian_fork_history_with_account().await;
+            Some((history, session.state.lock().await))
         } else {
             None
         };
@@ -651,10 +776,13 @@ impl ReviewerRequest for PreparedReview {
                 .approval_boundary
                 .set(session.approval_boundary(fence));
         }
-        if !recovered_denial && let Some((items, history_version, mut state)) = checkpoint {
+        if !recovered_denial
+            && let Some((history, mut state)) = checkpoint
+            && let Ok(mut proof) = session.committed_checkpoint_account.lock()
+        {
             state.commit_snapshot(
-                items,
-                history_version,
+                history.items,
+                history.history_version,
                 session
                     .session
                     .services
@@ -662,6 +790,7 @@ impl ReviewerRequest for PreparedReview {
                     .get::<CheckpointRecovery>()
                     .as_deref(),
             );
+            *proof = history.checkpoint_account;
         }
         result
     }

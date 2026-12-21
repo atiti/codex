@@ -27,6 +27,11 @@ pub(super) fn same_source(previous: Option<&CodexAuth>, current: Option<&CodexAu
     {
         return previous.record() == current.record();
     }
+    // Header credentials are opaque. Matching account headers alone does not
+    // establish that the credential snapshot came from the same source.
+    if let (CodexAuth::Headers(previous), CodexAuth::Headers(current)) = (previous, current) {
+        return previous == current;
+    }
     let (Ok(previous_token), Ok(current_token)) = (previous.get_token(), current.get_token())
     else {
         return false;

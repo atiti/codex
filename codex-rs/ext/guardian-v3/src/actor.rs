@@ -9,6 +9,7 @@ use codex_analytics::GuardianReviewSessionKind;
 use codex_core::CodexThread;
 use codex_core::ThreadManager;
 use codex_core::guardian_review::AttachedReviewer;
+use codex_core::guardian_review::GuardianReviewHistoryFork;
 use codex_core::guardian_review::GuardianReviewSession;
 use codex_core::guardian_review::PreparedAssessment;
 use codex_core::guardian_review::PreparedGuardianContext;
@@ -17,7 +18,6 @@ use codex_core::guardian_review::ReviewRetrieval;
 use codex_core::guardian_review::prepare_review_prewarm;
 use codex_guardian_reviewer::ReviewerTasks;
 use codex_guardian_reviewer::SessionDisposition;
-use codex_history::InitialHistory;
 use codex_message_board::AgentMessageBoard;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
@@ -53,7 +53,7 @@ pub struct ActorReviewer {
 #[derive(Clone)]
 struct ForkPoint {
     runtime: Arc<GuardianReviewSession>,
-    history: Arc<InitialHistory>,
+    history: Arc<GuardianReviewHistoryFork>,
     has_prior_review_context: bool,
     // Number of posts already included in this history.
     delivered: usize,
@@ -292,7 +292,7 @@ impl ActorReviewer {
             ((*point.history).clone(), point.delivered)
         } else {
             // A fresh conversation replays the actor's inbox just like a replacement reviewer.
-            (InitialHistory::New, 0)
+            (GuardianReviewHistoryFork::default(), 0)
         };
         drop(point);
         let mut conversation = Conversation::start(
@@ -367,7 +367,7 @@ impl ActorReviewer {
             let has_prior_review_context =
                 matches!(conversation.kind, GuardianReviewSessionKind::TrunkReused);
             let history = if !has_prior_review_context && conversation.delivered == 0 {
-                InitialHistory::New
+                GuardianReviewHistoryFork::default()
             } else {
                 conversation.runtime.fork_history().await
             };

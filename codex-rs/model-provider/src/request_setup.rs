@@ -192,6 +192,11 @@ pub async fn resolve_request(
 ) -> Result<ResolvedProviderRequest> {
     let check_auth = provider.runtime_auth().is_none()
         && crate::provider_uses_first_party_auth_path(provider.info());
+    // Static and unauthenticated routes can have an ambient login manager for
+    // other purposes. Its revision does not describe this request's credential.
+    // Command and gateway transports still need their existing cache revisions.
+    let track_local_revision =
+        check_auth || provider.info().auth.is_some() || provider.info().gateway_oauth.is_some();
     crate::prepare_provider_request(provider, check_auth, |state| {
         let scope = scope.clone();
         let http_client_factory = http_client_factory.clone();
@@ -239,9 +244,9 @@ pub async fn resolve_request(
                     .as_ref()
                     .map(|selected| selected.auth_owner().clone())
                     .or(owner),
-                auth_revision: runtime_state
-                    .map(|state| state.generation)
-                    .or(state.map(|state| state.generation)),
+                auth_revision: runtime_state.map(|state| state.generation).or(state
+                    .filter(|_| track_local_revision)
+                    .map(|state| state.generation)),
                 api_provider,
                 redirect_policy: if provider
                     .info()

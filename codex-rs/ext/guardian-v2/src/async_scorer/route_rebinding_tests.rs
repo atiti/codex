@@ -240,7 +240,8 @@ if provider:
                 tokio::task::yield_now().await;
             }
         })
-        .await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("classifier {reviewer} did not reach {provider}"))?;
         previous = Some(route);
     }
     test.codex.shutdown_and_wait().await?;
@@ -619,9 +620,18 @@ async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Resu
     assert_eq!(sampler_config.classifier_model, MODEL);
     let sampler = LunaSampler::with_expected_owner(sampler_config, route.reviewer_owner().cloned());
 
+    let assert_no_transcript = || async {
+        // A hosted reviewer can fetch its model catalog independently of a
+        // review. No classification or other request body may reach it.
+        for request in reviewer.received_requests().await.unwrap() {
+            assert_eq!(request.method, http::Method::GET);
+            assert!(request.url.path().ends_with("/models"));
+            assert!(request.body.is_empty());
+        }
+    };
     let blocked = async {
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, verification_started).await??;
-        assert!(reviewer.received_requests().await.unwrap().is_empty());
+        assert_no_transcript().await;
         release.send(())?;
         Ok::<(), anyhow::Error>(())
     };
@@ -631,7 +641,7 @@ async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Resu
         classification,
         Err(LunaSamplerError::IssuerReceiptStale)
     ));
-    assert!(reviewer.received_requests().await.unwrap().is_empty());
+    assert_no_transcript().await;
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }

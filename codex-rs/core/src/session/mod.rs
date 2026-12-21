@@ -4681,16 +4681,21 @@ impl Session {
                     .task
                     .as_ref()
                     .filter(|task| task.turn_context.sub_id == step_context.turn.sub_id)
-                    .map(|_| Arc::clone(&active_turn.turn_state))
+                    .map(|task| {
+                        let (provider_id, provider) = task.turn_context.model_provider_route();
+                        let settings = task.turn_context.next_step_settings.load();
+                        crate::GuardianAsyncRoute::reconcile(
+                            &task.turn_context.config,
+                            &provider_id,
+                            &provider,
+                            Some(&settings.model_info),
+                            &self.services.thread_extension_data,
+                        );
+                        Arc::clone(&active_turn.turn_state)
+                    })
             })
         };
         if let Some(turn_state) = turn_state {
-            crate::GuardianAsyncRoute::retire_if_changed(
-                &self.services.thread_extension_data,
-                &step_context.model_provider_id,
-                &step_context.model_provider,
-                step_context.model_provider_owner.as_ref(),
-            );
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
         }
     }
@@ -5104,6 +5109,7 @@ impl Session {
             worker_self_stop: None,
             issuing_response: None,
             issuing_bridge_endpoint: None,
+            static_guardian_credential: None,
             serving_assessment: None,
             guardian_probe: None,
             hook_rewrote_input: false,
@@ -5433,6 +5439,7 @@ impl Session {
                         items,
                         world_state_baseline,
                         metadata: CompactedHistoryMetadata {
+                            checkpoint_account: None,
                             input_goal_ids: Default::default(),
                             message: String::new(),
                             model_provider_id: turn_context.model_provider_id(),
@@ -5519,6 +5526,13 @@ impl Session {
                     reviewer_compaction_hash: metadata.reviewer_compaction_hash,
                 },
             );
+            if let Some(proof) = metadata.checkpoint_account
+                && proof.credential.is_current(&proof.provider)
+                && codex_history::CompactionCheckpoint::latest(state.history.annotated_items())
+                    .is_some_and(|checkpoint| checkpoint.item == proof.item.as_ref())
+            {
+                state.history.compaction_checkpoint_account = Some(proof);
+            }
             state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
             state
                 .history
@@ -6094,6 +6108,7 @@ impl Session {
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryInstallation::Complete(
                 CompactedHistoryMetadata {
+                    checkpoint_account: None,
                     input_goal_ids,
                     message: String::new(),
                     window_number,

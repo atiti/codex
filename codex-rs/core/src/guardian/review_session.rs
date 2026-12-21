@@ -8,6 +8,7 @@ mod feedback;
 #[path = "review_session_setup.rs"]
 mod setup;
 pub use setup::PreparedGuardianContext;
+pub(super) use setup::StaticGuardianReviewUnavailable;
 pub use setup::prepare_review_prewarm;
 pub(super) use setup::reviewer_unavailability_reason;
 pub(crate) use setup::run_guardian_review_session;
@@ -109,6 +110,7 @@ pub(crate) use codex_guardian_reviewer::GuardianReviewSessionOutcome;
 
 pub(crate) struct GuardianReviewSessionParams {
     pub(super) reviewer_owner: Option<codex_login::AuthOwner>,
+    pub(super) reviewer_static_credential: Option<codex_model_provider::StaticGuardianCredential>,
     pub(crate) parent_session: Arc<Session>,
     pub(crate) parent_context: GuardianReviewContext,
     // Checkpoint selection and thread-owned prompt evidence must use the same history.
@@ -151,6 +153,7 @@ pub struct GuardianReviewSessionReuseKey {
     parent_history_version: u64,
     parent_reset_version: u64,
     reviewer_owner: Option<codex_login::AuthOwner>,
+    reviewer_static_credential: Option<codex_model_provider::StaticGuardianCredential>,
     bridge_binding: Option<crate::client::GuardianBridgeReviewBinding>,
     // Unknown external credential sources cannot safely share reviewer history.
     unverified_owner_nonce: Option<u64>,
@@ -188,10 +191,16 @@ impl GuardianReviewSessionReuseKey {
     fn shares_parent_provider_owner(&self, context: &GuardianReviewContext) -> bool {
         self.model_provider_id == context.model_provider_id()
             && self.model_provider.base_url == context.model_provider().info().base_url
-            && matches!(
+            && (matches!(
                 (&self.reviewer_owner, &context.model_provider_owner),
                 (Some(reviewer), Some(issuer)) if reviewer == issuer && reviewer.is_current()
-            )
+            ) || self
+                .reviewer_static_credential
+                .as_ref()
+                .is_some_and(|credential| {
+                    context.static_guardian_credential() == Some(credential)
+                        && credential.is_current(context.model_provider().as_ref())
+                }))
     }
 
     fn from_spawn_config(
@@ -205,6 +214,7 @@ impl GuardianReviewSessionReuseKey {
             root_review_version: None,
             parent_reset_version: 0,
             reviewer_owner: None,
+            reviewer_static_credential: None,
             bridge_binding: None,
             unverified_owner_nonce: None,
             encrypted_namespace: None,
@@ -830,6 +840,11 @@ pub(super) struct PreparedVerdictTurn {
 impl GuardianReviewSession {
     pub(super) fn review_accounts_are_current(&self, context: &GuardianReviewContext) -> bool {
         context.model_provider_owner_is_current()
+            && self
+                .session
+                .services
+                .model_client
+                .static_guardian_credential_is_current()
             && self
                 .reuse_key
                 .reviewer_owner

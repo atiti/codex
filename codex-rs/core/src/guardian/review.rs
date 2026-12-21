@@ -111,6 +111,7 @@ pub(super) struct GuardianReviewSessionConfig {
     pub(super) spawn_config: crate::config::Config,
     pub(super) routed_auth_manager: Option<Arc<AuthManager>>,
     pub(super) reviewer_owner: Option<codex_login::AuthOwner>,
+    pub(super) reviewer_static_credential: Option<codex_model_provider::StaticGuardianCredential>,
     pub(super) node_repl_policy: GuardianNodeReplPolicy,
     review_model: ReviewModel,
     deny_threshold_basis_points: Option<u16>,
@@ -181,6 +182,15 @@ pub(super) async fn guardian_review_session_config(
     } else {
         None
     };
+    let reviewer_static_credential =
+        codex_model_provider::StaticGuardianCredential::capture(effective_provider);
+    if let Some(expected) = &reviewer_static_credential
+        && provider_id == context.model_provider_id()
+        && effective_provider.info() == context.model_provider().info()
+        && context.static_guardian_credential() != Some(expected)
+    {
+        return Err(super::review_session::StaticGuardianReviewUnavailable.into());
+    }
     let network_proxy = session.services.network_proxy.load_full();
     let live_network_config = match network_proxy.as_ref() {
         Some(network_proxy) => Some(network_proxy.proxy().current_cfg().await?),
@@ -211,7 +221,7 @@ pub(super) async fn guardian_review_session_config(
         None
     };
     let mut reviewer_config = (reviewer_config.0)(&routed_config)?;
-    let (reasoning_summary, personality) = if let Some(inference) = inference {
+    let (reasoning_summary, personality) = if let Some(inference) = &inference {
         inference.configure_reviewer(&mut reviewer_config);
         (Default::default(), None)
     } else {
@@ -272,6 +282,7 @@ pub(super) async fn guardian_review_session_config(
         spawn_config,
         routed_auth_manager,
         reviewer_owner,
+        reviewer_static_credential,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(model_messages),
         deny_threshold_basis_points,
         review_model,
@@ -309,6 +320,7 @@ impl ReviewInput {
             spawn_config: config.spawn_config,
             routed_auth_manager: config.routed_auth_manager,
             reviewer_owner: config.reviewer_owner,
+            reviewer_static_credential: config.reviewer_static_credential,
             node_repl_policy: config.node_repl_policy,
             request: self.request,
             category,
@@ -409,7 +421,12 @@ async fn run_guardian_review_session_before_deadline(
         Ok(Ok(session_config)) => session_config,
         Ok(Err(err)) => {
             return (
-                GuardianReviewOutcome::Error(GuardianReviewError::prompt_build(err)),
+                GuardianReviewOutcome::Error(
+                    super::review_session::reviewer_unavailability_reason(&err).map_or_else(
+                        || GuardianReviewError::prompt_build(err),
+                        |reason| GuardianReviewError::ReviewerUnavailable { reason },
+                    ),
+                ),
                 GuardianReviewAnalyticsResult::without_session(),
             );
         }

@@ -2299,6 +2299,7 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
             crate::context::world_state::WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             crate::compact::CompactedHistoryMetadata {
+                checkpoint_account: None,
                 input_goal_ids: Default::default(),
                 message: String::new(),
                 window_number,

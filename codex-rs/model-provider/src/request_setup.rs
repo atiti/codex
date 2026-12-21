@@ -3,10 +3,12 @@
 use crate::ModelProvider;
 use crate::ProviderAuthScope;
 use crate::ResolvedProviderAuth;
+use crate::StaticGuardianCredential;
 use crate::WorkspaceRoutingContext;
 use crate::auth::bearer_auth_for_provider;
 use crate::auth::resolve_provider_auth;
 use crate::auth::resolve_provider_auth_for_scope;
+use crate::static_guardian_credential::StaticGuardianRequestAuth;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::Provider;
 use codex_api::ReqwestTransport;
@@ -21,6 +23,7 @@ use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::create_client_for_route;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_runtime_agent_instance::RuntimeAuth;
 use codex_runtime_agent_instance::RuntimeAuthManager;
@@ -94,7 +97,13 @@ pub fn request_auth_owner(provider: &dyn ModelProvider) -> Option<AuthOwner> {
                 .ok()
                 .map(|binding| binding.auth_owner())
         }
-        None => credentials.map(|manager| manager.auth_owner()),
+        None if crate::provider_uses_first_party_auth_path(provider.info())
+            && provider.info().gateway_oauth.is_none() =>
+        {
+            let manager = credentials?;
+            manager.auth_owner_for(&manager.auth_cached()?)
+        }
+        None => None,
     }
 }
 
@@ -111,6 +120,45 @@ pub struct ResolvedProviderRequest {
 }
 
 impl ResolvedProviderRequest {
+    /// Proof derived from this request's resolved static credentials and destination.
+    pub fn static_guardian_credential(
+        &self,
+        provider: &dyn ModelProvider,
+    ) -> Option<StaticGuardianCredential> {
+        if !provider.supports_static_guardian_credentials()
+            || self.auth_owner.is_some()
+            || self.runtime_id.is_some()
+        {
+            return None;
+        }
+        StaticGuardianCredential::from_resolved(
+            provider.info(),
+            &self.api_provider,
+            self.api_auth.as_ref(),
+        )
+    }
+
+    /// Pin the resolved transport to its issuing static credential before sending evidence.
+    pub fn require_static_guardian_credential(
+        &mut self,
+        provider: &dyn ModelProvider,
+        expected: &StaticGuardianCredential,
+    ) -> Result<()> {
+        if self.static_guardian_credential(provider).as_ref() != Some(expected)
+            || !expected.is_current(provider)
+        {
+            return Err(CodexErr::TurnAborted);
+        }
+        self.api_auth = Arc::new(StaticGuardianRequestAuth {
+            identity: expected.clone(),
+            info: provider.info().clone(),
+            provider: self.api_provider.clone(),
+            inner: Arc::clone(&self.api_auth),
+        });
+        self.redirect_policy = ClientRedirectPolicy::Reject;
+        Ok(())
+    }
+
     pub fn http_transport(&self, endpoint: &str) -> Result<ReqwestTransport> {
         let redirect_policy = if self
             .api_provider
@@ -147,11 +195,18 @@ pub async fn resolve_request(
     crate::prepare_provider_request(provider, check_auth, |state| {
         let scope = scope.clone();
         let http_client_factory = http_client_factory.clone();
-        let owner = state
-            .and_then(|_| provider.auth_manager())
-            .map(|manager| manager.auth_owner());
         async move {
             let (api_provider, resolved_auth) = provider.request_provider_and_auth(scope).await?;
+            // Routing may consult ambient auth even when the request uses its own key.
+            // Only the credential selected by the managed auth path can claim its owner.
+            let owner = if check_auth && provider.info().gateway_oauth.is_none() {
+                resolved_auth
+                    .credential
+                    .as_ref()
+                    .and_then(|credential| provider.auth_manager()?.auth_owner_for(credential))
+            } else {
+                None
+            };
             let auth = match &resolved_auth.credential {
                 Some(auth) => Some(auth.clone()),
                 None => provider.auth().await,

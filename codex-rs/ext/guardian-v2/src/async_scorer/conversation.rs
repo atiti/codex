@@ -49,7 +49,7 @@ pub(super) struct ConversationBackend {
     revision: u64,
     pub(super) progress: Arc<GuardianV2ScoreProgress>,
     history: Arc<Mutex<Option<Arc<CompletedConversation>>>>,
-    sampler: Arc<LunaSampler>,
+    pub(super) sampler: Arc<LunaSampler>,
     capacity: Arc<Mutex<Arc<Semaphore>>>,
     generation: Arc<()>,
     active: watch::Sender<bool>,
@@ -154,13 +154,11 @@ impl ConversationBackend {
 
     fn retire(thread: &ExtensionData) -> Option<watch::Sender<bool>> {
         let owner = thread.remove::<Mutex<Arc<Self>>>()?;
-        let active = owner
+        let backend = owner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .clone();
-        active.send_replace(/*value*/ false);
-        Some(active)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        backend.invalidate_binding();
+        Some(backend.active.clone())
     }
 
     pub(super) async fn stop(thread: &ExtensionData) {
@@ -183,8 +181,9 @@ impl ConversationBackend {
         let config = turn.get::<Config>()?;
         if let Some(backend) = turn.get::<Self>()
             && backend.revision == config.guardian_policy_revision
+            && backend.is_active()
         {
-            return backend.is_active().then_some(backend);
+            return Some(backend);
         }
         let owner = thread.get::<Mutex<Arc<Self>>>()?;
         let mut latest = owner
@@ -196,6 +195,7 @@ impl ConversationBackend {
         // Serialize first use so all producers and consumers of one turn share its backend.
         if let Some(backend) = turn.get::<Self>()
             && backend.revision == config.guardian_policy_revision
+            && backend.is_active()
         {
             return Some(backend);
         }
@@ -230,6 +230,10 @@ impl ConversationBackend {
 
     fn is_active(&self) -> bool {
         *self.active.borrow()
+            && self
+                .binding
+                .as_ref()
+                .is_none_or(|binding| binding.is_current())
     }
 
     pub(super) fn reserve(
@@ -261,6 +265,9 @@ impl ConversationBackend {
 }
 
 impl Reservation {
+    pub(super) fn sampler(&self) -> &Arc<LunaSampler> {
+        &self.sampler
+    }
     async fn validate_authorization(
         &self,
         authorization: &ScoreAuthorization,
@@ -417,6 +424,7 @@ impl PreparedConversation {
         self.sampling.usage = Some(Arc::new(super::sampler::ClassifierUsage {
             thread: Arc::clone(&self.thread),
             parent_turn_id: self.sampling.parent_turn_id.clone(),
+            model: self.reservation.sampler.model().to_owned(),
             _active: active.clone(),
         }));
         let sample = ConversationSample {

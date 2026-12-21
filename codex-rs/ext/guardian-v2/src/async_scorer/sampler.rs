@@ -47,6 +47,9 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// Host-owned provider, authentication, and attribution for one Luna connection.
 pub struct LunaSamplerConfig {
+    pub classifier_model: String,
+    pub static_credential: Option<codex_model_provider::StaticGuardianCredential>,
+    pub bridge: Option<codex_core::GuardianAsyncBridge>,
     pub quote_guardian_replies: bool,
     /// Provider and credentials selected for the owning thread.
     pub provider: SharedModelProvider,
@@ -72,7 +75,6 @@ pub struct LunaSamplerConfig {
     pub service_tier: Option<String>,
     /// Host-selected catalog, initialized when scoring needs Luna metadata.
     pub(super) guardian_catalog: Option<SharedModelsManager>,
-    /// Luna model's host-resolved encrypted-compaction compatibility hash.
     /// Complete input allowance resolved for the classifier model.
     pub max_input_tokens: usize,
     /// Host-provided metrics capability with the owning session's attribution.
@@ -83,6 +85,7 @@ pub struct LunaSamplerConfig {
 pub(super) struct ClassifierUsage {
     pub(super) thread: Arc<codex_core::CodexThread>,
     pub(super) parent_turn_id: String,
+    pub(super) model: String,
     pub(super) _active: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -211,6 +214,21 @@ impl LunaSampler {
         }))
     }
 
+    pub(super) async fn verify_issuing_bridge(&self) -> bool {
+        match self.config.bridge.as_ref() {
+            Some(bridge) => bridge.verify().await,
+            None => true,
+        }
+    }
+
+    pub(super) fn has_bridge_receipt(&self) -> bool {
+        self.config.bridge.is_some()
+    }
+
+    pub(super) fn model(&self) -> &str {
+        &self.config.classifier_model
+    }
+
     pub(super) fn max_input_tokens(&self) -> usize {
         self.config.max_input_tokens
     }
@@ -277,7 +295,7 @@ impl LunaSampler {
     ) -> execution::SamplingExecution {
         let api_request = ResponsesApiRequest {
             request_country: Default::default(),
-            model: MODEL.to_owned(),
+            model: self.config.classifier_model.clone(),
             input,
             tools: None,
             tool_choice: "none".to_owned(),
@@ -329,7 +347,14 @@ impl LunaSampler {
         let auth_owner = self.expected_owner.clone().or_else(|| {
             // Direct sampler tests can exercise unbound transport and credential refresh.
             #[cfg(test)]
-            return self.auth_owner();
+            return (self.config.static_credential.is_none()
+                && !self
+                    .config
+                    .bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.reviews_on_bridge()))
+            .then(|| self.auth_owner())
+            .flatten();
             #[cfg(not(test))]
             None
         });

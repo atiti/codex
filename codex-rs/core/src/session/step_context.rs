@@ -49,6 +49,8 @@ pub(crate) struct StepContext {
     /// Response that issued this invocation, captured before the tool can be queued.
     pub(crate) issuing_response: Option<Arc<crate::guardian::ParentResponse>>,
     pub(crate) issuing_bridge_endpoint: Option<crate::client::GuardianBridgeEndpoint>,
+    /// Direct static credential used by the response issuing this tool call.
+    pub(crate) static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     /// Final serving value for this invocation; retained by its code cell across waits.
     pub(crate) serving_assessment: Option<Arc<crate::guardian::ServingAssessment>>,
     /// Existing serving review flag, retained only for shadow logging.

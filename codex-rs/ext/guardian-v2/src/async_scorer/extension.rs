@@ -50,6 +50,12 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                 return;
             }
 
+            input
+                .thread_store
+                .insert(super::startup::ClassifierStartup {
+                    session_source: input.session_source.clone(),
+                    metrics: input.extension_metrics.clone(),
+                });
             let has_explicit_guardian_provider = input.config.guardian_model_provider.is_some();
             let model = if has_explicit_guardian_provider {
                 None
@@ -77,12 +83,20 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
             let binding = input
                 .thread_store
                 .get::<codex_extension_api::GuardianProviderBinding>();
-            let reviewer_owner = input
+            let route = input
                 .thread_store
                 .get::<GuardianAsyncRoute>()
-                .map(|route| route.reviewer_owner().clone());
+                .filter(|route| {
+                    // In-process fixture calls may supply another transport.
+                    !cfg!(test)
+                        || input.config.guardian_model_provider.is_some()
+                        || input.config.model_provider == *route.reviewer_provider().info()
+                });
+            let reviewer_owner = route
+                .as_ref()
+                .and_then(|route| route.reviewer_owner().cloned());
             let scoring_enabled = policy.scoring_enabled()
-                && (reviewer_owner.is_some() || cfg!(test))
+                && (route.is_some() || cfg!(test))
                 && binding.as_ref().is_some_and(|binding| binding.is_current());
             let should_start_scoring = scoring_enabled
                 && background_scoring_allowed(input.config.approvals_reviewer, || {
@@ -95,17 +109,18 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                             .map(|environment| &environment.config),
                     )
                 });
-            let sampler_config = match super::startup::sampler_config(&input).await {
-                Ok(config) => config,
-                Err(error) => {
-                    self.event_sink.emit_warning(ExtensionWarning {
-                        thread_id,
-                        turn_id: None,
-                        message: format!("Guardian inference setup failed: {error}"),
-                    });
-                    return;
-                }
-            };
+            let sampler_config =
+                match super::startup::sampler_config(&input, route.as_deref()).await {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.event_sink.emit_warning(ExtensionWarning {
+                            thread_id,
+                            turn_id: None,
+                            message: format!("Guardian inference setup failed: {error}"),
+                        });
+                        return;
+                    }
+                };
 
             if scoring_enabled && guardian_config.transcript.include_images {
                 input

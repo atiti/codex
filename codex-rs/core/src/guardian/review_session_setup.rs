@@ -33,6 +33,10 @@ pub(in crate::guardian) fn uses_unverifiable_credentials(info: &ModelProviderInf
 #[error("Guardian cannot verify the account that produced the opaque parent checkpoint")]
 struct ParentCheckpointOwnerUnavailable;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Guardian cannot verify the issuing static provider credentials")]
+pub(in crate::guardian) struct StaticGuardianReviewUnavailable;
+
 pub(in crate::guardian) const BRIDGE_BINDING_UNAVAILABLE_REASON: &str =
     "the configured Claude bridge could not verify the reviewer account";
 
@@ -41,6 +45,8 @@ pub(in crate::guardian) fn reviewer_unavailability_reason(
 ) -> Option<&'static str> {
     if error.is::<ParentCheckpointOwnerUnavailable>() {
         Some("the account that produced the opaque parent checkpoint could not be verified")
+    } else if error.is::<StaticGuardianReviewUnavailable>() {
+        Some("the issuing static provider credentials could not be verified")
     } else if error.is::<crate::guardian::GuardianBridgeReviewUnavailable>() {
         Some(BRIDGE_BINDING_UNAVAILABLE_REASON)
     } else {
@@ -74,6 +80,7 @@ impl PreparedGuardianContext {
         reviewer: Option<&ReviewerIdentity>,
         routed_auth_manager: Option<Arc<codex_login::AuthManager>>,
         reviewer_owner: Option<codex_login::AuthOwner>,
+        reviewer_static_credential: Option<codex_model_provider::StaticGuardianCredential>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             context.model_provider_owner_is_current(),
@@ -110,18 +117,6 @@ impl PreparedGuardianContext {
             None
         };
         let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
-        // History records the producing provider, but never the credential generation.
-        // A current reviewer matching the issuing account does not establish who compacted it.
-        if parent_compaction.is_some() {
-            anyhow::ensure!(
-                context.model_provider_owner_is_current()
-                    && reviewer_owner
-                        .as_ref()
-                        .is_none_or(codex_login::AuthOwner::is_current),
-                "reviewer credential owner changed during preparation"
-            );
-            return Err(ParentCheckpointOwnerUnavailable.into());
-        }
         anyhow::ensure!(
             reviewer.is_none_or(|reviewer| reviewer.is_current(context.turn())),
             "reviewer provider or account changed during preparation"
@@ -142,7 +137,39 @@ impl PreparedGuardianContext {
         key.root_review_version = root_review_version;
         key.parent_reset_version = history.reset_version;
         key.reviewer_owner = reviewer_owner;
+        key.reviewer_static_credential = reviewer_static_credential;
         key.bridge_binding = bridge_binding;
+        if let Some(checkpoint) = &parent_compaction {
+            use crate::context_manager::CompactionCredential;
+            let credential = key
+                .reviewer_owner
+                .clone()
+                .map(CompactionCredential::Managed)
+                .or_else(|| {
+                    key.reviewer_static_credential
+                        .clone()
+                        .map(CompactionCredential::Static)
+                });
+            let verified = key.shares_parent_provider_owner(&context)
+                && credential.as_ref().is_some_and(|credential| {
+                    history
+                        .compaction_checkpoint_account
+                        .as_ref()
+                        .is_some_and(|proof| {
+                            proof.recognizes(
+                                &checkpoint.item,
+                                context.model_provider_id(),
+                                context.model_provider(),
+                                credential,
+                            ) && inference.as_ref().is_none_or(|selected| {
+                                selected.provider.info() == proof.provider.info()
+                            })
+                        })
+                });
+            if !verified {
+                return Err(ParentCheckpointOwnerUnavailable.into());
+            }
+        }
         // A different provider or account needs portable evidence. Discarding an opaque
         // checkpoint can also discard the only copy of a restriction or authorization.
         let requires_account_bound_evidence = context.encrypted_mcp_call.is_some()
@@ -152,7 +179,7 @@ impl PreparedGuardianContext {
             !requires_account_bound_evidence || key.shares_parent_provider_owner(&context),
             "Guardian review needs portable parent evidence after a provider or account change"
         );
-        if key.reviewer_owner.is_none() {
+        if key.reviewer_owner.is_none() && key.reviewer_static_credential.is_none() {
             static NEXT_UNVERIFIED_REVIEW: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
             key.unverified_owner_nonce =
@@ -166,6 +193,18 @@ impl PreparedGuardianContext {
                     .is_none_or(|owner| owner.is_current()),
             "reviewer credential owner changed during preparation"
         );
+        if key
+            .reviewer_static_credential
+            .as_ref()
+            .is_some_and(|credential| {
+                let provider = inference
+                    .as_ref()
+                    .map_or_else(|| context.model_provider(), |selected| &selected.provider);
+                !credential.is_current(provider.as_ref())
+            })
+        {
+            return Err(StaticGuardianReviewUnavailable.into());
+        }
         key.encrypted_namespace = context
             .encrypted_mcp_call
             .as_ref()
@@ -299,6 +338,13 @@ impl PreparedGuardianContext {
         }
         if let Some(binding) = &self.key.bridge_binding {
             options.thread_extension_init.insert(binding.clone());
+        }
+        if let Some(credential) = &self.key.reviewer_static_credential {
+            options
+                .thread_extension_init
+                .insert(crate::client::RequiredStaticGuardianCredential(
+                    credential.clone(),
+                ));
         }
         if let Some(owner) = &self.key.reviewer_owner {
             options
@@ -655,6 +701,7 @@ pub(in crate::guardian) async fn prepare_review(
         params.reviewer.as_ref(),
         params.routed_auth_manager.clone(),
         params.reviewer_owner.clone(),
+        params.reviewer_static_credential.clone(),
     )
     .await?;
     Ok(PreparedReview {
@@ -698,6 +745,7 @@ pub(super) fn prepare_prewarm(
             /*reviewer*/ None,
             config.routed_auth_manager,
             config.reviewer_owner,
+            config.reviewer_static_credential,
         )
         .await
     })

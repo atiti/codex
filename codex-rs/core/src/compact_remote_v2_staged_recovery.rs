@@ -55,6 +55,7 @@ pub(super) async fn recover_oversized_history(
         .unwrap_or(remaining.len());
     let preamble = remaining.drain(..preamble_end).collect::<Vec<_>>();
     let mut checkpoint: Option<ResponseItem> = None;
+    let mut producing_credentials = Vec::new();
     let mut checkpoint_configuration: Option<ResponseItem> = None;
     let mut replayed_updates = Vec::new();
     for _ in 0..32 {
@@ -174,6 +175,7 @@ pub(super) async fn recover_oversized_history(
                         .find(|item| matches!(item, ResponseItem::ConfigurationUpdate { .. }))
                         .cloned()
                         .or(checkpoint_configuration);
+                    producing_credentials.push(output.credential);
                     checkpoint = Some(output.compaction_output);
                     remaining.drain(..split);
                     break;
@@ -219,7 +221,19 @@ pub(super) async fn recover_oversized_history(
                     CodexErrorDetails::ContextWindowExceeded
                         | CodexErrorDetails::ImageLimitExceeded { .. }
                 ) => {}
-            result => return result,
+            result => {
+                return result.map(|mut output| {
+                    // A staged result is attributable only when every producing request
+                    // used the same live credentials as the last request.
+                    if producing_credentials
+                        .iter()
+                        .any(|credential| *credential != output.credential)
+                    {
+                        output.credential = None;
+                    }
+                    output
+                });
+            }
         }
     }
     Err(original_error)

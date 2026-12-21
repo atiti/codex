@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use codex_core::GuardianAsyncRoute;
 use codex_core::GuardianInferenceContext;
 use codex_core::SharedModelsManager;
 use codex_core::config::Config;
@@ -106,14 +107,97 @@ pub(super) fn valid_implicit_decisions_key(key: &str) -> bool {
     !key.is_empty() && key.trim() == key && !codex_login::auth::is_fedramp_api_key(key)
 }
 
+#[derive(Clone)]
+pub(super) struct ClassifierStartup {
+    pub(super) session_source: codex_protocol::protocol::SessionSource,
+    pub(super) metrics: Option<Arc<dyn codex_extension_api::ExtensionMetrics>>,
+}
+
+#[derive(Default)]
+struct ClassifierRebindLock(tokio::sync::Mutex<()>);
+
+pub(super) async fn rebind_classifier(
+    input: &codex_extension_api::ToolStartInput<'_>,
+    binding: &codex_extension_api::GuardianProviderBinding,
+) -> Option<Arc<super::conversation::ConversationBackend>> {
+    use super::conversation::ConversationBackend;
+    use super::sampler::LunaSampler;
+    let store = input.thread_store;
+    let lock = store.get_or_init(ClassifierRebindLock::default);
+    let _guard = lock.0.lock().await;
+    if let Some(cache) = ConversationBackend::for_turn(store, input.turn_store)
+        && cache.accepts_binding(Some(binding))
+    {
+        return Some(cache);
+    }
+    let route = store.get::<GuardianAsyncRoute>()?;
+    let current = || {
+        store
+            .get::<GuardianAsyncRoute>()
+            .is_some_and(|route| route.binding().is_compatible(binding))
+    };
+    if !current() {
+        return None;
+    }
+    let startup = store.get::<ClassifierStartup>()?;
+    let config = input.turn_store.get::<Config>()?;
+    let settings = ThreadStartInput {
+        config: &config,
+        session_source: &startup.session_source,
+        persistent_thread_state_available: false,
+        environments: &[],
+        mcp_resource_client: None,
+        extension_metrics: startup.metrics.clone(),
+        session_store: input.session_store,
+        thread_store: store,
+    };
+    let sampler_config = sampler_config(&settings, Some(&route)).await.ok()?;
+    if !current() {
+        return None;
+    }
+    let sampler = Arc::new(LunaSampler::with_expected_owner(
+        sampler_config,
+        route.reviewer_owner().cloned(),
+    ));
+    // A shadow configured for the old login cannot analyze the new route's
+    // evidence. Only the primary, generation-bound transport is rebuilt here.
+    store.remove::<DecisionsSampler>();
+    store.insert_arc(Arc::clone(&sampler));
+    ConversationBackend::install(
+        store,
+        ConversationBackend::new(
+            sampler,
+            config.guardian_policy_revision,
+            startup.metrics.clone(),
+            Some(Arc::new(binding.clone())),
+        ),
+    );
+    ConversationBackend::for_turn(store, input.turn_store)
+        .filter(|cache| cache.accepts_binding(Some(binding)))
+}
+
 pub(super) async fn sampler_config(
     input: &ThreadStartInput<'_, Config>,
+    route: Option<&GuardianAsyncRoute>,
 ) -> anyhow::Result<LunaSamplerConfig> {
     let inherit_parent_cyber_access_program =
         codex_core::RequiredCyberAccessPrograms::for_thread(input.thread_store).is_none();
     let inference = GuardianInferenceContext::for_config(input.config, input.thread_store)?;
     let (provider_id, provider, http_client_factory, service_tier, guardian_catalog) =
-        if let Some(inference) = inference {
+        if let Some(route) = route {
+            let provider = route.reviewer_provider();
+            (
+                route.reviewer_provider_id().to_owned(),
+                Arc::clone(provider),
+                route.reviewer_http_client_factory().clone(),
+                inference
+                    .as_ref()
+                    .and_then(|inference| inference.service_tier.clone()),
+                inference
+                    .as_ref()
+                    .map(|inference| Arc::clone(&inference.models_manager)),
+            )
+        } else if let Some(inference) = inference {
             (
                 inference.provider_id.clone(),
                 Arc::clone(&inference.provider),
@@ -135,12 +219,19 @@ pub(super) async fn sampler_config(
                 None,
             )
         };
+    let classifier_model = route
+        .and_then(GuardianAsyncRoute::reviewer_model)
+        .unwrap_or(MODEL);
     let luna_model = if guardian_catalog.is_none()
         && let Some(catalog) = input.thread_store.get::<SharedModelsManager>()
     {
         let mut model_config = input.config.to_models_manager_config();
         model_config.model_context_window = None;
-        Some(catalog.get_model_info(MODEL, &model_config).await)
+        Some(
+            catalog
+                .get_model_info(classifier_model, &model_config)
+                .await,
+        )
     } else {
         None
     };
@@ -152,7 +243,19 @@ pub(super) async fn sampler_config(
                     model, /*configured_window*/ None,
                 )
             });
+    let max_input_tokens = provider
+        .info()
+        .capabilities
+        .as_ref()
+        .and_then(|caps| caps.context_windows.get(classifier_model))
+        .and_then(|window| usize::try_from(*window).ok())
+        .map_or(max_input_tokens, |window| window.min(max_input_tokens));
     Ok(LunaSamplerConfig {
+        classifier_model: classifier_model.to_owned(),
+        bridge: route.and_then(GuardianAsyncRoute::bridge).cloned(),
+        static_credential: route
+            .and_then(GuardianAsyncRoute::reviewer_static_credential)
+            .cloned(),
         quote_guardian_replies: input.config.guardian_quotes_subagent_replies(&provider_id),
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::for_provider(
             provider.info(),

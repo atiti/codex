@@ -150,12 +150,6 @@ impl GuardianApprovalReviewer {
         let binding_matches = backend.as_ref().is_some_and(|backend| {
             backend.accepts_binding(input.synchronous_reviewer.guardian_provider_binding())
         });
-        if !binding_matches && let Some(backend) = backend.as_ref() {
-            backend.invalidate_binding();
-            input
-                .thread_store
-                .remove::<codex_extension_api::GuardianV2Enabled>();
-        }
         let adaptive = mode == GuardianReviewMode::Adaptive && !input.require_fresh_review;
         if adaptive && let Some(metrics) = input.metrics.as_deref() {
             metrics.counter("codex.guardian_v2.adaptive_review", /*inc*/ 1, &[]);
@@ -183,10 +177,10 @@ impl GuardianApprovalReviewer {
                     let history = thread.conversation_history_snapshot().await;
                     if requires_synchronous_review(history.as_ref()) {
                         GuardianReviewReason::IncompatibleCompaction
-                    } else if cache
-                        .accepts_binding(input.synchronous_reviewer.guardian_provider_binding())
+                    } else if let Some(approval) =
+                        allow_with_freshness(thread, input, cache, /*score*/ None).await
                     {
-                        return allow_with_freshness(thread, input, cache, /*score*/ None);
+                        return approval;
                     } else {
                         GuardianReviewReason::AuthorizationChanged
                     }
@@ -204,7 +198,12 @@ impl GuardianApprovalReviewer {
                     .await
                     {
                         Ok(score) => {
-                            return allow_with_freshness(thread, input, cache, Some(score));
+                            if let Some(approval) =
+                                allow_with_freshness(thread, input, cache, Some(score)).await
+                            {
+                                return approval;
+                            }
+                            GuardianReviewReason::AuthorizationChanged
                         }
                         Err(reason) => reason,
                     }
@@ -254,12 +253,20 @@ impl GuardianApprovalReviewer {
     }
 }
 
-fn allow_with_freshness(
+async fn allow_with_freshness(
     thread: &Arc<CodexThread>,
     input: &ApprovalDecisionInput<'_>,
     cache: &Arc<ConversationBackend>,
     score: Option<CachedScore>,
-) -> DecisionWithFreshness {
+) -> Option<DecisionWithFreshness> {
+    // The bridge is the authority on the receipt's credential generation.
+    // Once this last async check completes, the common reviewer synchronously
+    // validates native authority and consumes the exact backend/score guard.
+    if !cache.sampler.verify_issuing_bridge().await
+        || !cache.accepts_binding(input.synchronous_reviewer.guardian_provider_binding())
+    {
+        return None;
+    }
     let thread = Arc::clone(thread);
     let cache = Arc::clone(cache);
     let binding = input
@@ -274,7 +281,7 @@ fn allow_with_freshness(
             && score.is_none_or(|expected| cache.progress.inspect(call_id.as_deref()) == expected)
             && cache.accepts_binding(binding.as_ref())
     };
-    (ApprovalDecision::Allow, Some(Box::new(is_current)))
+    Some((ApprovalDecision::Allow, Some(Box::new(is_current))))
 }
 
 /// Returns success only for cached evidence eligible at the initial decision.

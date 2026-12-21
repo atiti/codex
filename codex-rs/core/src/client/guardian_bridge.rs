@@ -148,6 +148,57 @@ impl GuardianBridgeReviewBinding {
         headers.insert(PARENT_RESPONSE_HEADER, self.response.clone());
         headers.insert(PARENT_THREAD_HEADER, self.thread.clone());
     }
+
+    pub(crate) fn classifier_client(
+        &self,
+        info: &ModelProviderInfo,
+        factory: &HttpClientFactory,
+    ) -> Option<codex_api::ResponsesClient<ReqwestTransport>> {
+        if GuardianBridgeEndpoint::from_provider(info).as_ref() != Some(&self.endpoint) {
+            return None;
+        }
+        let provider = info.to_api_provider(None).ok()?;
+        self.endpoint.matches_resolved_provider(&provider).then(|| {
+            codex_api::ResponsesClient::new(
+                direct_bridge_transport(factory),
+                provider,
+                codex_model_provider::unauthenticated_auth_provider(),
+            )
+            .with_path(GUARDIAN_BRIDGE_REVIEW_PATH)
+        })
+    }
+
+    pub(crate) fn classifier_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        self.insert_headers(&mut headers);
+        headers.insert("x-openai-subagent", HeaderValue::from_static("guardian"));
+        headers
+    }
+
+    pub(crate) async fn verify_classifier(
+        &self,
+        provider: &dyn codex_model_provider::ModelProvider,
+        factory: &HttpClientFactory,
+    ) -> bool {
+        if GuardianBridgeEndpoint::from_provider(provider.info()).as_ref() != Some(&self.endpoint) {
+            return false;
+        }
+        let Ok(route) = provider.info().to_api_provider(None) else {
+            return false;
+        };
+        if !self.endpoint.matches_resolved_provider(&route) {
+            return false;
+        }
+        let mut request = route.build_request(http::Method::POST, GUARDIAN_BRIDGE_VERIFY_PATH);
+        request.headers.extend(self.classifier_headers());
+        request.response_body_limit_bytes = Some(1024);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            direct_bridge_transport(factory).execute(request),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok_and(|response| response.status == StatusCode::NO_CONTENT))
+    }
 }
 
 #[derive(Debug)]

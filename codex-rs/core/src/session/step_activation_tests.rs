@@ -504,6 +504,13 @@ struct ActivationFixture {
 }
 
 async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
+    activation_fixture_with_guardian(models, /*guardian_v2*/ false).await
+}
+
+async fn activation_fixture_with_guardian(
+    models: Vec<ModelInfo>,
+    guardian_v2: bool,
+) -> ActivationFixture {
     let (session, _) = make_session_and_context().await;
     let mut session = Arc::new(session);
     let mutable = Arc::get_mut(&mut session).expect("unshared test session");
@@ -520,6 +527,12 @@ async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
             .enable(feature)
             .expect("enable test feature");
     }
+    if guardian_v2 {
+        mutable
+            .features
+            .enable(Feature::GuardianV2)
+            .expect("enable Guardian V2");
+    }
     let configuration = &mut mutable.state.get_mut().session_configuration;
     let config = Arc::make_mut(&mut configuration.original_config_do_not_use);
     config.model = Some(MODEL_A.to_string());
@@ -530,6 +543,16 @@ async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
             ..Default::default()
         },
     );
+    if guardian_v2 {
+        config.model_providers.insert(
+            "test-guardian-reviewer".to_string(),
+            codex_model_provider_info::ModelProviderInfo {
+                requires_openai_auth: true,
+                approval_review_model: Some("reviewer-b".to_owned()),
+                ..Default::default()
+            },
+        );
+    }
     config.features = mutable.features.clone();
     let settings = Arc::make_mut(&mut configuration.step_settings);
     settings.collaboration_mode = settings.collaboration_mode.with_updates(
@@ -2133,7 +2156,7 @@ async fn admitted_provider_change_retires_guardian_scores_even_after_switching_b
         turn,
         lookup,
         ..
-    } = activation_fixture(activation_models()).await;
+    } = activation_fixture_with_guardian(activation_models(), /*guardian_v2*/ true).await;
     let store = &session.services.thread_extension_data;
     let provider = turn.model_provider();
     let provider_id = turn.model_provider_id();
@@ -2142,14 +2165,22 @@ async fn admitted_provider_change_retires_guardian_scores_even_after_switching_b
         .features
         .enable(Feature::GuardianV2)
         .expect("enable Guardian V2");
-    crate::GuardianAsyncRoute::install(&config, &provider, store);
+    let model = Arc::clone(&turn.next_step_settings.load().model_info);
+    crate::GuardianAsyncRoute::reconcile(&config, &provider_id, &provider, Some(&model), store);
+
     let binding = store
         .get::<codex_extension_api::GuardianProviderBinding>()
         .expect("verified startup binding");
     let owner = codex_model_provider::request_auth_owner(provider.as_ref());
-    let issued =
-        crate::GuardianAsyncRoute::issuing_binding(store, &provider_id, &provider, owner.as_ref())
-            .expect("unchanged actor should keep async scoring");
+    let issued = crate::GuardianAsyncRoute::issuing_binding(
+        store,
+        &provider_id,
+        &provider,
+        owner.as_ref(),
+        /*static_credential*/ None,
+        Some(&model),
+    )
+    .expect("unchanged actor should keep async scoring");
     assert!(binding.is_compatible(&issued));
     lookup.release();
     let switch = |provider_id| {
@@ -2169,9 +2200,14 @@ async fn admitted_provider_change_retires_guardian_scores_even_after_switching_b
         "a rejected route cannot retire the startup classifier"
     );
     assert!(matches!(
-        switch("test-compatible".to_owned()).await,
+        switch("test-guardian-reviewer".to_owned()).await,
         TurnSettingsUpdateOutcome::Applied
     ));
+    let transferred = store
+        .get::<crate::GuardianAsyncRoute>()
+        .expect("verified alternate route");
+    assert_eq!(transferred.reviewer_model(), Some("reviewer-b"));
+    assert!(transferred.binding().is_current());
     assert!(matches!(
         switch(provider_id.clone()).await,
         TurnSettingsUpdateOutcome::Applied
@@ -2180,9 +2216,17 @@ async fn admitted_provider_change_retires_guardian_scores_even_after_switching_b
         !issued.is_current(),
         "switching back cannot revive the old classifier"
     );
-    assert!(
-        crate::GuardianAsyncRoute::issuing_binding(store, &provider_id, &provider, owner.as_ref())
-            .is_none()
-    );
+    let returned = crate::GuardianAsyncRoute::issuing_binding(
+        store,
+        &provider_id,
+        &provider,
+        owner.as_ref(),
+        /*static_credential*/ None,
+        Some(&model),
+    )
+    .expect("verified switch-back starts a fresh classifier");
+    assert!(returned.is_current());
+    assert!(!returned.is_compatible(&issued));
+    assert!(!transferred.binding().is_current());
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }

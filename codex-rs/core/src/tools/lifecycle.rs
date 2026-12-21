@@ -43,12 +43,7 @@ pub(crate) async fn notify_tool_start(
         .and_then(|origin| origin.item_id);
 
     let step = &invocation.step_context;
-    let provider_binding = crate::GuardianAsyncRoute::issuing_binding(
-        thread_store,
-        &step.model_provider_id,
-        &step.model_provider,
-        step.model_provider_owner.as_ref(),
-    );
+    let provider_binding = invocation.session.guardian_binding_for_step(step);
     for contributor in contributors {
         contributor
             .on_tool_start_bound(

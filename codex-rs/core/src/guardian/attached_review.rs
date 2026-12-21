@@ -64,7 +64,14 @@ impl AttachedApproval {
                 /*reviewer*/ None,
             )
             .await
-            .map_err(|_| ReviewPreparationError::ReviewerUnavailable)?;
+            .map_err(|error| {
+                if crate::guardian::review_session::reviewer_unavailability_reason(&error).is_some()
+                {
+                    error
+                } else {
+                    ReviewPreparationError::ReviewerUnavailable.into()
+                }
+            })?;
             let reserved =
                 Self::reserve(provider.as_ref(), &config, parent, context, cancel).await?;
             Ok(Self {
@@ -98,6 +105,7 @@ impl AttachedApproval {
             /*reviewer*/ None,
             config.routed_auth_manager.clone(),
             config.reviewer_owner.clone(),
+            config.reviewer_static_credential.clone(),
         )
         .await?;
         Ok(provider.prepare(&setup, cancel).await?)

@@ -22,6 +22,7 @@ mod response_resampling;
 pub(crate) use response_resampling::ResponseResampling;
 mod async_route;
 mod inference;
+pub use async_route::GuardianAsyncBridge;
 pub use async_route::GuardianAsyncRoute;
 mod review;
 mod review_session;
@@ -129,6 +130,7 @@ pub(crate) struct GuardianReviewContext {
     /// Response ID and connection affinity captured for the action being reviewed.
     pub(crate) parent_response: Option<Arc<ParentResponse>>,
     issuing_bridge_endpoint: Option<crate::client::GuardianBridgeEndpoint>,
+    static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     /// A host-verified, still-running tool invocation that requested this nested review.
     pub(crate) enclosing_invocation_id: Option<String>,
     pub(crate) encrypted_mcp_call: Option<EncryptedMcpCall>,
@@ -194,6 +196,7 @@ impl GuardianReviewContext {
             encrypted_mcp_call: None,
             parent_response: turn.extension_data.get::<ParentResponse>(),
             issuing_bridge_endpoint: None,
+            static_guardian_credential: None,
             environments: environments.clone(),
             project_instructions: None,
             model_info: Arc::clone(&settings.model_info),
@@ -221,6 +224,16 @@ impl GuardianReviewContext {
         self.model_provider_owner
             .as_ref()
             .is_none_or(codex_login::AuthOwner::is_current)
+            && self
+                .static_guardian_credential
+                .as_ref()
+                .is_none_or(|credential| credential.is_current(self.model_provider.as_ref()))
+    }
+
+    pub(crate) fn static_guardian_credential(
+        &self,
+    ) -> Option<&codex_model_provider::StaticGuardianCredential> {
+        self.static_guardian_credential.as_ref()
     }
 
     pub(crate) fn bridge_review_binding(
@@ -281,6 +294,7 @@ impl From<&Arc<StepContext>> for GuardianReviewContext {
             encrypted_mcp_call: None,
             parent_response: step.issuing_response.clone(),
             issuing_bridge_endpoint: step.issuing_bridge_endpoint.clone(),
+            static_guardian_credential: step.static_guardian_credential.clone(),
             turn: Arc::clone(&step.turn),
             model_provider: Arc::clone(&step.model_provider),
             model_provider_id: step.model_provider_id.clone(),
@@ -316,6 +330,7 @@ impl From<Arc<TurnContext>> for GuardianReviewContext {
             encrypted_mcp_call: None,
             parent_response: turn.extension_data.get::<ParentResponse>(),
             issuing_bridge_endpoint: None,
+            static_guardian_credential: None,
             environments: turn.initial_environments.clone(),
             project_instructions: None,
             model_info: Arc::clone(turn.model_info()),

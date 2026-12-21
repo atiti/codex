@@ -825,7 +825,7 @@ async fn client_setup_accepts_command_credential_refresh() {
                 refreshed_revision
             ),
         );
-        assert_ne!(setup.auth_owner, client.auth_owner());
+        assert_eq!((setup.auth_owner, client.auth_owner()), (None, None));
     }
 }
 
@@ -1082,6 +1082,245 @@ async fn reviewer_transport_preserves_its_captured_account(
     };
     assert_eq!(request_count, usize::from(!switch_account));
     Ok(())
+}
+
+#[test_case::test_case(false; "http")]
+#[test_case::test_case(true; "websocket")]
+#[tokio::test]
+async fn reviewer_transport_pins_direct_azure_credentials(websocket: bool) -> anyhow::Result<()> {
+    use core_test_support::responses;
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let events = vec![
+        responses::ev_response_created("guardian-direct-review"),
+        responses::ev_completed("guardian-direct-review"),
+    ];
+    let (http, socket, base_url) = if websocket {
+        let server = responses::start_websocket_server(vec![vec![events]]).await;
+        let base_url = format!("{}/v1", server.uri().replacen("ws://", "http://", 1));
+        (None, Some(server), base_url)
+    } else {
+        let server = responses::start_mock_server().await;
+        let base_url = format!("{}/v1", server.uri());
+        wiremock::Mock::given(wiremock::matchers::path("/v1/responses"))
+            .and(wiremock::matchers::header(
+                "api-key",
+                "direct-azure-account-a",
+            ))
+            .respond_with(responses::sse_response(responses::sse(events)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        (Some(server), None, base_url)
+    };
+    let info = ModelProviderInfo {
+        name: "Azure".into(),
+        base_url: Some(base_url),
+        http_headers: Some([("api-key".into(), "direct-azure-account-a".into())].into()),
+        supports_websockets: websocket,
+        ..Default::default()
+    };
+    let route = create_model_provider(info.clone(), /*auth_manager*/ None);
+    let expected = codex_model_provider::StaticGuardianCredential::capture(route.as_ref())
+        .expect("direct Azure route must be attributable");
+    let another_account = create_model_provider(
+        ModelProviderInfo {
+            http_headers: Some([("api-key".into(), "direct-azure-account-b".into())].into()),
+            ..info
+        },
+        /*auth_manager*/ None,
+    );
+    for (provider, allowed) in [(another_account, false), (route, true)] {
+        let mut client = test_model_client(SessionSource::Cli);
+        Arc::get_mut(&mut client.state).unwrap().provider = Arc::clone(&provider);
+        let store = codex_extension_api::ExtensionData::new("direct-azure-reviewer");
+        store.insert(super::RequiredStaticGuardianCredential(expected.clone()));
+        let (tx_event, _rx_event) = async_channel::unbounded();
+        let client = client.with_session_context(
+            crate::PromptCacheKey::default(),
+            /*session_id_override*/ None,
+            tx_event,
+            &store,
+            crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+            /*required_cyber_access_programs*/ None,
+        );
+        let metadata = test_responses_metadata_for_client(
+            &client,
+            Some("guardian-turn"),
+            format!("{}:0", client.state.thread_id),
+            /*parent_thread_id*/ None,
+            TestCodexResponsesRequestKind::Turn,
+        );
+        let mut session = client.new_session();
+        let result = session
+            .open_model_response(
+                &Arc::new(Prompt::default()),
+                &test_model_info(),
+                &test_session_telemetry(),
+                super::SamplingOptions {
+                    reasoning_effort: None,
+                    reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
+                    service_tier: None,
+                },
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await;
+        if allowed {
+            let response = result?;
+            assert_eq!(
+                response.static_guardian_credential(&provider),
+                Some(expected.clone())
+            );
+            let mut stream = response.into_raw_stream()?;
+            let mut completed = false;
+            while let Some(event) = stream.next().await {
+                if matches!(event?, ResponseEvent::Completed { .. }) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "bound reviewer must complete inference");
+        } else {
+            assert!(
+                matches!(result, Err(error) if matches!(error.details(), CodexErrorDetails::TurnAborted))
+            );
+        }
+    }
+    if let Some(server) = socket {
+        let handshakes = server.handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert_eq!(
+            handshakes[0].header("api-key").as_deref(),
+            Some("direct-azure-account-a")
+        );
+        assert_eq!(server.single_connection().len(), 1);
+        server.shutdown().await;
+    } else {
+        assert_eq!(http.unwrap().received_requests().await.unwrap().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_static_responses_can_follow_same_origin_redirect_without_proof()
+-> anyhow::Result<()> {
+    use core_test_support::responses;
+    use wiremock::Mock;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::header;
+    use wiremock::matchers::path;
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    Mock::given(path("/v1/responses"))
+        .and(header("api-key", "direct-azure-account"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/redirected", server.uri())),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(path("/redirected"))
+        .and(header("api-key", "direct-azure-account"))
+        .respond_with(responses::sse_response(responses::sse(vec![
+            responses::ev_response_created("redirected-response"),
+            responses::ev_completed("redirected-response"),
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = create_model_provider(
+        ModelProviderInfo {
+            name: "Azure".into(),
+            base_url: Some(format!("{}/v1", server.uri())),
+            http_headers: Some([("api-key".into(), "direct-azure-account".into())].into()),
+            ..Default::default()
+        },
+        /*auth_manager*/ None,
+    );
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider = Arc::clone(&provider);
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    for auto_review in [false, true] {
+        let mut metadata = metadata.clone();
+        metadata.auto_review_enabled = Some(auto_review);
+        let mut session = client.new_session();
+        let response = session
+            .open_model_response(
+                &Arc::new(Prompt::default()),
+                &test_model_info(),
+                &test_session_telemetry(),
+                super::SamplingOptions {
+                    reasoning_effort: None,
+                    reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
+                    service_tier: None,
+                },
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await;
+        if auto_review {
+            assert!(response.is_err(), "Guardian proof must reject the redirect");
+        } else {
+            let response = response?;
+            assert!(response.static_guardian_credential(&provider).is_none());
+            let mut stream = response.into_raw_stream()?;
+            let mut completed = false;
+            while let Some(event) = stream.next().await {
+                if matches!(event?, ResponseEvent::Completed { .. }) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "ordinary inference must follow the redirect");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_checkpoint_requires_authorization_applied_by_its_provider() {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("actual-key"));
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer caller-supplied"),
+    );
+    let missing = super::OwnerBoundRequestAuth {
+        owner: manager.auth_owner(),
+        inner: codex_model_provider::unauthenticated_auth_provider(),
+        require_authorization: true,
+    };
+    assert!(missing.apply_auth_headers(headers.clone()).await.is_err());
+    let selected = super::OwnerBoundRequestAuth {
+        owner: manager.auth_owner(),
+        inner: Arc::new(codex_model_provider::BearerAuthProvider::new(
+            "actual-key".into(),
+        )),
+        require_authorization: true,
+    };
+    let request = codex_client::Request {
+        method: http::Method::POST,
+        url: "https://example.invalid/responses".into(),
+        headers,
+        body: None,
+        compression: codex_client::RequestCompression::None,
+        timeout: None,
+        response_body_limit_bytes: None,
+    };
+    let attached = selected.apply_auth(request).await.unwrap();
+    assert_eq!(
+        attached.headers[http::header::AUTHORIZATION],
+        "Bearer actual-key"
+    );
 }
 
 fn test_responses_metadata_for_client(
@@ -3609,6 +3848,8 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
         guardian_bridge_endpoint: None,
+        checkpoint_auth_owner: None,
+        static_guardian_credential: None,
         wait_for_output: false,
         stream: codex_api::ResponseStream {
             routing_affinity: None,

@@ -4063,6 +4063,10 @@ async fn try_run_sampling_request(
                     turn_context
                         .extension_data
                         .insert(codex_api::ResponseId(response.id.clone()));
+                    if let Some(endpoint) = &stream.guardian_bridge_endpoint {
+                        sess.admit_guardian_bridge_response(&step_context, endpoint, &response.id)
+                            .await;
+                    }
                 }
             }
             ResponseEvent::OutputItemDone(item) => {
@@ -4130,7 +4134,10 @@ async fn try_run_sampling_request(
                 }
 
                 let mut tool_runtime = tool_runtime.clone();
-                if active_parent_response.is_some() || guardian_probe.is_some() {
+                if active_parent_response.is_some()
+                    || guardian_probe.is_some()
+                    || stream.static_guardian_credential.is_some()
+                {
                     let tool_step = Arc::make_mut(&mut tool_runtime.step_context);
                     tool_step
                         .issuing_response
@@ -4138,6 +4145,9 @@ async fn try_run_sampling_request(
                     tool_step
                         .issuing_bridge_endpoint
                         .clone_from(&stream.guardian_bridge_endpoint);
+                    tool_step
+                        .static_guardian_credential
+                        .clone_from(&stream.static_guardian_credential);
                     if guardian_probe.is_some() {
                         // Probe results are observations; async Guardian remains authoritative.
                         tool_step.serving_assessment = None;

@@ -20,6 +20,7 @@ pub(crate) struct PrefixCompactionInstallation<'a> {
     pub(crate) reset_world_state_sections: Vec<&'static str>,
     pub(crate) model_info: &'a ModelInfo,
     pub(crate) compaction_response_id: String,
+    pub(crate) checkpoint_account: Option<crate::context_manager::CompactionCheckpointAccount>,
     pub(crate) reviewer_compaction_hash: Option<String>,
     pub(crate) turn_context: &'a TurnContext,
     pub(crate) model_provider: SharedModelProvider,
@@ -101,6 +102,7 @@ impl<'a> PrefixCompactionInstallation<'a> {
             items,
             world_state_baseline,
             metadata: CompactedHistoryMetadata {
+                checkpoint_account: self.checkpoint_account,
                 input_goal_ids,
                 message: String::new(),
                 window_number,

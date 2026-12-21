@@ -243,6 +243,9 @@ pub(in crate::async_scorer) async fn proxy_websocket_servers_with_http(
 
 pub(in crate::async_scorer) fn sampler_config(base_url: String) -> LunaSamplerConfig {
     LunaSamplerConfig {
+        classifier_model: MODEL.to_owned(),
+        static_credential: None,
+        bridge: None,
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -662,6 +665,9 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
     );
 
     let sampler = connect_sampler(LunaSamplerConfig {
+        classifier_model: MODEL.to_owned(),
+        static_credential: None,
+        bridge: None,
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -848,6 +854,9 @@ async fn sampler_returns_classification_token_before_terminal_response_events() 
         ))),
     );
     let sampler = connect_sampler(LunaSamplerConfig {
+        classifier_model: MODEL.to_owned(),
+        static_credential: None,
+        bridge: None,
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,

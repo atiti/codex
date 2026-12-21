@@ -34,7 +34,6 @@ use super::coverage::scores_tool;
 use super::extension::GuardianV2Extension;
 use super::metrics::record_classification;
 use super::parent_compaction::requires_synchronous_review;
-use super::sampler::LunaSampler;
 use codex_protocol::openai_models::GuardianUnscoredAction as UnscoredAction;
 
 impl GuardianV2Extension {
@@ -60,27 +59,24 @@ impl GuardianV2Extension {
             return;
         }
         let classification_started_at = Instant::now();
-        let Some(sampler) = input.thread_store.get::<LunaSampler>() else {
-            return;
-        };
         let Some(guardian_config) = input.thread_store.get::<GuardianV2Config>() else {
             return;
         };
-        let Some(conversation) =
-            ConversationBackend::for_turn(input.thread_store, input.turn_store)
-        else {
-            return;
-        };
+        let existing = ConversationBackend::for_turn(input.thread_store, input.turn_store);
+        let conversation =
+            if let Some(cache) = existing.filter(|cache| cache.accepts_binding(binding)) {
+                cache
+            } else if let Some(binding) = binding {
+                let Some(cache) = super::startup::rebind_classifier(&input, binding).await else {
+                    return;
+                };
+                cache
+            } else {
+                // An action emitted before a switch cannot retire the new route.
+                return;
+            };
+        let sampler = Arc::clone(&conversation.sampler);
         let score_progress = Arc::clone(&conversation.progress);
-        if !conversation.accepts_binding(binding) {
-            // A classifier bound to a different provider/account cannot authorize this action.
-            // Invalidate its current evidence and leave the decision to synchronous Guardian.
-            let index = score_progress.observe(&input);
-            score_progress.invalidate(index);
-            conversation.invalidate_binding();
-            input.thread_store.remove::<GuardianV2Enabled>();
-            return;
-        }
         let is_js_execution = input.mcp_tool.is_some_and(|tool| {
             let info = tool.tool_info();
             is_node_repl_backed_connector(info.server_name(), info.connector_id.as_deref())
@@ -275,7 +271,7 @@ impl GuardianV2Extension {
             .get::<CyberAccessProgram>()
             .map(|program| *program);
         // An explicitly selected reviewer does not own the actor's response ID.
-        let parent_response_id = if has_explicit_guardian_provider {
+        let parent_response_id = if has_explicit_guardian_provider || sampler.has_bridge_receipt() {
             None
         } else {
             input
@@ -497,6 +493,19 @@ impl GuardianV2Extension {
             root: None,
             root_review_context_revision: None,
             model: parent_model.clone(),
+        };
+        let config = match input.thread_store.get::<codex_core::GuardianAsyncRoute>() {
+            Some(route)
+                if config.guardian_model_provider.is_none()
+                    && binding.is_some_and(|binding| route.binding().is_compatible(binding))
+                    && config.model_provider_id != route.reviewer_provider_id() =>
+            {
+                let mut routed = (*config).clone();
+                routed.model_provider_id = route.reviewer_provider_id().to_owned();
+                routed.model_provider = route.reviewer_provider().info().clone();
+                Arc::new(routed)
+            }
+            _ => config,
         };
         let classification = Classification {
             probe_comparison,

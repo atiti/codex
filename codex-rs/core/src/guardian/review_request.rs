@@ -742,6 +742,7 @@ impl ReviewHost for ReviewRuntime {
             !self.history_reset.is_cancelled()
                 && !cancellation.is_cancelled()
                 && prepared.context.model_provider_owner_is_current()
+                && boundary.client.static_guardian_credential_is_current()
                 && boundary
                     .reviewer_owner
                     .as_ref()

@@ -182,6 +182,11 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
         None
     }
 
+    /// Whether this implementation resolves static credentials exactly from its configuration.
+    fn supports_static_guardian_credentials(&self) -> bool {
+        false
+    }
+
     /// Returns the gateway credential manager shared with inference and model discovery.
     /// Hosts use this handle for explicit login; configured setup failures remain errors.
     fn gateway_auth_manager(&self) -> std::io::Result<Option<Arc<GatewayAuthManager>>> {
@@ -336,8 +341,15 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
                 return self.api_auth().await.map(ResolvedProviderAuth::new);
             }
             let auth = self.auth().await;
-            resolve_provider_auth_for_scope(self.auth_manager(), auth.as_ref(), self.info(), scope)
-                .await
+            let mut selected = resolve_provider_auth_for_scope(
+                self.auth_manager(),
+                auth.as_ref(),
+                self.info(),
+                scope,
+            )
+            .await?;
+            selected.credential = auth;
+            Ok(selected)
         })
     }
 
@@ -638,6 +650,10 @@ impl ModelProvider for ConfiguredModelProvider {
 
     fn runtime_auth(&self) -> Option<&(Arc<RuntimeAuthManager>, RuntimeAuthMode)> {
         self.runtime_auth.as_ref()
+    }
+
+    fn supports_static_guardian_credentials(&self) -> bool {
+        self.runtime_auth.is_none()
     }
 
     fn request_auth(

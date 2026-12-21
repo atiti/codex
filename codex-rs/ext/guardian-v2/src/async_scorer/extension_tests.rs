@@ -90,6 +90,8 @@ use crate::async_scorer::authorization::ScoreAuthorization;
 mod conversation;
 #[path = "pending_score_tests.rs"]
 mod pending_score;
+#[path = "route_rebinding_tests.rs"]
+mod route_rebinding;
 use crate::async_scorer::config::CLASSIFICATION_OUTPUT_INSTRUCTIONS;
 use crate::async_scorer::config::DEFAULT_PARENT_COMPACTION_TOKENS;
 use crate::async_scorer::config::GuardianV2Config;
@@ -4285,18 +4287,15 @@ async fn tool_start_requires_its_explicit_provider_binding() -> Result<()> {
         fixture
             .score_tool_with_binding(ToolName::plain("read_file"), include_binding)
             .await;
-        assert_eq!(
-            backend.accepts_binding(Some(binding.as_ref())),
-            include_binding
-        );
-        assert_eq!(
+        // A stale or missing action binding cannot retire the current backend.
+        assert!(backend.accepts_binding(Some(binding.as_ref())));
+        assert!(
             store
                 .get::<codex_extension_api::GuardianV2Enabled>()
-                .is_some(),
-            include_binding
+                .is_some()
         );
         if !include_binding {
-            assert!(cached_score(store).is_none());
+            assert_eq!(backend.progress.inspect(Some("call-1")).lag, 0);
         }
     }
     Ok(())
@@ -4361,7 +4360,7 @@ async fn missing_or_changed_provider_binding_forces_synchronous_review() -> Resu
                 ReviewDecision::denied("reviewed synchronously")
             ))
         );
-        assert!(!backend.accepts_binding(Some(test_binding(store).as_ref())));
+        assert!(backend.accepts_binding(Some(test_binding(store).as_ref())));
         fixture.test.codex.shutdown_and_wait().await?;
     }
     Ok(())

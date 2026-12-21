@@ -307,6 +307,7 @@ impl StepContext {
             worker_self_stop: None,
             issuing_response: None,
             issuing_bridge_endpoint: None,
+            static_guardian_credential: None,
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -6101,6 +6102,7 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
             WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryMetadata {
+                checkpoint_account: None,
                 input_goal_ids: Default::default(),
                 message: "summary".to_string(),
                 window_number,
@@ -6369,6 +6371,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryInstallation::Complete(
                 CompactedHistoryMetadata {
+                    checkpoint_account: None,
                     input_goal_ids,
                     message: String::new(),
                     window_number,

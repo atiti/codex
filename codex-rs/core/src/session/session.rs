@@ -754,6 +754,13 @@ impl Session {
             request_kind,
         );
         ExecutionMetadata::from_settings(&step_context.settings).apply_to(&mut responses_metadata);
+        let requirements = step_context.turn.config.config_layer_stack.requirements();
+        responses_metadata.guardian_requires_credential_proof = requirements
+            .auto_review_required_for_model(&step_context.settings.model_info.slug)
+            || requirements
+                .approvals_reviewer
+                .can_set(&codex_protocol::config_types::ApprovalsReviewer::User)
+                .is_err();
         responses_metadata.request_country = step_context.settings.request_country().clone();
         responses_metadata.guardian_recorded_items = self.parent_observer_event_tx.get().is_some();
         if responses_metadata.subagent_header.as_deref()

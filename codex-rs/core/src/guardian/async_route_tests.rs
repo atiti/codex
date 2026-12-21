@@ -51,7 +51,9 @@ async fn bridge_actors_cannot_inherit_the_managed_reviewers_async_binding() {
             store,
             "static-actor",
             &static_actor,
-            /*owner*/ None
+            /*owner*/ None,
+            /*static_credential*/ None,
+            /*parent_model*/ None,
         )
         .is_some()
     );
@@ -79,8 +81,15 @@ async fn bridge_actors_cannot_inherit_the_managed_reviewers_async_binding() {
             "{provider_id}"
         );
         assert!(
-            GuardianAsyncRoute::issuing_binding(store, provider_id, &actor, /*owner*/ None)
-                .is_none()
+            GuardianAsyncRoute::issuing_binding(
+                store,
+                provider_id,
+                &actor,
+                /*owner*/ None,
+                /*static_credential*/ None,
+                /*parent_model*/ None
+            )
+            .is_none()
         );
     }
 }

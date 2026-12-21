@@ -145,6 +145,7 @@ impl Classification {
             root_snapshot,
             score_authorization,
         } = self;
+        let sampler = Arc::clone(reservation.sampler());
         let generation = reservation.generation.clone();
         let active = reservation.active.clone();
         let binding = reservation.binding.clone();
@@ -445,6 +446,21 @@ impl Classification {
             if current.is_err() {
                 failure_reason = "root_evidence_unavailable";
                 return Err(LunaSamplerError::RootEvidenceUnavailable.to_string());
+            }
+            // The bridge validates the actor account again after the classifier output.
+            // A stale receipt cannot publish scores under the replacement profile.
+            if !sampler.verify_issuing_bridge().await {
+                if let Some(binding) = &binding {
+                    binding.retire();
+                }
+                return Ok(ClassificationOutcome::Superseded);
+            }
+            if !*active.borrow()
+                || generation.strong_count() == 0
+                || binding.as_ref().is_some_and(|binding| !binding.is_current())
+                || pending_score.is_expired()
+            {
+                return Ok(ClassificationOutcome::Superseded);
             }
             let accepted =
                 score_progress.publish(score.clone(), score_authorization, tool_call_index);

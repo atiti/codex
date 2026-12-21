@@ -142,7 +142,7 @@ pub(super) async fn rebind_classifier(
     let startup = store.get::<ClassifierStartup>()?;
     let config = input.turn_store.get::<Config>()?;
     let settings = ThreadStartInput {
-        config: &config,
+        config: config.as_ref(),
         session_source: &startup.session_source,
         persistent_thread_state_available: false,
         environments: &[],

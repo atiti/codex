@@ -224,7 +224,7 @@ async fn idle_classifier_retains_the_owning_threads_workspace_binding() -> Resul
         .thread_store
         .get::<codex_model_provider::WorkspaceRoutingContext>()
         .expect("Core seeds the owning thread's routing context before extensions start");
-    let classifier = crate::async_scorer::startup::sampler_config(&input).await?;
+    let classifier = crate::async_scorer::startup::sampler_config(&input, /*route*/ None).await?;
     classifier
         .provider
         .responses_api_provider(&owning_context)
@@ -280,7 +280,7 @@ async fn host_guardian_classification_uses_its_own_access_program_policy() -> Re
         session_store: &session_store,
         thread_store: test.codex.thread_extension_data(),
     };
-    let classifier = crate::async_scorer::startup::sampler_config(&input).await?;
+    let classifier = crate::async_scorer::startup::sampler_config(&input, /*route*/ None).await?;
     let sampler = super::LunaSampler::new(classifier);
     let mut request = sample_request("parent");
     request.cyber_access_program = Some(CyberAccessProgram::DaybreakRed);

@@ -2,15 +2,23 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use codex_api::ApiError;
+use codex_api::AuthError;
+use codex_api::AuthHeaderTelemetry;
+use codex_api::AuthProvider;
+use codex_api::AuthProviderFuture;
+use codex_api::AuthRefreshFuture;
 use codex_api::Provider as ApiProvider;
+use codex_api::SharedAuthProvider;
 use codex_api::TransportError;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::ReqwestTransport;
 use codex_http_client::RouteAwareClientPool;
+use codex_model_provider::SharedModelProvider;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::ThreadId;
 use http::HeaderMap;
@@ -205,6 +213,85 @@ impl GuardianBridgeReviewBinding {
 pub(super) struct BoundGuardianBridgeReview {
     pub(super) binding: Arc<GuardianBridgeReviewBinding>,
     pub(super) unavailable: AtomicBool,
+}
+
+/// Verifies a Claude actor before a distinct reviewer receives its evidence.
+/// The receipt headers stay on requests sent directly to the actor's bridge.
+#[derive(Debug)]
+pub(crate) struct ExternalGuardianActorBridge {
+    binding: GuardianBridgeReviewBinding,
+    actor: SharedModelProvider,
+    factory: HttpClientFactory,
+    pub(super) unavailable: AtomicBool,
+}
+
+impl ExternalGuardianActorBridge {
+    pub(crate) fn new(
+        binding: GuardianBridgeReviewBinding,
+        actor: SharedModelProvider,
+        factory: HttpClientFactory,
+    ) -> Self {
+        Self {
+            binding,
+            actor,
+            factory,
+            unavailable: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) async fn verify(&self) -> Result<(), GuardianBridgeReviewUnavailable> {
+        if self.unavailable.load(Ordering::Acquire)
+            || !self
+                .binding
+                .verify_classifier(self.actor.as_ref(), &self.factory)
+                .await
+        {
+            self.unavailable.store(true, Ordering::Release);
+            return Err(GuardianBridgeReviewUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn guard_http_auth(
+        self: &Arc<Self>,
+        reviewer_auth: SharedAuthProvider,
+    ) -> SharedAuthProvider {
+        Arc::new(VerifiedExternalGuardianAuth {
+            actor_bridge: Arc::clone(self),
+            reviewer_auth,
+        })
+    }
+}
+
+struct VerifiedExternalGuardianAuth {
+    actor_bridge: Arc<ExternalGuardianActorBridge>,
+    reviewer_auth: SharedAuthProvider,
+}
+
+impl AuthProvider for VerifiedExternalGuardianAuth {
+    fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), AuthError> {
+        Err(AuthError::Build(
+            GuardianBridgeReviewUnavailable.to_string(),
+        ))
+    }
+
+    fn auth_header_telemetry(&self) -> Result<AuthHeaderTelemetry, AuthError> {
+        self.reviewer_auth.auth_header_telemetry()
+    }
+
+    fn apply_auth(&self, request: codex_client::Request) -> AuthProviderFuture<'_> {
+        Box::pin(async move {
+            self.actor_bridge
+                .verify()
+                .await
+                .map_err(|error| AuthError::Build(error.to_string()))?;
+            self.reviewer_auth.apply_auth(request).await
+        })
+    }
+
+    fn refresh_after_unauthorized(&self, headers: HeaderMap) -> AuthRefreshFuture<'_> {
+        self.reviewer_auth.refresh_after_unauthorized(headers)
+    }
 }
 
 /// The exact loopback bridge must be the HTTP peer, including when a proxy is configured.

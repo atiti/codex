@@ -150,6 +150,7 @@ impl SamplingExecution {
             | LunaSamplerError::OutputTooLarge
             | LunaSamplerError::RootEvidenceUnavailable
             | LunaSamplerError::Superseded
+            | LunaSamplerError::IssuerReceiptStale
             | LunaSamplerError::InputTooLarge
             | LunaSamplerError::QueueFull
             | LunaSamplerError::Api(
@@ -309,6 +310,19 @@ impl SamplingExecution {
                 client_metadata.insert("parent_response_id".to_owned(), parent_response_id.clone());
             }
             self.request.client_metadata = Some(client_metadata);
+            // The bound bridge validates a receipt itself when it receives
+            // the transcript. A distinct managed reviewer cannot verify it,
+            // so check immediately before each outbound classification.
+            if let Some(bridge) = self
+                .config
+                .bridge
+                .as_ref()
+                .filter(|bridge| !bridge.reviews_on_bridge())
+                && !bridge.verify().await
+            {
+                return Err(LunaSamplerError::IssuerReceiptStale);
+            }
+            ensure_account_owner()?;
             let stream = match tokio::select! {
                 biased;
                 _ = &mut owner_changed => return Err(account_changed_error()),

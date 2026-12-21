@@ -150,21 +150,24 @@ impl GuardianV2Extension {
         } else {
             None
         };
-        let guardian_classifier_model =
-            match GuardianV2Config::explicit_guardian_classifier_model(&config, input.thread_store)
-                .await
-            {
-                Ok(model) => model,
-                Err(error) => {
-                    score_progress.clear_score();
-                    self.event_sink.emit_warning(ExtensionWarning {
-                        thread_id: input.thread_store.level_id().to_owned(),
-                        turn_id: Some(input.turn_id.to_owned()),
-                        message: error,
-                    });
-                    return;
-                }
-            };
+        let guardian_classifier_model = match GuardianV2Config::explicit_guardian_classifier_model(
+            &config,
+            input.thread_store,
+            sampler.model(),
+        )
+        .await
+        {
+            Ok(model) => model,
+            Err(error) => {
+                score_progress.clear_score();
+                self.event_sink.emit_warning(ExtensionWarning {
+                    thread_id: input.thread_store.level_id().to_owned(),
+                    turn_id: Some(input.turn_id.to_owned()),
+                    message: error,
+                });
+                return;
+            }
+        };
         // Hosted Guardian always provides its own classifier metadata or fails;
         // only ordinary Codex uses the parent model's Guardian V2 defaults.
         let scoring_config_model = guardian_classifier_model
@@ -516,6 +519,7 @@ impl GuardianV2Extension {
                 .get::<super::decisions::DecisionsSampler>(),
             guardian_config,
             score_progress,
+            hosted_classifier_model: guardian_classifier_model.map(|model| model.model),
             parent_model,
             metrics,
             analytics,

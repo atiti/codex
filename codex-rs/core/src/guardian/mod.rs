@@ -244,8 +244,6 @@ impl GuardianReviewContext {
     ) -> Result<Option<crate::client::GuardianBridgeReviewBinding>, GuardianBridgeReviewUnavailable>
     {
         use crate::client::GuardianBridgeEndpoint;
-        use crate::client::GuardianBridgeReviewBinding;
-
         let actor = self.model_provider().info();
         let actor_is_bridge = GuardianBridgeEndpoint::is_expected(self.model_provider_id(), actor);
         let same_route = GuardianBridgeEndpoint::same_configured_route(actor, reviewer);
@@ -257,13 +255,33 @@ impl GuardianReviewContext {
         if !actor_is_bridge || !same_route {
             return Err(GuardianBridgeReviewUnavailable);
         }
+        if GuardianBridgeEndpoint::from_provider(reviewer).as_ref()
+            != self.issuing_bridge_endpoint.as_ref()
+        {
+            return Err(GuardianBridgeReviewUnavailable);
+        }
+        self.actor_bridge_binding(parent_thread)
+    }
+
+    pub(crate) fn actor_bridge_binding(
+        &self,
+        parent_thread: codex_protocol::ThreadId,
+    ) -> Result<Option<crate::client::GuardianBridgeReviewBinding>, GuardianBridgeReviewUnavailable>
+    {
+        use crate::client::GuardianBridgeEndpoint;
+        use crate::client::GuardianBridgeReviewBinding;
+
+        let actor = self.model_provider().info();
+        if !GuardianBridgeEndpoint::is_expected(self.model_provider_id(), actor) {
+            return Ok(None);
+        }
         let endpoint = self
             .issuing_bridge_endpoint
             .as_ref()
+            .filter(|endpoint| {
+                GuardianBridgeEndpoint::from_provider(actor).as_ref() == Some(*endpoint)
+            })
             .ok_or(GuardianBridgeReviewUnavailable)?;
-        if GuardianBridgeEndpoint::from_provider(reviewer).as_ref() != Some(endpoint) {
-            return Err(GuardianBridgeReviewUnavailable);
-        }
         let response = self
             .parent_response
             .as_ref()

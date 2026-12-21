@@ -326,7 +326,9 @@ impl ConnectionPool {
                 // Sampling owns the retry budget across both transports.
                 provider.retry.max_attempts = 0;
                 let url = provider.url_for_path("/responses");
-                let redirect_policy = if provider.headers.contains_key(ACCOUNT_ROUTING_HEADER) {
+                let redirect_policy = if self.config.bridge.is_some()
+                    || provider.headers.contains_key(ACCOUNT_ROUTING_HEADER)
+                {
                     ClientRedirectPolicy::Reject
                 } else {
                     redirect_policy

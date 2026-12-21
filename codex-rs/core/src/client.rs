@@ -37,6 +37,7 @@ use std::sync::atomic::Ordering;
 mod guardian_bridge;
 mod response_delivery;
 use guardian_bridge::BoundGuardianBridgeReview;
+pub(crate) use guardian_bridge::ExternalGuardianActorBridge;
 use guardian_bridge::GUARDIAN_BRIDGE_REVIEW_PATH;
 use guardian_bridge::GUARDIAN_BRIDGE_VERIFY_PATH;
 pub(crate) use guardian_bridge::GuardianBridgeEndpoint;
@@ -386,6 +387,7 @@ pub struct ModelClient {
     required_auth_owner: Option<AuthOwner>,
     required_static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     guardian_bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
+    external_guardian_actor_bridge: Option<Arc<ExternalGuardianActorBridge>>,
     quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
@@ -1071,6 +1073,7 @@ impl ModelClient {
             required_auth_owner: None,
             required_static_guardian_credential: None,
             guardian_bridge_review: None,
+            external_guardian_actor_bridge: None,
             quote_guardian_replies: false,
             state: Arc::new(ModelClientState {
                 thread_id,
@@ -1166,6 +1169,8 @@ impl ModelClient {
                     unavailable: AtomicBool::new(false),
                 })
             });
+        self.external_guardian_actor_bridge =
+            thread_extension_data.remove::<ExternalGuardianActorBridge>();
         self.usage_attribution_policy = thread_extension_data
             .get::<UsageAttributionPolicy>()
             .map(|policy| *policy)
@@ -1179,13 +1184,17 @@ impl ModelClient {
     }
 
     pub(crate) fn has_bridge_review_binding(&self) -> bool {
-        self.guardian_bridge_review.is_some()
+        self.guardian_bridge_review.is_some() || self.external_guardian_actor_bridge.is_some()
     }
 
     pub(crate) fn bridge_review_unavailable(&self) -> bool {
         self.guardian_bridge_review
             .as_ref()
             .is_some_and(|review| review.unavailable.load(Ordering::Acquire))
+            || self
+                .external_guardian_actor_bridge
+                .as_ref()
+                .is_some_and(|actor| actor.unavailable.load(Ordering::Acquire))
     }
 
     /// Revalidate the issuing account before the caller accepts an automatic verdict.
@@ -1196,6 +1205,17 @@ impl ModelClient {
     ) -> std::result::Result<(), codex_guardian_reviewer::GuardianReviewSessionOutcome> {
         use codex_guardian_reviewer::GuardianReviewSessionOutcome;
 
+        if let Some(actor) = &self.external_guardian_actor_bridge {
+            return codex_guardian_reviewer::run_before_review_deadline(deadline, cancellation, async {
+                actor
+                    .verify()
+                    .await
+                    .map_err(|_| GuardianReviewSessionOutcome::ReviewerUnavailable {
+                        reason: "the configured Claude bridge could not verify the reviewer account",
+                    })
+            })
+            .await?;
+        }
         let Some(review) = self.guardian_bridge_review.as_ref() else {
             return Ok(());
         };
@@ -1350,6 +1370,7 @@ impl ModelClient {
             required_auth_owner: self.required_auth_owner.clone(),
             required_static_guardian_credential: self.required_static_guardian_credential.clone(),
             guardian_bridge_review: self.guardian_bridge_review.clone(),
+            external_guardian_actor_bridge: self.external_guardian_actor_bridge.clone(),
             quote_guardian_replies: self.quote_guardian_replies,
             usage_attribution_policy: self.usage_attribution_policy.clone(),
             prediction_source: self.prediction_source.clone(),
@@ -2058,6 +2079,9 @@ impl ModelClient {
         let provider = self.state.provider.as_ref();
         if let Some(credential) = &self.required_static_guardian_credential {
             setup.require_static_guardian_credential(provider, credential)?;
+        }
+        if self.external_guardian_actor_bridge.is_some() {
+            setup.redirect_policy = ClientRedirectPolicy::Reject;
         }
         Ok(setup)
     }
@@ -3169,10 +3193,15 @@ impl ResponsesHttpExecutor<'_> {
                     )
                     .await?;
             }
+            let reviewer_auth = client_setup.api_auth;
+            let reviewer_auth = match &self.client.external_guardian_actor_bridge {
+                Some(actor) => actor.guard_http_auth(reviewer_auth),
+                None => reviewer_auth,
+            };
             let client = ApiResponsesClient::new(
                 transport,
                 with_default_stream_exclusions(client_setup.api_provider),
-                client_setup.api_auth,
+                reviewer_auth,
             )
             .with_path(responses_path)
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
@@ -3649,6 +3678,12 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            if let Some(actor) = &self.client.external_guardian_actor_bridge {
+                actor
+                    .verify()
+                    .await
+                    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+            }
             self.client
                 .check_required_auth_owner(self.websocket_session.auth_owner.as_ref())?;
             if self

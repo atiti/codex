@@ -179,16 +179,9 @@ impl GuardianAsyncRoute {
                 reviewer.provider.clone(),
                 verified_owner(&reviewer.provider),
                 StaticGuardianCredential::capture(reviewer.provider.as_ref()),
-                Some(
-                    reviewer
-                        .provider
-                        .info()
-                        .approval_review_model
-                        .as_deref()
-                        .unwrap_or_else(|| reviewer.provider.approval_review_preferred_model())
-                        .trim()
-                        .to_owned(),
-                ),
+                // Hosted selection fixes the destination. Guardian V2's
+                // classifier is distinct from its synchronous approval model.
+                None,
             )
         } else {
             let info = actor.info();

@@ -91,8 +91,16 @@ impl GuardianApprovalReviewer {
             .thread_store
             .get::<codex_protocol::openai_models::ModelInfo>();
         let has_explicit_guardian_provider = config.guardian_model_provider.is_some();
-        let guardian_classifier_result =
-            GuardianV2Config::explicit_guardian_classifier_model(config, input.thread_store).await;
+        let backend = ConversationBackend::for_turn(input.thread_store, input.turn_store);
+        let classifier_model = backend
+            .as_ref()
+            .map_or(super::sampler::MODEL, |backend| backend.sampler.model());
+        let guardian_classifier_result = GuardianV2Config::explicit_guardian_classifier_model(
+            config,
+            input.thread_store,
+            classifier_model,
+        )
+        .await;
         let guardian_config = input
             .thread_store
             .get::<GuardianV2Config>()
@@ -146,7 +154,6 @@ impl GuardianApprovalReviewer {
         if mode == GuardianReviewMode::Disabled && !input.require_guardian {
             return (ApprovalDecision::AskUser, None);
         }
-        let backend = ConversationBackend::for_turn(input.thread_store, input.turn_store);
         let binding_matches = backend.as_ref().is_some_and(|backend| {
             backend.accepts_binding(input.synchronous_reviewer.guardian_provider_binding())
         });

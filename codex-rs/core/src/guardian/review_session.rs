@@ -155,6 +155,7 @@ pub struct GuardianReviewSessionReuseKey {
     reviewer_owner: Option<codex_login::AuthOwner>,
     reviewer_static_credential: Option<codex_model_provider::StaticGuardianCredential>,
     bridge_binding: Option<crate::client::GuardianBridgeReviewBinding>,
+    external_actor_bridge_binding: Option<crate::client::GuardianBridgeReviewBinding>,
     // Unknown external credential sources cannot safely share reviewer history.
     unverified_owner_nonce: Option<u64>,
     // Reuse encrypted history only with the same connector and namespace schemas.
@@ -216,6 +217,7 @@ impl GuardianReviewSessionReuseKey {
             reviewer_owner: None,
             reviewer_static_credential: None,
             bridge_binding: None,
+            external_actor_bridge_binding: None,
             unverified_owner_nonce: None,
             encrypted_namespace: None,
             parent_history_version: match ReviewContextPolicy::for_context(

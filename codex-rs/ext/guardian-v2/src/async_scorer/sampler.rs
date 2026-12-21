@@ -150,6 +150,8 @@ pub enum LunaSamplerError {
     /// The classification expired, lost its owning generation, or was replaced at capacity.
     #[error("Luna request was superseded by a newer classification")]
     Superseded,
+    #[error("the issuing Claude account receipt is no longer current")]
+    IssuerReceiptStale,
     /// Root evidence could not be checked for this classification.
     #[error("Guardian root evidence unavailable")]
     RootEvidenceUnavailable,

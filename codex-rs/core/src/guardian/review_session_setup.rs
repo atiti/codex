@@ -103,6 +103,11 @@ impl PreparedGuardianContext {
             &config.model_provider_id,
             &config.model_provider,
         )?;
+        let external_actor_bridge_binding = if bridge_binding.is_none() {
+            context.actor_bridge_binding(parent.thread_id)?
+        } else {
+            None
+        };
         let (reset_version, history_reset) = parent.history_reset().await;
         // Preparation may have raced with a history reset before capturing the reviewer context.
         if reset_version != history.reset_version {
@@ -139,6 +144,7 @@ impl PreparedGuardianContext {
         key.reviewer_owner = reviewer_owner;
         key.reviewer_static_credential = reviewer_static_credential;
         key.bridge_binding = bridge_binding;
+        key.external_actor_bridge_binding = external_actor_bridge_binding;
         if let Some(checkpoint) = &parent_compaction {
             use crate::context_manager::CompactionCredential;
             let credential = key
@@ -338,6 +344,19 @@ impl PreparedGuardianContext {
         }
         if let Some(binding) = &self.key.bridge_binding {
             options.thread_extension_init.insert(binding.clone());
+        }
+        if let Some(binding) = &self.key.external_actor_bridge_binding {
+            let actor = self.context.model_provider();
+            options
+                .thread_extension_init
+                .insert(crate::client::ExternalGuardianActorBridge::new(
+                    binding.clone(),
+                    Arc::clone(actor),
+                    self.context
+                        .turn()
+                        .config
+                        .http_client_factory_for_provider(actor.info()),
+                ));
         }
         if let Some(credential) = &self.key.reviewer_static_credential {
             options

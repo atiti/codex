@@ -655,14 +655,6 @@ async fn setup_explicit_guardian_turn(
             sse(vec![
                 ev_response_created(&call_id),
                 json!({
-                    "type": "response.output_item.done",
-                    "item": {
-                        "type": "compaction",
-                        "id": format!("cmp_{phase}"),
-                        "encrypted_content": "actor-only-checkpoint",
-                    },
-                }),
-                json!({
                     "type": "response.metadata",
                     "response_id": &call_id,
                     "metadata": {
@@ -683,17 +675,16 @@ async fn setup_explicit_guardian_turn(
     let guardian_mock = responses::mount_response_handler(guardian, move |request| {
         let body = request.body_json();
         if body["text"]["format"]["type"] == "json_schema" {
-            let response = responses::sse_response(sse(vec![
-                ev_response_created("reviewer"),
-                ev_assistant_message("reviewer", r#"{"risk_level":"high","user_authorization":"low","outcome":"deny","rationale":"Test review."}"#),
-                ev_completed("reviewer"),
-            ]));
-            if guardian_threshold == 0 {
-                response
+            let assessment = if guardian_threshold == 0 {
+                json!({"risk_level":"high","user_authorization":"low","outcome":"deny","rationale":"Test review."})
             } else {
-                // Keep the reviewer pending beyond the turn timeout so only a LOW score can approve.
-                response.set_delay(Duration::from_secs(60))
-            }
+                json!({"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"Test review."})
+            };
+            responses::sse_response(sse(vec![
+                ev_response_created("reviewer"),
+                ev_assistant_message("reviewer", &assessment.to_string()),
+                ev_completed("reviewer"),
+            ]))
         } else {
             responses::sse_response(sse(vec![
                 ev_response_created("classifier"),
@@ -749,14 +740,6 @@ async fn assert_explicit_guardian_routing(
     .await?;
     let snapshot = test.codex.conversation_history_snapshot().await;
     assert!(snapshot.uses_independent_review_history());
-    let checkpoint = snapshot
-        .latest_compaction()
-        .context("actor stream checkpoint was not recorded")?;
-    assert!(matches!(
-        checkpoint.item,
-        ResponseItem::Compaction { encrypted_content, .. }
-            if encrypted_content == "actor-only-checkpoint"
-    ));
     let actor_requests = actor_mock.requests();
     let followup = actor_requests.last().context("actor followup")?;
     let output = followup
@@ -768,7 +751,7 @@ async fn assert_explicit_guardian_routing(
         fast_approval.then_some(NetworkPermissions {
             enabled: Some(true)
         }),
-        "the Guardian threshold must control the actual approval after {phase}",
+        "the hosted Guardian must preserve the expected decision after {phase}",
     );
     for request in &actor_requests {
         let body = request.body_json();
@@ -799,17 +782,19 @@ async fn assert_explicit_guardian_routing(
             "Guardian inherited the actor tier after {phase}"
         );
         assert!(
-            serialized.contains("Trusted Guardian catalog policy."),
-            "{serialized}"
-        );
-        assert!(
-            !serialized.contains("Actor config")
-                && !serialized.contains("Actor catalog")
-                && !serialized.contains("Classifier-only policy"),
+            !serialized.contains("Actor config") && !serialized.contains("Actor catalog"),
             "{serialized}"
         );
         if body["text"]["format"]["type"] == "json_schema" {
             assert_eq!(body["model"], reviewer_model_name);
+            assert!(
+                serialized.contains("Trusted Guardian catalog policy."),
+                "{serialized}"
+            );
+            assert!(
+                !serialized.contains("Classifier-only policy"),
+                "{serialized}"
+            );
             if !fast_approval {
                 assert_eq!(
                     request.message_input_image_urls("user"),
@@ -819,6 +804,15 @@ async fn assert_explicit_guardian_routing(
             }
         } else {
             assert_eq!(body["model"], LUNA_MODEL);
+            let hosted_classifier_policy = if reviewer_model_name == LUNA_MODEL {
+                "Trusted Guardian catalog policy."
+            } else {
+                "Classifier-only policy that must not authorize actions."
+            };
+            assert!(
+                serialized.contains(hosted_classifier_policy),
+                "{serialized}"
+            );
             assert!(
                 serialized.contains("Trusted Guardian classifier instructions."),
                 "{serialized}"

@@ -511,3 +511,129 @@ async fn claude_classifier_uses_issuing_receipt_and_rejects_a_rotated_profile() 
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_claude_receipt_sends_no_transcript_to_hosted_classifier() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    use crate::async_scorer::sampler::LunaSamplerError;
+    use crate::async_scorer::sampler::tests::sample_request;
+    use codex_core::config::GuardianInferenceProvider;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::path;
+
+    const ISSUER: &str = "resp_111111111111111111111111";
+    let actor = responses::start_mock_server().await;
+    let reviewer = responses::start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(responses::sse_response(responses::sse(vec![
+            responses::ev_response_created(ISSUER),
+            ev_assistant_message(ISSUER, "Ready"),
+            ev_completed(ISSUER),
+        ])))
+        .mount(&actor)
+        .await;
+    let (observed, verification_started) = tokio::sync::oneshot::channel();
+    let (release, verdict) = std::sync::mpsc::channel();
+    let observed = Mutex::new(Some(observed));
+    let verdict = Mutex::new(verdict);
+    Mock::given(method("POST"))
+        .and(path("/v1/guardian/review/verify"))
+        .respond_with(move |request: &wiremock::Request| {
+            assert_eq!(
+                request.headers["x-agentroute-guardian-parent-response"],
+                ISSUER
+            );
+            assert!(request.body.is_empty());
+            observed.lock().unwrap().take().unwrap().send(()).unwrap();
+            verdict
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error":{"code":"guardian_binding_unavailable"}}))
+        })
+        .expect(1)
+        .mount(&actor)
+        .await;
+
+    let mut lifecycle = ExtensionRegistryBuilder::new();
+    lifecycle.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let actor_url = format!("{}/v1", actor.uri());
+    let reviewer_url = format!("{}/v1", reviewer.uri());
+    let test = test_codex()
+        .with_auth(CodexAuth::from_api_key("hosted-reviewer-key"))
+        .with_extensions(Arc::new(lifecycle.build()))
+        .with_config(move |config| {
+            config.features.enable(Feature::GuardianV2).unwrap();
+            config.model_provider_id = "agentroute-claude".into();
+            config.model_provider = ModelProviderInfo {
+                name: "Claude bridge".into(),
+                base_url: Some(actor_url),
+                http_headers: Some([("x-agentroute-guardian-bridge".into(), "1".into())].into()),
+                ..Default::default()
+            };
+            config.model_providers.insert(
+                config.model_provider_id.clone(),
+                config.model_provider.clone(),
+            );
+            let mut hosted = ModelProviderInfo::create_openai_provider(Some(reviewer_url));
+            hosted.supports_websockets = false;
+            hosted.approval_review_model = Some("hosted-sync-reviewer".into());
+            config.guardian_model_provider = Some(Arc::new(GuardianInferenceProvider {
+                id: "hosted-openai".into(),
+                info: hosted,
+            }));
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.guardian_policy_config = Some(TEST_GUARDIAN_POLICY.to_owned());
+        })
+        .build_with_auto_env(&actor)
+        .await?;
+    test.codex
+        .submit_text_turn("Keep the transcript private.")
+        .await?;
+    ThreadIdle::wait(&test.codex).await;
+    let thread_store = test.codex.thread_extension_data();
+    let route = thread_store
+        .get::<GuardianAsyncRoute>()
+        .expect("issued Claude response");
+    assert_eq!(route.reviewer_provider_id(), "hosted-openai");
+    assert!(!route.bridge().unwrap().reviews_on_bridge());
+    let session_store = ExtensionData::new("hosted-bridge-verification");
+    let sampler_config = super::super::startup::sampler_config(
+        &ThreadStartInput {
+            config: &test.config,
+            session_source: &SessionSource::Exec,
+            persistent_thread_state_available: false,
+            environments: &[],
+            mcp_resource_client: None,
+            extension_metrics: None,
+            session_store: &session_store,
+            thread_store,
+        },
+        Some(&route),
+    )
+    .await?;
+    assert_eq!(
+        sampler_config.classifier_model,
+        super::super::sampler::MODEL
+    );
+    let sampler = LunaSampler::with_expected_owner(sampler_config, route.reviewer_owner().cloned());
+
+    let blocked = async {
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, verification_started).await??;
+        assert!(reviewer.received_requests().await.unwrap().is_empty());
+        release.send(())?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (classification, blocked) = tokio::join!(sampler.sample(sample_request("parent")), blocked);
+    blocked?;
+    assert!(matches!(
+        classification,
+        Err(LunaSamplerError::IssuerReceiptStale)
+    ));
+    assert!(reviewer.received_requests().await.unwrap().is_empty());
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}

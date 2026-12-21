@@ -64,6 +64,7 @@ pub(super) struct Classification {
     pub(super) guardian_config: GuardianV2Config,
     pub(super) score_progress: Arc<GuardianV2ScoreProgress>,
     pub(super) parent_model: Option<Arc<ModelInfo>>,
+    pub(super) hosted_classifier_model: Option<Arc<ModelInfo>>,
     pub(super) metrics: Option<Arc<dyn ExtensionMetrics>>,
     pub(super) analytics: Option<Arc<AnalyticsEventsClient>>,
     pub(super) sampled_at: SystemTime,
@@ -119,6 +120,7 @@ impl Classification {
             guardian_config,
             score_progress,
             parent_model,
+            hosted_classifier_model,
             metrics,
             analytics,
             sampled_at,
@@ -327,15 +329,16 @@ impl Classification {
         let mut classification_finished_at = None;
         let mut classifier_turn_id = None;
         let result: Result<ClassificationOutcome, String> = async {
-            let review_model = if (config.guardian_model_provider.is_some()
-                || config.guardian_policy_config.is_none())
+            let policy_model = if let Some(model) = hosted_classifier_model {
+                Some(model)
+            } else if config.guardian_policy_config.is_none()
                 && let Some(parent_model) = parent_model.as_ref()
             {
                 Some(codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model)).await.map_err(|error| error.to_string())?)
             } else {
                 None
             };
-            let model_messages = review_model
+            let model_messages = policy_model
                 .as_deref()
                 .map(ResolvedModelMessages::from_model)
                 .unwrap_or_else(ResolvedModelMessages::bundled);
@@ -377,7 +380,7 @@ impl Classification {
                     return Ok(ClassificationOutcome::Superseded);
                 }
                 classifier_turn_id = Some(request_turn_id.to_string());
-                if let Some(decisions_sampler) = decisions_sampler.as_ref() {
+                if let Some(decisions_sampler) = decisions_sampler.as_ref().filter(|_| !sampler.has_bridge_receipt()) {
                     decisions_task = Some(
                         decisions_sampler.start_conversation_comparison(&prepared.request.input),
                     );
@@ -412,6 +415,12 @@ impl Classification {
 
             let output = match result {
                 Ok(output) => output,
+                Err(LunaSamplerError::IssuerReceiptStale) => {
+                    if let Some(binding) = &binding {
+                        binding.retire();
+                    }
+                    return Ok(ClassificationOutcome::Superseded);
+                }
                 Err(LunaSamplerError::Superseded) => {
                     return Ok(ClassificationOutcome::Superseded);
                 }

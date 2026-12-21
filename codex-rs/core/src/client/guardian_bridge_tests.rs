@@ -179,7 +179,7 @@ fn bridge_provider(origin: &str) -> ModelProviderInfo {
 
 fn bound_bridge_client(
     provider: ModelProviderInfo,
-    binding: super::super::GuardianBridgeReviewBinding,
+    binding: impl std::any::Any + Send + Sync,
 ) -> ModelClient {
     let store = codex_extension_api::ExtensionData::new("guardian-bridge-test");
     store.insert(binding);
@@ -195,6 +195,145 @@ fn bound_bridge_client(
         crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
         /*required_cyber_access_programs*/ None,
     )
+}
+
+#[test_case::test_case(false; "unverified actor evidence never reaches the managed reviewer")]
+#[test_case::test_case(true; "verified actor evidence reaches the managed reviewer without bridge headers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_guardian_dispatch_waits_for_the_issuing_bridge_receipt(
+    accepted: bool,
+) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let bridge = responses::start_mock_server().await;
+    let reviewer = responses::start_mock_server().await;
+    let actor = bridge_provider(&bridge.uri());
+    let thread = ThreadId::new();
+    let receipt = GuardianBridgeReviewBinding::new(
+        GuardianBridgeEndpoint::from_provider(&actor).unwrap(),
+        thread,
+        ISSUING_RESPONSE,
+    )?;
+    let client = bound_bridge_client(
+        create_oss_provider_with_base_url(&format!("{}/v1", reviewer.uri()), WireApi::Responses),
+        crate::client::ExternalGuardianActorBridge::new(
+            receipt,
+            create_model_provider(actor, /*auth_manager*/ None),
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        ),
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let notify = entered.clone();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let held_verification =
+        wiremock::Mock::given(wiremock::matchers::path("/v1/guardian/review/verify"))
+            .respond_with(move |_: &wiremock::Request| {
+                notify.notify_one();
+                held.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                wiremock::ResponseTemplate::new(if accepted { 204 } else { 400 })
+            })
+            .expect(1)
+            .mount_as_scoped(&bridge)
+            .await;
+    let manager = responses::mount_sse_once(
+        &reviewer,
+        responses::sse(vec![
+            responses::ev_response_created("review"),
+            responses::ev_completed("review"),
+        ]),
+    )
+    .await;
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("review-turn"),
+        format!("{}:0", client.state.thread_id),
+        Some(thread),
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let prompt = Arc::new(Prompt {
+        input: vec![serde_json::from_value(json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "PRIVATE_ACTOR_EVIDENCE"}]
+        }))?],
+        ..Prompt::default()
+    });
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let trace = InferenceTraceContext::disabled();
+    let mut session = client.new_session();
+    let dispatch = session.stream(
+        &prompt,
+        &model,
+        &telemetry,
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &metadata,
+        &trace,
+    );
+    tokio::pin!(dispatch);
+    tokio::select! {
+        _ = &mut dispatch => panic!("the managed reviewer dispatch bypassed the receipt gate"),
+        arrival = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => { arrival?; }
+    }
+    assert!(reviewer.received_requests().await.unwrap().is_empty());
+    release.send(())?;
+    let result = dispatch.await;
+    if accepted {
+        let mut stream = result?;
+        while let Some(event) = stream.next().await {
+            if matches!(event?, ResponseEvent::Completed { .. }) {
+                break;
+            }
+        }
+        let request = manager.single_request();
+        assert_eq!(
+            request.message_input_texts("user"),
+            ["PRIVATE_ACTOR_EVIDENCE"]
+        );
+        let requests = reviewer.received_requests().await.unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected exactly one review dispatch")
+        };
+        assert!(!request.headers.contains_key(PARENT_RESPONSE_HEADER));
+        assert!(!request.headers.contains_key(PARENT_THREAD_HEADER));
+    } else {
+        assert!(result.is_err());
+        assert!(client.bridge_review_unavailable());
+        assert!(reviewer.received_requests().await.unwrap().is_empty());
+    }
+    let requests = bridge.received_requests().await.unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected exactly one verification request")
+    };
+    assert_eq!(request.headers[PARENT_RESPONSE_HEADER], ISSUING_RESPONSE);
+    assert_eq!(
+        request.headers[PARENT_THREAD_HEADER].to_str()?,
+        thread.to_string()
+    );
+    assert!(request.body.is_empty());
+    drop(held_verification);
+    if accepted {
+        wiremock::Mock::given(wiremock::matchers::path("/v1/guardian/review/verify"))
+            .respond_with(wiremock::ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&bridge)
+            .await;
+        let deadline =
+            codex_guardian_reviewer::ReviewDeadline::from_timeout(Some(Duration::from_secs(5)));
+        assert!(matches!(
+            client
+                .verify_bridge_review_binding(deadline, /*cancellation*/ None)
+                .await,
+            Err(codex_guardian_reviewer::GuardianReviewSessionOutcome::ReviewerUnavailable { .. })
+        ));
+        bridge.verify().await;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

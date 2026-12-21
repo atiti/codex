@@ -113,6 +113,7 @@ impl GuardianV2Config {
     pub(super) async fn explicit_guardian_classifier_model(
         config: &Config,
         store: &ExtensionData,
+        classifier_model: &str,
     ) -> Result<Option<CatalogModel>, String> {
         let inference = GuardianInferenceContext::for_config(config, store)
             .map_err(|error| error.to_string())?;
@@ -120,7 +121,7 @@ impl GuardianV2Config {
             Some(inference) => Some(
                 inference
                     .models_manager
-                    .get_model_info(super::sampler::MODEL, &Default::default())
+                    .get_model_info(classifier_model, &Default::default())
                     .await,
             ),
             None => None,

@@ -106,6 +106,7 @@ enum CheckpointReviewRoute {
     ChangedAccount,
     ChangedProvider,
     Unattributed,
+    RecompactedUnattributed,
     StaticUnchanged,
     StaticChanged,
 }
@@ -114,6 +115,7 @@ enum CheckpointReviewRoute {
 #[test_case::test_case(CheckpointReviewRoute::ChangedAccount; "account changed after transport")]
 #[test_case::test_case(CheckpointReviewRoute::ChangedProvider; "provider changed after transport")]
 #[test_case::test_case(CheckpointReviewRoute::Unattributed; "serialized history has no live account proof")]
+#[test_case::test_case(CheckpointReviewRoute::RecompactedUnattributed; "same account cannot attest a replayed checkpoint by recompacting")]
 #[test_case::test_case(CheckpointReviewRoute::StaticUnchanged; "same explicit bearer credential")]
 #[test_case::test_case(CheckpointReviewRoute::StaticChanged; "different explicit bearer credential")]
 #[tokio::test]
@@ -249,6 +251,48 @@ async fn guardian_verifies_the_account_of_a_live_compaction(
         CheckpointReviewRoute::Unattributed => {
             let history = params.parent_history.annotated_items().to_vec();
             params.parent_history.replace_annotated(history);
+        }
+        CheckpointReviewRoute::RecompactedUnattributed => {
+            // Replay restores the opaque model window, but not the process-local proof.
+            let items = params.parent_history.raw_items().cloned().collect();
+            params.parent_session.replace_history(items, None).await;
+            assert!(
+                params
+                    .parent_session
+                    .clone_history()
+                    .await
+                    .compaction_checkpoint_account
+                    .is_none()
+            );
+            let requests = core_test_support::responses::mount_sse_once(
+                &bridge,
+                core_test_support::responses::sse(vec![
+                    serde_json::json!({"type":"response.output_item.done", "item": {
+                        "type":"compaction", "id":"cmp-replayed", "encrypted_content":"recompacted opaque evidence"
+                    }}),
+                    core_test_support::responses::ev_completed("resp-recompacted"),
+                ]),
+            )
+            .await;
+            crate::compact_remote_v2::run_remote_compact_task(
+                Arc::clone(&params.parent_session),
+                Arc::clone(&step),
+                Arc::new(crate::context::world_state::WorldState::default()),
+            )
+            .await?;
+            assert_eq!(requests.requests().len(), 1);
+            assert_eq!(
+                requests.single_request().inputs_of_type("compaction")[0]["encrypted_content"],
+                "opaque parent evidence"
+            );
+            params.parent_history = params.parent_session.clone_history().await;
+            assert!(
+                params
+                    .parent_history
+                    .compaction_checkpoint_account
+                    .is_none(),
+                "recompaction must not infer ownership of its opaque ancestor"
+            );
         }
     }
     let prepared = setup::prepare_review(params).await;

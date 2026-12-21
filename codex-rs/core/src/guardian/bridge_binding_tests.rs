@@ -44,7 +44,7 @@ async fn delayed_tool_review_keeps_the_issuing_response() {
         context
             .bridge_review_binding(thread, "marked-review-provider", &provider)
             .unwrap(),
-        Some(GuardianBridgeReviewBinding::new(endpoint, thread, first).unwrap()),
+        Some(GuardianBridgeReviewBinding::new(endpoint.clone(), thread, first).unwrap()),
     );
     // Synthetic or turn-wide requests have no captured issuing response.
     assert!(
@@ -77,5 +77,15 @@ async fn delayed_tool_review_keeps_the_issuing_response() {
             .bridge_review_binding(thread, "unrelated-reviewer", &provider)
             .unwrap(),
         None
+    );
+    assert_eq!(
+        context.actor_bridge_binding(thread).unwrap(),
+        Some(GuardianBridgeReviewBinding::new(endpoint, thread, first).unwrap()),
+    );
+    assert!(
+        GuardianReviewContext::from(&step.turn)
+            .actor_bridge_binding(thread)
+            .is_err(),
+        "an external reviewer also requires an exact issuing receipt"
     );
 }

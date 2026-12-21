@@ -11,8 +11,10 @@ use tokio::sync::oneshot;
 
 use super::ApprovalRequestReasons;
 use super::GuardianApprovalRequest;
+use super::GuardianInferenceContext;
 use super::GuardianReviewContext;
 use super::GuardianReviewOptions;
+use super::review_session::uses_unverifiable_credentials;
 use super::runtime::ReviewAction;
 use super::runtime::ReviewRuntime;
 use crate::session::session::Session;
@@ -155,6 +157,47 @@ pub(crate) fn decide_approval(
         );
         let requires_encrypted_review = require_guardian && context.encrypted_mcp_call.is_some();
         let full_access = has_full_access && !requires_encrypted_review;
+        if !full_access {
+            let inference = GuardianInferenceContext::for_config(
+                &turn.config,
+                &session.services.thread_extension_data,
+            );
+            let actor = context.model_provider().info();
+            let selected = inference.as_ref().ok().and_then(Option::as_ref);
+            let (reviewer_provider_id, reviewer) = selected.map_or_else(
+                || (context.model_provider_id(), actor),
+                |selected| (selected.provider_id.as_str(), selected.provider.info()),
+            );
+            let unavailability = if uses_unverifiable_credentials(actor)
+                || uses_unverifiable_credentials(reviewer)
+            {
+                Some(
+                    "Guardian cannot verify the account for a provider with mutable external credentials",
+                )
+            } else if inference.is_ok()
+                && context
+                    .bridge_review_binding(session.thread_id, reviewer_provider_id, reviewer)
+                    .is_err()
+            {
+                Some("Guardian cannot verify the account for the configured Claude bridge")
+            } else {
+                None
+            };
+            if let Some(reason) = unavailability {
+                if cancellation.is_cancelled() || !context.model_provider_owner_is_current() {
+                    return Some(ReviewDecision::Abort);
+                }
+                if let Err(decision) = super::runtime::validate(&request, &context) {
+                    return Some(decision);
+                }
+                if request.action.is_err() {
+                    return Some(ReviewDecision::denied(
+                        "automatic approval review could not prepare the action",
+                    ));
+                }
+                return require_guardian.then(|| ReviewDecision::denied(reason));
+            }
+        }
         let attached_reviewer = if full_access {
             None
         } else {
@@ -204,12 +247,14 @@ pub(crate) fn decide_approval(
         }
         let retried = reasons.retry.is_some();
         let request = Arc::new(request);
+        let provider_binding = context.guardian_provider_binding(&session);
         let decision = codex_guardian_reviewer::ReviewRequest {
             sampling_model: &context.model_info.slug,
-            guardian_provider_binding: None,
             turn_id: &turn.sub_id,
             serving_assessment: context.serving_assessment.as_ref().map(|value| value.requires_review),
             host: ReviewRuntime {
+                provider_binding,
+                guardian_policy_revision: live_config.guardian_policy_revision,
                 attached_reviewer,
                 session: Arc::clone(&session),
                 history_reset: history_reset.clone(),
@@ -256,3 +301,7 @@ pub(crate) fn decide_approval(
         }
     })
 }
+
+#[cfg(test)]
+#[path = "decision_account_tests.rs"]
+mod account_tests;

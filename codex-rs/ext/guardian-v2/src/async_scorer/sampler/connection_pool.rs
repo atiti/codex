@@ -66,6 +66,7 @@ pub(super) enum RequestMode {
 }
 
 pub(super) struct ConnectionPool {
+    expected_owner: Option<AuthOwner>,
     config: Arc<LunaSamplerConfig>,
     pub(super) idle_connections: Mutex<Vec<PooledConnection>>,
     classifications: Arc<Semaphore>,
@@ -125,8 +126,12 @@ pub(super) struct ConnectionLease {
 }
 
 impl ConnectionPool {
-    pub(super) fn new(config: Arc<LunaSamplerConfig>) -> Arc<Self> {
+    pub(super) fn new(
+        config: Arc<LunaSamplerConfig>,
+        expected_owner: Option<AuthOwner>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            expected_owner,
             config,
             idle_connections: Mutex::new(Vec::new()),
             classifications: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
@@ -383,6 +388,13 @@ impl ConnectionPool {
     }
 
     async fn client_setup(&self) -> Result<ClientSetup, LunaSamplerError> {
+        if self
+            .expected_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_current())
+        {
+            return Err(LunaSamplerError::Superseded);
+        }
         let setup = codex_model_provider::resolve_request(
             self.config.provider.as_ref(),
             Some(ProviderAuthScope {
@@ -395,6 +407,13 @@ impl ConnectionPool {
         )
         .await
         .map_err(LunaSamplerError::Provider)?;
+        if self
+            .expected_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_current() || setup.auth_owner.as_ref() != Some(owner))
+        {
+            return Err(LunaSamplerError::Superseded);
+        }
         let mut auth_changes = setup.auth_owner.as_ref().map(AuthOwner::changes);
         if auth_changes
             .as_mut()

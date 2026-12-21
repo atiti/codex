@@ -109,6 +109,7 @@ pub use prompt::GuardianPromptItems;
 pub use prompt::compose_guardian_prompt;
 pub use prompt::compose_guardian_prompt_with_preparation;
 
+pub use review::CachedApprovalFreshness;
 pub use review::ReviewHost;
 pub use review_action::ReviewAction;
 

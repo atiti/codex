@@ -370,7 +370,10 @@ async fn prepare_attached_reviewer(
     if version != input.history.reset_version {
         return Err(CodexErr::TurnAborted);
     }
+    let guardian_policy_revision = input.session.get_config().await.guardian_policy_revision;
     let runtime = ReviewRuntime {
+        provider_binding: None,
+        guardian_policy_revision,
         attached_reviewer: Some(reviewer),
         session: input.session,
         history_reset,

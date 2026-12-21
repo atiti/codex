@@ -3795,7 +3795,7 @@ async fn try_run_sampling_request(
     let sampling_timing_guard = turn_context
         .turn_timing_state
         .begin_sampling(&step_context.session_telemetry);
-    let mut response_id_for_assessment = None;
+    let mut active_parent_response = None;
     let mut answer_moderation: Option<codex_protocol::protocol::TargetedAnswerModeration> = None;
     let mut pending_assessment: Option<codex_api::GuardianAssessment> = None;
     let mut response_completed = false;
@@ -4049,20 +4049,20 @@ async fn try_run_sampling_request(
             ResponseEvent::Created { response_id } => {
                 answer_moderation = None;
                 pending_assessment = None;
-                response_id_for_assessment.clone_from(&response_id);
                 if let Some(sampled_text) = &sampled_text {
                     sampled_text.set_response_id(response_id.as_deref());
                 }
-                if let Some(response_id) = response_id {
+                active_parent_response = response_id.map(|id| {
+                    Arc::new(crate::guardian::ParentResponse {
+                        id,
+                        routing_affinity: stream.routing_affinity.clone(),
+                    })
+                });
+                if let Some(response) = active_parent_response.as_ref() {
+                    turn_context.extension_data.insert_arc(Arc::clone(response));
                     turn_context
                         .extension_data
-                        .insert(crate::guardian::ParentResponse {
-                            id: response_id.clone(),
-                            routing_affinity: stream.routing_affinity.clone(),
-                        });
-                    turn_context
-                        .extension_data
-                        .insert(codex_api::ResponseId(response_id));
+                        .insert(codex_api::ResponseId(response.id.clone()));
                 }
             }
             ResponseEvent::OutputItemDone(item) => {
@@ -4130,15 +4130,23 @@ async fn try_run_sampling_request(
                 }
 
                 let mut tool_runtime = tool_runtime.clone();
-                if guardian_probe.is_some() {
+                if active_parent_response.is_some() || guardian_probe.is_some() {
                     let tool_step = Arc::make_mut(&mut tool_runtime.step_context);
-                    // Probe results are observations; async Guardian remains authoritative.
-                    tool_step.serving_assessment = None;
-                    tool_step.guardian_probe = guardian_probe;
+                    tool_step
+                        .issuing_response
+                        .clone_from(&active_parent_response);
+                    tool_step
+                        .issuing_bridge_endpoint
+                        .clone_from(&stream.guardian_bridge_endpoint);
+                    if guardian_probe.is_some() {
+                        // Probe results are observations; async Guardian remains authoritative.
+                        tool_step.serving_assessment = None;
+                        tool_step.guardian_probe = guardian_probe;
+                    }
                 }
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
-                    step_context: Arc::clone(&step_context),
+                    step_context: Arc::clone(&tool_runtime.step_context),
                     turn_store: Arc::clone(&turn_store),
                     tool_runtime,
                     cancellation_token: tool_cancellation.child_token(),
@@ -4352,7 +4360,9 @@ async fn try_run_sampling_request(
             }
             ResponseEvent::GuardianAssessment(assessment) => {
                 if accept_actor_assessments
-                    && response_id_for_assessment.as_deref()
+                    && active_parent_response
+                        .as_ref()
+                        .map(|response| response.id.as_str())
                         == Some(assessment.response_id.as_str())
                 {
                     pending_assessment = Some(assessment);
@@ -4473,7 +4483,7 @@ async fn try_run_sampling_request(
                 }
                 if let Some(prompt) = retry_prompt {
                     response_completed = false;
-                    response_id_for_assessment = None;
+                    active_parent_response = None;
                     if let Some(sampled_text) = &sampled_text {
                         sampled_text.reset_for_retry();
                     }

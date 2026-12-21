@@ -4,7 +4,9 @@
 #[path = "review_request.rs"]
 mod request;
 pub(super) use request::PreparedApproval;
+pub(super) use request::ReviewApprovalBoundary;
 pub(super) use request::ReviewAuthorization;
+pub(crate) use request::ReviewEvidenceFence;
 
 use crate::guardian_review::ReviewRetrieval;
 use codex_analytics::GuardianApprovalRequestSource;
@@ -108,6 +110,7 @@ pub(crate) struct GuardianReviewOptions {
 pub(super) struct GuardianReviewSessionConfig {
     pub(super) spawn_config: crate::config::Config,
     pub(super) routed_auth_manager: Option<Arc<AuthManager>>,
+    pub(super) reviewer_owner: Option<codex_login::AuthOwner>,
     pub(super) node_repl_policy: GuardianNodeReplPolicy,
     review_model: ReviewModel,
     deny_threshold_basis_points: Option<u16>,
@@ -145,9 +148,39 @@ pub(super) async fn guardian_review_session_config(
         anyhow::bail!("issuing provider credential owner changed before review");
     }
     let (provider_id, provider) = reviewer.map_or_else(
-        || (context.model_provider_id().to_owned(), Arc::clone(context.model_provider())),
+        || {
+            (
+                context.model_provider_id().to_owned(),
+                Arc::clone(context.model_provider()),
+            )
+        },
         |reviewer| (reviewer.provider_id.clone(), Arc::clone(&reviewer.provider)),
     );
+    let inference = super::GuardianInferenceContext::for_config(
+        &turn.config,
+        &session.services.thread_extension_data,
+    )?;
+    let effective_provider = inference
+        .as_ref()
+        .map_or(provider.as_ref(), |inference| inference.provider.as_ref());
+    anyhow::ensure!(
+        !super::review_session::uses_unverifiable_credentials(context.model_provider().info())
+            && !super::review_session::uses_unverifiable_credentials(effective_provider.info()),
+        "Guardian cannot verify the account for a provider with mutable external credentials"
+    );
+    let reviewer_owner = if let Some(reviewer) = reviewer {
+        Some(reviewer.owner.clone())
+    } else if codex_model_provider::provider_uses_first_party_auth_path(effective_provider.info())
+        || effective_provider.runtime_auth().is_some()
+    {
+        Some(
+            codex_model_provider::request_auth_owner(effective_provider)
+                .filter(codex_login::AuthOwner::is_current)
+                .ok_or_else(|| anyhow::anyhow!("reviewer credential owner is unavailable"))?,
+        )
+    } else {
+        None
+    };
     let network_proxy = session.services.network_proxy.load_full();
     let live_network_config = match network_proxy.as_ref() {
         Some(network_proxy) => Some(network_proxy.proxy().current_cfg().await?),
@@ -178,10 +211,6 @@ pub(super) async fn guardian_review_session_config(
         None
     };
     let mut reviewer_config = (reviewer_config.0)(&routed_config)?;
-    let inference = super::GuardianInferenceContext::for_config(
-        &turn.config,
-        &session.services.thread_extension_data,
-    )?;
     let (reasoning_summary, personality) = if let Some(inference) = inference {
         inference.configure_reviewer(&mut reviewer_config);
         (Default::default(), None)
@@ -232,9 +261,17 @@ pub(super) async fn guardian_review_session_config(
         spawn_config.model_context_window = None;
         spawn_config.model_auto_compact_token_limit = None;
     }
+    anyhow::ensure!(
+        context.model_provider_owner_is_current()
+            && reviewer_owner
+                .as_ref()
+                .is_none_or(codex_login::AuthOwner::is_current),
+        "reviewer credential owner changed during configuration"
+    );
     Ok(GuardianReviewSessionConfig {
         spawn_config,
         routed_auth_manager,
+        reviewer_owner,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(model_messages),
         deny_threshold_basis_points,
         review_model,
@@ -271,6 +308,7 @@ impl ReviewInput {
             parent_context: self.context,
             spawn_config: config.spawn_config,
             routed_auth_manager: config.routed_auth_manager,
+            reviewer_owner: config.reviewer_owner,
             node_repl_policy: config.node_repl_policy,
             request: self.request,
             category,

@@ -1,0 +1,86 @@
+use std::sync::Arc;
+
+use codex_login::AuthManager;
+use codex_login::CodexAuth;
+use codex_model_provider::ProviderAuthContext;
+use codex_model_provider::create_model_provider;
+use codex_model_provider_info::ModelProviderInfo;
+
+use super::*;
+use crate::config::GuardianInferenceProvider;
+use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
+
+#[tokio::test]
+async fn bridge_actors_cannot_inherit_the_managed_reviewers_async_binding() {
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("test-parent"),
+        Vec::new(),
+        |_| {},
+    )
+    .await;
+    let mut config = turn.config.as_ref().clone();
+    config.features.enable(Feature::GuardianV2).unwrap();
+    let reviewer_auth = ProviderAuthContext {
+        credentials: AuthManager::from_auth_for_testing(CodexAuth::from_api_key("test-reviewer")),
+        runtime_auth: None,
+    };
+    let reviewer_info = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+    let reviewer = GuardianInferenceProvider {
+        id: "reviewer".to_owned(),
+        info: reviewer_info.clone(),
+    };
+    config.guardian_model_provider = Some(Arc::new(reviewer.clone()));
+    let store = &session.services.thread_extension_data;
+    store.insert(GuardianInferenceContext::resolve(
+        &config,
+        &reviewer,
+        reviewer_auth.clone(),
+        reviewer_auth.model_provider(reviewer_info),
+        Arc::clone(&session.services.models_manager),
+    ));
+
+    let anonymous_info = ModelProviderInfo {
+        base_url: Some("http://127.0.0.1:12345/v1".to_owned()),
+        ..Default::default()
+    };
+    config.model_provider_id = "static-actor".to_owned();
+    let static_actor = create_model_provider(anonymous_info.clone(), /*auth_manager*/ None);
+    GuardianAsyncRoute::install(&config, &static_actor, store);
+    assert!(
+        GuardianAsyncRoute::issuing_binding(
+            store,
+            "static-actor",
+            &static_actor,
+            /*owner*/ None
+        )
+        .is_some()
+    );
+
+    // Both old configured bridges and explicitly marked destinations can rotate
+    // the actor's account without any change to the native provider or its ID.
+    for (provider_id, actor_info) in [
+        ("agentroute-claude", anonymous_info.clone()),
+        ("agentroute-claude-fable", anonymous_info.clone()),
+        (
+            "custom-bridge",
+            ModelProviderInfo {
+                http_headers: Some(
+                    [("X-AgentRoute-Guardian-Bridge".to_owned(), "1".into())].into(),
+                ),
+                ..anonymous_info
+            },
+        ),
+    ] {
+        config.model_provider_id = provider_id.to_owned();
+        let actor = create_model_provider(actor_info, /*auth_manager*/ None);
+        GuardianAsyncRoute::install(&config, &actor, store);
+        assert!(
+            store.get::<GuardianProviderBinding>().is_none(),
+            "{provider_id}"
+        );
+        assert!(
+            GuardianAsyncRoute::issuing_binding(store, provider_id, &actor, /*owner*/ None)
+                .is_none()
+        );
+    }
+}

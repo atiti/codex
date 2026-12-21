@@ -249,7 +249,6 @@ async fn build_round_trips_every_contributor_category() {
     assert_eq!(registry.turn_item_contributors().len(), 1);
     let thread_store = ExtensionData::new("thread");
     let input = codex_extension_api::ApprovalDecisionInput {
-        guardian_provider_binding: None,
         serving_assessment: None,
         permissions: Some(&Default::default()),
         approval_id: "approval-1",

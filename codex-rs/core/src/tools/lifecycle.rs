@@ -42,31 +42,40 @@ pub(crate) async fn notify_tool_start(
         .await
         .and_then(|origin| origin.item_id);
 
+    let step = &invocation.step_context;
+    let provider_binding = crate::GuardianAsyncRoute::issuing_binding(
+        thread_store,
+        &step.model_provider_id,
+        &step.model_provider,
+        step.model_provider_owner.as_ref(),
+    );
     for contributor in contributors {
         contributor
-            .on_tool_start(ToolStartInput {
-                sampling_model: &invocation.step_context.settings.model_info.slug,
-                guardian_provider_binding: None,
-                serving_assessment: invocation
-                    .step_context
-                    .serving_assessment
-                    .as_ref()
-                    .map(|value| value.requires_review),
-                guardian_probe: invocation.step_context.guardian_probe,
-                session_store: &invocation.session.services.session_extension_data,
-                thread_store,
-                turn_store: invocation.turn.extension_data.as_ref(),
-                turn_id: invocation.turn.sub_id.as_str(),
-                root_turn_id: root_turn_id.as_deref(),
-                call_id: invocation.call_id.as_str(),
-                originating_item_id: originating_item_id.as_ref(),
-                tool_name: &invocation.tool_name,
-                mcp_tool,
-                permissions: Box::pin(async { tool_permission_context(invocation).ok() }),
-                payload: &invocation.payload,
-                conversation_history: Arc::clone(&conversation_history),
-                source: extension_tool_call_source(invocation.source.clone()),
-            })
+            .on_tool_start_bound(
+                ToolStartInput {
+                    sampling_model: &invocation.step_context.settings.model_info.slug,
+                    serving_assessment: invocation
+                        .step_context
+                        .serving_assessment
+                        .as_ref()
+                        .map(|value| value.requires_review),
+                    guardian_probe: invocation.step_context.guardian_probe,
+                    session_store: &invocation.session.services.session_extension_data,
+                    thread_store,
+                    turn_store: invocation.turn.extension_data.as_ref(),
+                    turn_id: invocation.turn.sub_id.as_str(),
+                    root_turn_id: root_turn_id.as_deref(),
+                    call_id: invocation.call_id.as_str(),
+                    originating_item_id: originating_item_id.as_ref(),
+                    tool_name: &invocation.tool_name,
+                    mcp_tool,
+                    permissions: Box::pin(async { tool_permission_context(invocation).ok() }),
+                    payload: &invocation.payload,
+                    conversation_history: Arc::clone(&conversation_history),
+                    source: extension_tool_call_source(invocation.source.clone()),
+                },
+                provider_binding.as_ref(),
+            )
             .await;
     }
 }

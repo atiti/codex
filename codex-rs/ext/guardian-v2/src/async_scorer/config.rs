@@ -49,8 +49,6 @@ pub(crate) struct GuardianV2Config {
     /// Caps the configured prompt, excluding fixed transcript provenance instructions.
     /// No truncation limit is applied unless local or model configuration supplies one.
     pub(crate) max_classifier_instruction_tokens: Option<usize>,
-    pub(crate) reuse_parent_compaction: bool,
-    pub(crate) max_parent_compaction_tokens: usize,
     pub(super) policy: GuardianPolicyLoader,
     pub(crate) transcript: TranscriptConfig,
     pub(crate) review_multi_agent_calls: bool,
@@ -70,7 +68,6 @@ impl GuardianV2Config {
                 .unwrap_or(true);
             let configured = GuardianV2ConfigToml {
                 enabled: Some(enabled),
-                reuse_parent_compaction: Some(false),
                 ..Default::default()
             };
             let mut resolved = Self::from_overrides(configured.clone())?;
@@ -181,9 +178,6 @@ impl GuardianV2Config {
             configured.max_classifier_instruction_tokens = configured
                 .max_classifier_instruction_tokens
                 .or(model_defaults.max_classifier_instruction_tokens);
-            configured.reuse_parent_compaction = configured
-                .reuse_parent_compaction
-                .or(model_defaults.reuse_parent_compaction);
             configured.max_parent_compaction_tokens = configured
                 .max_parent_compaction_tokens
                 .or(model_defaults.max_parent_compaction_tokens);
@@ -270,7 +264,8 @@ impl GuardianV2Config {
             .max_classifier_instruction_tokens
             .map(|tokens| bounded_tokens(Some(tokens), tokens, "max_classifier_instruction_tokens"))
             .transpose()?;
-        let max_parent_compaction_tokens = bounded_tokens(
+        // Preserve validation for existing configs while opaque reuse is disabled.
+        bounded_tokens(
             configured.max_parent_compaction_tokens,
             DEFAULT_PARENT_COMPACTION_TOKENS,
             "max_parent_compaction_tokens",
@@ -347,8 +342,6 @@ impl GuardianV2Config {
             reasoning_effort: configured.reasoning_effort.unwrap_or(ReasoningEffort::Low),
             max_action_tokens,
             max_classifier_instruction_tokens,
-            reuse_parent_compaction: configured.reuse_parent_compaction.unwrap_or(true),
-            max_parent_compaction_tokens,
             policy,
             transcript: TranscriptConfig {
                 elastic: None,

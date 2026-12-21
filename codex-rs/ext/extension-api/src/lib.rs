@@ -59,6 +59,7 @@ pub use codex_tools::parse_tool_input_schema;
 pub use codex_tools::parse_tool_input_schema_without_compaction;
 pub use contributors::AccessedSelectedCapabilityRoot;
 pub use contributors::ApprovalDecision;
+pub use contributors::ApprovalDecisionFreshness;
 pub use contributors::ApprovalDecisionInput;
 pub use contributors::ApprovalReviewContributor;
 pub use contributors::CatalogRefreshInput;

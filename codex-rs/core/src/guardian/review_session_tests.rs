@@ -25,6 +25,167 @@ use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn parent_routing_affinity_requires_the_same_current_account() {
+    let mut params = test_review_params().await;
+    let primary = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("primary"),
+    ));
+    let other = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("other"),
+    ));
+    let owner = primary.auth_owner();
+    let mut key = GuardianReviewSessionReuseKey::from_spawn_config(
+        &params.spawn_config,
+        SessionInstructions::default(),
+        /*parent_history_version*/ 0,
+        GuardianContextMode::Legacy,
+    );
+    key.model_provider_id = params.parent_context.model_provider_id().to_owned();
+    key.reviewer_owner = Some(owner.clone());
+    params.parent_context.model_provider_owner = Some(owner);
+    assert!(key.shares_parent_provider_owner(&params.parent_context));
+
+    key.reviewer_owner = Some(other.auth_owner());
+    assert!(!key.shares_parent_provider_owner(&params.parent_context));
+    key.reviewer_owner = None;
+    assert!(!key.shares_parent_provider_owner(&params.parent_context));
+    key.reviewer_owner = params.parent_context.model_provider_owner.clone();
+    key.model_provider_id = "other-provider".to_owned();
+    assert!(!key.shares_parent_provider_owner(&params.parent_context));
+    key.model_provider_id = params.parent_context.model_provider_id().to_owned();
+    primary
+        .logout()
+        .await
+        .expect("logout advances owner generation");
+    assert!(!key.shares_parent_provider_owner(&params.parent_context));
+}
+
+#[test_case::test_case(false, true; "same provider with no account provenance")]
+#[test_case::test_case(true, true; "switched provider with no account provenance")]
+#[test_case::test_case(false, false; "unattributed legacy checkpoint")]
+#[tokio::test]
+async fn guardian_rejects_opaque_parent_checkpoints_without_account_provenance(
+    different_provider: bool,
+    has_provider_provenance: bool,
+) {
+    let mut params = test_review_params().await;
+    params
+        .spawn_config
+        .features
+        .enable(Feature::GuardianReuseParentCompaction)
+        .unwrap();
+    let issuer = params.parent_context.model_provider_id().to_owned();
+    if different_provider {
+        params.spawn_config.model_provider_id = "other-reviewer".to_owned();
+    }
+    params
+        .parent_history
+        .replace_annotated(vec![ResponseItemEnvelope {
+            item: serde_json::from_value(serde_json::json!({
+                "type": "compaction", "id": "cmp-owner", "encrypted_content": "opaque evidence"
+            }))
+            .unwrap(),
+            metadata: has_provider_provenance.then_some(CodexHarnessMetadata {
+                model_provider_id: Some(issuer),
+                ..Default::default()
+            }),
+        }]);
+    let error = setup::prepare_review(params)
+        .await
+        .err()
+        .expect("no reviewer may load that checkpoint");
+    assert_eq!(
+        setup::reviewer_unavailability_reason(&error),
+        Some("the account that produced the opaque parent checkpoint could not be verified")
+    );
+}
+
+#[tokio::test]
+async fn reviewer_preparation_rejects_an_owner_retired_after_route_selection() {
+    let mut params = test_review_params().await;
+    let reviewer_auth = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("separate-reviewer-account"),
+    ));
+    params.reviewer_owner = Some(reviewer_auth.auth_owner());
+    reviewer_auth.logout().await.unwrap();
+    let error = setup::prepare_review(params)
+        .await
+        .err()
+        .expect("a reviewer must not recapture a changed account");
+    assert_eq!(
+        error.to_string(),
+        "reviewer credential owner changed before preparation"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_account_change_after_inference_discards_verdict_and_checkpoint() {
+    let mut params = test_review_params().await;
+    params
+        .spawn_config
+        .features
+        .disable(Feature::TokenBudget)
+        .unwrap();
+    let prepared = setup::prepare_review(params).await.unwrap();
+    let (mut reviewer, tx_event, rx_sub) = test_review_session().await;
+    let reviewer_auth = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("separate-reviewer-account"),
+    ));
+    let captured_owner = reviewer_auth.auth_owner();
+    reviewer.reuse_key = prepared.context(None);
+    reviewer.reuse_key.reviewer_owner = Some(captured_owner.clone());
+    let result = prepared.run(&reviewer, GuardianReviewSessionKind::TrunkNew);
+    tokio::pin!(result);
+    let submission = tokio::select! {
+        _ = &mut result => panic!("review completed before submitting a request"),
+        request = rx_sub.recv() => request.unwrap(),
+    };
+    let SubmissionOp::TurnInput { reply, .. } = submission.op else {
+        panic!("expected a review turn");
+    };
+    let turn_id = submission.id;
+    let state = reviewer.state.lock().await;
+    reply
+        .send(Ok(TurnInputSubmission::Started {
+            root_turn_id: turn_id.clone(),
+            turn_id: turn_id.clone(),
+        }))
+        .unwrap();
+    tx_event.send(turn_complete_event(
+        &turn_id,
+        Some(r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"test approval"}"#),
+        /*time_to_first_token_ms*/ None,
+    )).await.unwrap();
+    let store = &reviewer.session.services.thread_extension_data;
+    tokio::select! {
+        _ = &mut result => panic!("review completed before checkpoint capture was released"),
+        status = tokio::time::timeout(Duration::from_secs(5), async {
+            while store.get::<super::super::PendingReviewRouting>().is_some() {
+                tokio::task::yield_now().await;
+            }
+        }) => status.unwrap(),
+    }
+    assert!(captured_owner.is_current());
+    reviewer_auth.logout().await.unwrap();
+    drop(state);
+    let result = result.await;
+    assert!(matches!(
+        result.outcome,
+        GuardianReviewSessionOutcome::Aborted
+    ));
+    assert_eq!(result.disposition, SessionDisposition::Discard);
+    assert_eq!(
+        reviewer
+            .state
+            .lock()
+            .await
+            .conversation
+            .completed_review_count(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn run_review_preserves_evidence_during_parent_compaction() {
     const EVIDENCE: &str = "The inspected repository is public.";
     let (parent, turn, _events) =
@@ -67,6 +228,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
         ),
     });
     params.parent_context = GuardianReviewContext::from(Arc::clone(&turn));
+    params.reviewer_owner = params.parent_context.model_provider_owner.clone();
     let evidence: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "function_call_output", "call_id": "prior-inspection", "output": EVIDENCE
     }))
@@ -93,6 +255,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
             .node_repl_auto_review_required,
     )
     .with_node_repl_policy(&params.node_repl_policy);
+    reviewer.reuse_key.reviewer_owner = params.parent_context.model_provider_owner.clone();
     let reviewer_session = Arc::clone(&reviewer.session);
     let manager = prewarm_test_session(&params, reviewer).await;
     // Capture the review context, then compact the parent before the reviewer builds its prompt.
@@ -284,6 +447,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
     .expect("guardian config");
 
     GuardianReviewSessionParams {
+        reviewer_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
         routed_auth_manager: None,
         reviewer: None,
         authorization: None,
@@ -1162,7 +1326,7 @@ async fn prewarm_test_session(
 }
 
 #[tokio::test]
-async fn parent_checkpoint_recovery_stops_after_one_restart() {
+async fn parent_checkpoint_without_owner_never_starts_review() {
     let mut params = test_review_params().await;
     params.parent_history.replace(vec![
         serde_json::from_value(serde_json::json!({
@@ -1170,41 +1334,15 @@ async fn parent_checkpoint_recovery_stops_after_one_restart() {
         }))
         .unwrap(),
     ]);
-    let spawns = Arc::new(std::sync::atomic::AtomicUsize::default());
-    let observed_spawns = Arc::clone(&spawns);
     let pool = Arc::new(GuardianReviewSessionManager::new(
         Arc::new(codex_guardian_reviewer::ReviewerTasks::default()),
-        move |_, key, _, _, _| {
-            let spawns = Arc::clone(&spawns);
-            Box::pin(async move {
-                assert!(
-                    spawns.fetch_add(/*val*/ 1, Ordering::SeqCst) < 2,
-                    "recovery must not loop"
-                );
-                let (mut reviewer, _events, _submissions) = test_review_session().await;
-                reviewer.reuse_key = key;
-                reviewer.state.lock().await.conversation.complete_review(
-                    GuardianTranscriptCursor {
-                        parent_history_version: 0,
-                        transcript_entry_count: 0,
-                    },
-                );
-                // Every attempted reviewer loses its admitted evidence, including
-                // the replacement. The second failure must be returned to the caller.
-                reviewer
-                    .session
-                    .replace_history(Vec::new(), /*reference_context_item*/ None)
-                    .await;
-                Ok(reviewer)
-            })
-        },
+        move |_, _, _, _, _| panic!("unverified checkpoint must not spawn a reviewer"),
     ));
     let (outcome, _) = setup::run_guardian_review_session(Arc::clone(&pool), params).await;
     assert!(matches!(
         outcome,
-        GuardianReviewSessionOutcome::PromptBuildFailed(_)
+        GuardianReviewSessionOutcome::ReviewerUnavailable { .. }
     ));
-    assert_eq!(observed_spawns.load(Ordering::SeqCst), 2);
     assert!(pool.trunk().await.is_none());
 }
 

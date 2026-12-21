@@ -211,6 +211,7 @@ async fn confirmed_root_delivery_invalidates_root_and_worker_cached_approvals() 
     config.features.enable(Feature::GuardianV2)?;
     let session_store = ExtensionData::new("worker-cache-session");
     worker.thread_extension_data().insert(config.clone());
+    test_binding(worker.thread_extension_data());
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,

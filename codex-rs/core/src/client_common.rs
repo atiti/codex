@@ -232,6 +232,7 @@ impl From<Result<ResponseEvent>> for SamplingEvent {
 pub(crate) struct SamplingStream {
     pub(crate) upstream_request_id: Option<String>,
     pub(crate) routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
+    pub(crate) guardian_bridge_endpoint: Option<crate::client::GuardianBridgeEndpoint>,
     pub(crate) rx_event: mpsc::Receiver<SamplingEvent>,
     pub(crate) interrupt: Option<oneshot::Sender<codex_api::ResponseInterrupt>>,
     /// Signals the mapper task that the consumer stopped polling before the

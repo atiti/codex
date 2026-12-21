@@ -25,7 +25,6 @@ use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionMetrics;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::McpToolContext;
-use codex_extension_api::ResponseItem;
 use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::ContextTarget;
 use codex_guardian_context::PlannedAction;
@@ -79,7 +78,6 @@ pub(super) struct Classification {
     pub(super) thread: Arc<CodexThread>,
     pub(super) config: Arc<Config>,
     pub(super) context_mode: GuardianContextMode,
-    pub(super) parent_compaction: Option<ResponseItem>,
     pub(super) max_input_tokens: usize,
     pub(super) call_id: String,
     pub(super) mcp_tool: Option<McpToolContext>,
@@ -135,7 +133,6 @@ impl Classification {
             thread,
             config,
             context_mode,
-            parent_compaction,
             max_input_tokens,
             call_id,
             mcp_tool,
@@ -150,6 +147,7 @@ impl Classification {
         } = self;
         let generation = reservation.generation.clone();
         let active = reservation.active.clone();
+        let binding = reservation.binding.clone();
         let pending_score = PendingScore {
             progress: Arc::clone(&score_progress),
             index: tool_call_index,
@@ -352,7 +350,6 @@ impl Classification {
                 instructions,
                 #[cfg(test)]
                 input: Vec::new(),
-                parent_compaction,
                 reasoning_effort: guardian_config.reasoning_effort.clone(),
                 parent_turn_id: turn_id.clone(),
                 usage: None,
@@ -375,6 +372,9 @@ impl Classification {
             };
             let mut sampling_started = None;
             if let Some(prepared) = reservation.prepare(request).await {
+                if binding.as_ref().is_some_and(|binding| !binding.is_current()) {
+                    return Ok(ClassificationOutcome::Superseded);
+                }
                 classifier_turn_id = Some(request_turn_id.to_string());
                 if let Some(decisions_sampler) = decisions_sampler.as_ref() {
                     decisions_task = Some(
@@ -437,6 +437,7 @@ impl Classification {
             let current = score_authorization.is_current(&thread).await;
             if !*active.borrow()
                 || generation.strong_count() == 0
+                || binding.as_ref().is_some_and(|binding| !binding.is_current())
                 || matches!(current, Ok(false))
             {
                 return Ok(ClassificationOutcome::Superseded);

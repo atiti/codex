@@ -305,6 +305,8 @@ impl StepContext {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            issuing_response: None,
+            issuing_bridge_endpoint: None,
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -316,7 +318,9 @@ impl StepContext {
                 turn.use_model_token_budget_defaults,
                 settings.model_info.as_ref(),
             ),
-            model_provider_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
+            model_provider_owner: codex_model_provider::request_auth_owner(
+                turn.model_provider().as_ref(),
+            ),
             model_provider: turn.model_provider(),
             model_provider_id: turn.model_provider_id(),
             settings: Arc::new(settings),
@@ -9569,6 +9573,20 @@ pub(crate) async fn make_session_and_context_with_rx() -> (
     async_channel::Receiver<Event>,
 ) {
     make_session_and_context_with_dynamic_tools_and_rx(Vec::new()).await
+}
+
+/// Manual test sessions need the same history listener as Session::new for freshness tests.
+pub(crate) async fn attach_review_evidence_listener_for_test(session: &Session) {
+    let evidence = session
+        .services
+        .thread_extension_data
+        .get_or_init(crate::context::GuardianReviewEvidence::default);
+    session
+        .state
+        .lock()
+        .await
+        .history
+        .attach_guardian_evidence_changes(Arc::downgrade(&evidence));
 }
 
 // Wrap an existing session without starting a submission loop, so tests control its queue.

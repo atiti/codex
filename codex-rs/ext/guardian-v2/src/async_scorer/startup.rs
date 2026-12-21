@@ -81,16 +81,14 @@ pub(super) fn decisions_api_key(
                 if !valid_implicit_decisions_key(key) {
                     return Err(DecisionsError::Credentials);
                 }
-                if context.is_some_and(|context| context.runtime_auth.is_some()) {
-                    let state = manager
-                        .auth_change_state_for(&auth)
-                        .ok_or(DecisionsError::Credentials)?;
-                    return Ok(DecisionsCredential::RuntimeLogin(
-                        Arc::clone(manager),
-                        state.source_generation,
-                    ));
-                }
-                return Ok(DecisionsCredential::SavedLogin(Arc::clone(manager)));
+                // The sampler's evidence belongs to the source selected at thread startup.
+                let state = manager
+                    .auth_change_state_for(&auth)
+                    .ok_or(DecisionsError::Credentials)?;
+                return Ok(DecisionsCredential::ManagedLogin {
+                    manager: Arc::clone(manager),
+                    source_generation: state.source_generation,
+                });
             }
             codex_login::read_openai_api_key_from_env()
                 .filter(|key| valid_implicit_decisions_key(key))
@@ -154,7 +152,6 @@ pub(super) async fn sampler_config(
                     model, /*configured_window*/ None,
                 )
             });
-    let luna_compaction_hash = luna_model.and_then(|model| model.comp_hash.clone());
     Ok(LunaSamplerConfig {
         quote_guardian_replies: input.config.guardian_quotes_subagent_replies(&provider_id),
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::for_provider(
@@ -184,7 +181,6 @@ pub(super) async fn sampler_config(
             .map(|originator| originator.0.clone()),
         service_tier,
         guardian_catalog,
-        luna_compaction_hash,
         max_input_tokens,
         metrics: input.extension_metrics.clone(),
     })

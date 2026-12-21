@@ -30,8 +30,6 @@ pub struct ReviewRequest<'a, H> {
     pub turn_id: &'a str,
     /// Final serving value retained by the host for this action.
     pub serving_assessment: Option<bool>,
-    /// Reviewer provider/account bound to the issuing step.
-    pub guardian_provider_binding: Option<&'a codex_extension_api::GuardianProviderBinding>,
     pub host: H,
     pub approval_id: &'a str,
     pub tool_call_id: Option<&'a str>,
@@ -110,10 +108,34 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
                     "automatic approval review could not prepare the action",
                 ));
             };
+            let require_fresh_review = self.require_synchronous_review
+                || (self.model_requires_review && !self.async_enabled)
+                || self.cancellation.is_cancelled()
+                || self.retried
+                || self.escalated_exec;
+            let cache_deadline = self
+                .host_deadline
+                .unwrap_or_else(|| crate::ReviewDeadline::from_timeout(self.timeout));
+            let cached_preparation = if require_fresh_review {
+                None
+            } else {
+                Some(
+                    crate::run_before_review_deadline(
+                        cache_deadline,
+                        Some(&self.cancellation),
+                        async {
+                            let servicing_turn =
+                                self.host.servicing_turn().await.map(|(turn_id, _)| turn_id);
+                            let freshness = self.host.capture_cached_approval_freshness().await;
+                            (servicing_turn, freshness)
+                        },
+                    )
+                    .await,
+                )
+            };
             let permissions = self.host.permissions();
             let input = ApprovalDecisionInput {
                 serving_assessment: self.serving_assessment,
-                guardian_provider_binding: self.guardian_provider_binding,
                 permissions: permissions.as_ref(),
                 approval_id: self.approval_id,
                 tool_call_id: self.tool_call_id,
@@ -125,28 +147,39 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
                 approval_policy: self.approval_policy,
                 approvals_reviewer: self.approvals_reviewer,
                 require_guardian: self.require_guardian,
-                require_fresh_review: self.require_synchronous_review
-                    || self.model_requires_review && !self.async_enabled
-                    || self.cancellation.is_cancelled()
-                    || self.retried
-                    || self.escalated_exec,
+                require_fresh_review: require_fresh_review,
                 full_access: self.full_access,
                 metrics: self.metrics.clone(),
                 synchronous_reviewer: &self,
             };
-            match registry.decide_approval(&input).await {
-                Some(ApprovalDecision::Reviewed(decision)) => Some(decision),
-                Some(ApprovalDecision::Allow) if !input.require_fresh_review => {
-                    Some(self.cached_approval().await)
+            match registry.decide_approval_with_freshness(&input).await {
+                Some((ApprovalDecision::Reviewed(decision), _)) => Some(decision),
+                Some((ApprovalDecision::Allow, contributor_freshness))
+                    if !input.require_fresh_review =>
+                {
+                    Some(
+                        match cached_preparation.expect("cached approval was prepared") {
+                            Ok((servicing_turn, freshness)) => self.commit_cached_approval(
+                                servicing_turn.as_deref(),
+                                cache_deadline,
+                                freshness,
+                                contributor_freshness,
+                            ),
+                            Err(crate::GuardianReviewSessionOutcome::TimedOut) => {
+                                ReviewDecision::TimedOut
+                            }
+                            Err(_) => ReviewDecision::Abort,
+                        },
+                    )
                 }
-                Some(ApprovalDecision::Allow) => {
+                Some((ApprovalDecision::Allow, _)) => {
                     self.review(
                         GuardianReviewReason::FreshRequired,
                         /*async_approval*/ None,
                     )
                     .await
                 }
-                Some(ApprovalDecision::AskUser) if !self.require_guardian => None,
+                Some((ApprovalDecision::AskUser, _)) if !self.require_guardian => None,
                 None if !self.require_guardian
                     && !routes_approval_policy_to_guardian(
                         self.approval_policy,
@@ -155,7 +188,7 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
                 {
                     None
                 }
-                None | Some(ApprovalDecision::AskUser) => {
+                None | Some((ApprovalDecision::AskUser, _)) => {
                     self.review(GuardianReviewReason::Policy, /*async_approval*/ None)
                         .await
                 }
@@ -189,7 +222,23 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
         }
     }
 
-    pub(super) async fn cached_approval(&self) -> ReviewDecision {
+    pub(super) async fn cached_approval(&self, deadline: crate::ReviewDeadline) -> ReviewDecision {
+        let servicing_turn = self.host.servicing_turn().await.map(|(turn_id, _)| turn_id);
+        self.commit_cached_approval(
+            servicing_turn.as_deref(),
+            deadline,
+            /*freshness*/ None,
+            /*contributor_freshness*/ None,
+        )
+    }
+
+    fn commit_cached_approval(
+        &self,
+        servicing_turn: Option<&str>,
+        deadline: crate::ReviewDeadline,
+        freshness: Option<crate::CachedApprovalFreshness>,
+        contributor_freshness: Option<codex_extension_api::ApprovalDecisionFreshness>,
+    ) -> ReviewDecision {
         let (turn_id, item_id) = match self.host.validate_action() {
             Ok(target) => target,
             Err(decision) => return decision,
@@ -197,11 +246,31 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
         if self.cancellation.is_cancelled() {
             return ReviewDecision::Abort;
         }
-        if self
-            .host_deadline
-            .is_some_and(crate::ReviewDeadline::is_elapsed)
-        {
+        if deadline.is_elapsed() {
             return ReviewDecision::TimedOut;
+        }
+        if freshness.is_some_and(|is_current| !is_current()) {
+            return ReviewDecision::Abort;
+        }
+        if self
+            .host
+            .guardian_provider_binding()
+            .is_some_and(|binding| !binding.is_current())
+        {
+            return ReviewDecision::denied(
+                "reviewer provider or account changed during cached approval",
+            );
+        }
+        if contributor_freshness.is_some_and(|is_current| !is_current())
+            || self.cancellation.is_cancelled()
+        {
+            return ReviewDecision::Abort;
+        }
+        if deadline.is_elapsed() {
+            return ReviewDecision::TimedOut;
+        }
+        if let Some(servicing_turn) = servicing_turn {
+            ReviewDenials::for_thread(self.thread_store).record_non_denial_now(servicing_turn);
         }
         if self.thread_store.get::<GuardianV2Enabled>().is_some() {
             self.analytics
@@ -215,11 +284,6 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
                         decision: "approved",
                     },
                 });
-        }
-        if let Some((turn_id, _)) = self.host.servicing_turn().await {
-            ReviewDenials::for_thread(self.thread_store)
-                .record_non_denial(&turn_id)
-                .await;
         }
         ReviewDecision::Approved
     }

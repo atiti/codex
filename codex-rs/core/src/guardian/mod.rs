@@ -20,7 +20,9 @@ pub(crate) use request_budget::ExhaustedReviewBudget;
 pub(crate) use request_budget::prepare_prompt as prepare_guardian_prompt;
 mod response_resampling;
 pub(crate) use response_resampling::ResponseResampling;
+mod async_route;
 mod inference;
+pub use async_route::GuardianAsyncRoute;
 mod review;
 mod review_session;
 mod reviewer_config;
@@ -33,6 +35,10 @@ pub(crate) use reviewer_profiles::GuardianReviewerProfile;
 pub(crate) use reviewer_profiles::GuardianReviewerProfiles;
 mod routing;
 pub(crate) use routing::ParentResponse;
+#[cfg(test)]
+#[path = "bridge_binding_tests.rs"]
+mod bridge_binding_tests;
+pub(crate) use crate::client::GuardianBridgeReviewUnavailable;
 pub(crate) use routing::PendingReviewRouting;
 mod runtime;
 mod score_authorization;
@@ -70,6 +76,8 @@ pub(crate) use codex_guardian_reviewer::is_basic_session_source;
 pub(crate) use decision::decide_approval;
 pub(crate) use decision::spawn_approval_decision;
 pub(crate) use review::GuardianReviewOptions;
+#[cfg(test)]
+pub(crate) use review::ReviewEvidenceFence;
 pub(crate) use review::new_guardian_review_id;
 pub(crate) use review::routes_approval_policy_to_guardian;
 pub use review_session::GuardianReviewSession;
@@ -118,8 +126,9 @@ pub(crate) struct GuardianReviewContext {
     /// Observational serving probe; never an approval decision.
     pub(crate) guardian_probe: Option<bool>,
     hook_rewrote_input: bool,
-    /// The latest response ID and its connection affinity when review was requested.
+    /// Response ID and connection affinity captured for the action being reviewed.
     pub(crate) parent_response: Option<Arc<ParentResponse>>,
+    issuing_bridge_endpoint: Option<crate::client::GuardianBridgeEndpoint>,
     /// A host-verified, still-running tool invocation that requested this nested review.
     pub(crate) enclosing_invocation_id: Option<String>,
     pub(crate) encrypted_mcp_call: Option<EncryptedMcpCall>,
@@ -171,6 +180,7 @@ impl GuardianReviewContext {
         environments: &TurnEnvironmentSnapshot,
         reviewed_action_root_turn_id: Option<String>,
     ) -> Self {
+        let (model_provider_id, model_provider) = turn.model_provider_route();
         Self {
             reviewed_action_root_turn_id,
             review_id: None,
@@ -183,6 +193,7 @@ impl GuardianReviewContext {
             enclosing_invocation_id: None,
             encrypted_mcp_call: None,
             parent_response: turn.extension_data.get::<ParentResponse>(),
+            issuing_bridge_endpoint: None,
             environments: environments.clone(),
             project_instructions: None,
             model_info: Arc::clone(&settings.model_info),
@@ -191,9 +202,9 @@ impl GuardianReviewContext {
             personality: settings.personality(),
             approval_policy: settings.approval_policy(),
             approvals_reviewer: settings.approvals_reviewer(),
-            model_provider_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
-            model_provider: turn.model_provider(),
-            model_provider_id: turn.model_provider_id(),
+            model_provider_owner: async_route::verified_owner(&model_provider),
+            model_provider,
+            model_provider_id,
             turn,
         }
     }
@@ -207,7 +218,44 @@ impl GuardianReviewContext {
     }
 
     pub(crate) fn model_provider_owner_is_current(&self) -> bool {
-        self.model_provider_owner.as_ref().is_none_or(codex_login::AuthOwner::is_current)
+        self.model_provider_owner
+            .as_ref()
+            .is_none_or(codex_login::AuthOwner::is_current)
+    }
+
+    pub(crate) fn bridge_review_binding(
+        &self,
+        parent_thread: codex_protocol::ThreadId,
+        reviewer_id: &str,
+        reviewer: &codex_model_provider_info::ModelProviderInfo,
+    ) -> Result<Option<crate::client::GuardianBridgeReviewBinding>, GuardianBridgeReviewUnavailable>
+    {
+        use crate::client::GuardianBridgeEndpoint;
+        use crate::client::GuardianBridgeReviewBinding;
+
+        let actor = self.model_provider().info();
+        let actor_is_bridge = GuardianBridgeEndpoint::is_expected(self.model_provider_id(), actor);
+        let same_route = GuardianBridgeEndpoint::same_configured_route(actor, reviewer);
+        if !GuardianBridgeEndpoint::is_expected(reviewer_id, reviewer)
+            && !(actor_is_bridge && same_route)
+        {
+            return Ok(None);
+        }
+        if !actor_is_bridge || !same_route {
+            return Err(GuardianBridgeReviewUnavailable);
+        }
+        let endpoint = self
+            .issuing_bridge_endpoint
+            .as_ref()
+            .ok_or(GuardianBridgeReviewUnavailable)?;
+        if GuardianBridgeEndpoint::from_provider(reviewer).as_ref() != Some(endpoint) {
+            return Err(GuardianBridgeReviewUnavailable);
+        }
+        let response = self
+            .parent_response
+            .as_ref()
+            .ok_or(GuardianBridgeReviewUnavailable)?;
+        GuardianBridgeReviewBinding::new(endpoint.clone(), parent_thread, &response.id).map(Some)
     }
 
     pub(crate) fn model_provider_id(&self) -> &str {
@@ -231,11 +279,15 @@ impl From<&Arc<StepContext>> for GuardianReviewContext {
             root_evidence: None,
             enclosing_invocation_id: None,
             encrypted_mcp_call: None,
-            parent_response: step.turn.extension_data.get::<ParentResponse>(),
+            parent_response: step.issuing_response.clone(),
+            issuing_bridge_endpoint: step.issuing_bridge_endpoint.clone(),
             turn: Arc::clone(&step.turn),
             model_provider: Arc::clone(&step.model_provider),
             model_provider_id: step.model_provider_id.clone(),
-            model_provider_owner: step.model_provider_owner.clone(),
+            model_provider_owner: step
+                .model_provider_owner
+                .clone()
+                .filter(|_| async_route::tracks_managed_owner(&step.model_provider)),
             reviewed_action_root_turn_id: step.turn.turn_metadata_state.root_turn_id(),
             environments: step.environments.clone(),
             project_instructions: Some(step.loaded_agents_md.clone().unwrap_or_default()),
@@ -251,6 +303,7 @@ impl From<&Arc<StepContext>> for GuardianReviewContext {
 
 impl From<Arc<TurnContext>> for GuardianReviewContext {
     fn from(turn: Arc<TurnContext>) -> Self {
+        let (model_provider_id, model_provider) = turn.model_provider_route();
         Self {
             review_id: None,
             request_country: turn.initial_settings.request_country().clone(),
@@ -262,6 +315,7 @@ impl From<Arc<TurnContext>> for GuardianReviewContext {
             enclosing_invocation_id: None,
             encrypted_mcp_call: None,
             parent_response: turn.extension_data.get::<ParentResponse>(),
+            issuing_bridge_endpoint: None,
             environments: turn.initial_environments.clone(),
             project_instructions: None,
             model_info: Arc::clone(turn.model_info()),
@@ -271,9 +325,9 @@ impl From<Arc<TurnContext>> for GuardianReviewContext {
             approval_policy: turn.approval_policy(),
             approvals_reviewer: turn.config.approvals_reviewer,
             reviewed_action_root_turn_id: turn.turn_metadata_state.root_turn_id(),
-            model_provider_owner: codex_model_provider::request_auth_owner(turn.model_provider().as_ref()),
-            model_provider: turn.model_provider(),
-            model_provider_id: turn.model_provider_id(),
+            model_provider_owner: async_route::verified_owner(&model_provider),
+            model_provider,
+            model_provider_id,
             turn,
         }
     }

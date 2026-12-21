@@ -667,6 +667,12 @@ impl Session {
             self.services.turn_environments.update_selections(proposed);
         }
         if let Some((provider_id, _, provider)) = requested_provider {
+            crate::GuardianAsyncRoute::retire_if_changed(
+                &self.services.thread_extension_data,
+                &provider_id,
+                &provider,
+                codex_model_provider::request_auth_owner(provider.as_ref()).as_ref(),
+            );
             task.turn_context.set_model_provider(provider_id, provider);
         }
         TurnSettingsUpdateOutcome::Applied

@@ -270,3 +270,46 @@ fn review_completion_uses_one_monotonic_duration(
     assert_eq!(points.len(), 1);
     assert_eq!((points[0].count(), points[0].sum() as u64), (1, elapsed_ms));
 }
+
+#[test_case::test_case(false, true, true; "optional review with unavailable binding")]
+#[test_case::test_case(true, true, false; "mandatory review with unavailable binding")]
+#[test_case::test_case(false, false, false; "ordinary failure remains closed")]
+fn unavailable_reviewer_requests_manual_approval_only_when_policy_allows(
+    require_guardian: bool,
+    unavailable: bool,
+    expect_manual_approval: bool,
+) {
+    let model: ModelInfo = serde_json::from_value(json!({
+        "slug": "test-model",
+        "display_name": "Test model",
+        "supported_reasoning_levels": [],
+        "shell_type": "disabled",
+        "visibility": "none",
+        "supported_in_api": false,
+        "priority": 0,
+        "support_verbosity": false,
+        "truncation_policy": {"mode": "tokens", "limit": 1000},
+        "experimental_supported_tools": []
+    }))
+    .expect("test model");
+    let outcome = if unavailable {
+        crate::GuardianReviewSessionOutcome::ReviewerUnavailable {
+            reason: "reviewer account could not be verified",
+        }
+    } else {
+        crate::GuardianReviewSessionOutcome::PromptBuildFailed(anyhow::anyhow!("ordinary failure"))
+    };
+    let completed = crate::complete_review(
+        outcome.into(),
+        &model,
+        require_guardian,
+        /*event*/ None,
+        GuardianReviewAnalyticsResult::without_session(),
+    );
+    assert_eq!(completed.decision.is_none(), expect_manual_approval);
+    assert_ne!(
+        completed.decision,
+        Some(codex_protocol::protocol::ReviewDecision::Approved)
+    );
+    assert_eq!(completed.assessment_outcome, None);
+}

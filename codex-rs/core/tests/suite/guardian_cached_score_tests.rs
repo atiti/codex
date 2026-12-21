@@ -505,6 +505,7 @@ review_threshold = ACTOR_THRESHOLD
                 config.model_provider.name = "External test provider".to_owned();
                 config.model_provider.requires_openai_auth = false;
                 config.model_provider.supports_websockets = false;
+                config.model_provider.env_http_headers = None;
                 config.model_provider.http_headers = Some(
                     BYO_HEADERS
                         .into_iter()

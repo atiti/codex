@@ -128,7 +128,7 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
                 store.get::<LunaSampler>().unwrap(),
                 /*revision*/ 0,
                 Some(metrics.clone()),
-                /*binding*/ None,
+                Some(test_binding(store)),
             ),
         );
         let backend = ConversationBackend::for_turn(store, store).unwrap();
@@ -565,7 +565,10 @@ async fn delayed_preparation_does_not_block_newer_requests_and_capacity_is_bound
     ConversationBackend::install(
         fixture.test.codex.thread_extension_data(),
         ConversationBackend::new(
-            sampler, /*revision*/ 0, /*metrics*/ None, /*binding*/ None,
+            sampler,
+            /*revision*/ 0,
+            /*metrics*/ None,
+            Some(test_binding(fixture.test.codex.thread_extension_data())),
         ),
     );
     let events = ["C", "B", "A", "D"].map(|label| {
@@ -951,7 +954,7 @@ async fn delayed_classification_skips_after_newer_score_and_history_complete() -
             store.get::<LunaSampler>().unwrap(),
             /*revision*/ 0,
             Some(store.get::<RecordingMetrics>().unwrap()),
-            /*binding*/ None,
+            Some(test_binding(store)),
         ),
     );
     let backend = ConversationBackend::for_turn(store, store).unwrap();
@@ -972,25 +975,27 @@ async fn delayed_classification_skips_after_newer_score_and_history_complete() -
     let history = fixture.test.codex.conversation_history_snapshot().await;
     let binding = test_binding(store);
     let observe = |call_id, permissions| {
-        fixture.registry.tool_lifecycle_contributors()[0].on_tool_start(ToolStartInput {
-            sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(binding.as_ref()),
-            serving_assessment: None,
-            guardian_probe: Some(true),
-            permissions,
-            session_store: &fixture.session_store,
-            thread_store: store,
-            turn_store: &turn_store,
-            turn_id: "turn-1",
-            root_turn_id: None,
-            call_id,
-            originating_item_id: None,
-            tool_name: &tool_name,
-            mcp_tool: None,
-            payload: &payload,
-            conversation_history: Arc::clone(&history),
-            source: ToolCallSource::Direct,
-        })
+        fixture.registry.tool_lifecycle_contributors()[0].on_tool_start_bound(
+            ToolStartInput {
+                sampling_model: "gpt-5.5",
+                serving_assessment: None,
+                guardian_probe: Some(true),
+                permissions,
+                session_store: &fixture.session_store,
+                thread_store: store,
+                turn_store: &turn_store,
+                turn_id: "turn-1",
+                root_turn_id: None,
+                call_id,
+                originating_item_id: None,
+                tool_name: &tool_name,
+                mcp_tool: None,
+                payload: &payload,
+                conversation_history: Arc::clone(&history),
+                source: ToolCallSource::Direct,
+            },
+            Some(binding.as_ref()),
+        )
     };
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, delayed) = tokio::sync::oneshot::channel();

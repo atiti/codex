@@ -26,7 +26,6 @@ use codex_extension_api::ExtensionMetrics;
 use codex_extension_api::GuardianProviderBinding;
 use codex_guardian_context::ContextProfile;
 use codex_guardian_reviewer::ConversationState;
-use codex_protocol::models::ResponseItem;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
@@ -73,6 +72,7 @@ pub(super) struct Reservation {
     _permit: OwnedSemaphorePermit,
     pub(super) generation: Weak<()>,
     pub(super) active: watch::Sender<bool>,
+    pub(super) binding: Option<Arc<GuardianProviderBinding>>,
 }
 
 pub(super) struct ConversationRequest {
@@ -110,7 +110,6 @@ struct ReuseKey {
     // A catalog refresh can change which entries the cursor counts without changing the parent model.
     profile: ContextProfile,
     instructions: RenderedFragment,
-    parent_compaction: Option<ResponseItem>,
 }
 
 impl ConversationBackend {
@@ -254,6 +253,7 @@ impl ConversationBackend {
                 _permit: permit,
                 generation: Arc::downgrade(&self.generation),
                 active: self.active.clone(),
+                binding: self.binding.clone(),
             })
         })();
         (index, reservation)
@@ -267,7 +267,14 @@ impl Reservation {
         thread: &CodexThread,
         pending: &PendingScore,
     ) -> Result<(), LunaSamplerError> {
-        let active = || *self.active.borrow() && self.generation.strong_count() > 0;
+        let active = || {
+            *self.active.borrow()
+                && self.generation.strong_count() > 0
+                && self
+                    .binding
+                    .as_ref()
+                    .is_none_or(|binding| binding.is_current())
+        };
         if !active() {
             return Err(LunaSamplerError::Superseded);
         }
@@ -302,7 +309,6 @@ impl Reservation {
             authorization: request.authorization,
             profile: request.evidence.profile.clone(),
             instructions: request.sampling.instructions.clone(),
-            parent_compaction: request.sampling.parent_compaction.clone(),
         };
         let previous = self
             .history
@@ -417,9 +423,16 @@ impl PreparedConversation {
             input: self.request,
             sampling: self.sampling,
         };
+        let retired = async {
+            match &self.reservation.binding {
+                Some(binding) => binding.retired().await,
+                None => std::future::pending().await,
+            }
+        };
         let history = tokio::select! {
             biased;
             _ = active.changed() => None,
+            () = retired => None,
             () = self.pending_score.expired() => None,
             history = self.reservation.sampler.sample_retained(sample, self.ready) => history,
         };
@@ -445,9 +458,14 @@ impl PreparedConversation {
                 .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if latest
+            if self
+                .reservation
+                .binding
                 .as_ref()
-                .is_none_or(|previous| previous.index < self.reservation.index)
+                .is_none_or(|binding| binding.is_current())
+                && latest
+                    .as_ref()
+                    .is_none_or(|previous| previous.index < self.reservation.index)
             {
                 *latest = Some(Arc::new(CompletedConversation {
                     index: self.reservation.index,

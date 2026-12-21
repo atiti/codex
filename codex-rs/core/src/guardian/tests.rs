@@ -1764,7 +1764,10 @@ async fn guardian_review_context_keeps_issuing_step_provider_after_switch() {
     turn.set_model_provider("later".to_string(), Arc::clone(&next));
     assert_eq!(captured.model_provider_id(), original_id);
     assert!(Arc::ptr_eq(captured.model_provider(), &original));
-    assert!(!Arc::ptr_eq(captured.model_provider(), &turn.model_provider()));
+    assert!(!Arc::ptr_eq(
+        captured.model_provider(),
+        &turn.model_provider()
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

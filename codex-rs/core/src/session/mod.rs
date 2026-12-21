@@ -2551,6 +2551,20 @@ impl Session {
         state.session_configuration.environments.clone()
     }
 
+    /// Reads the stable managed Guardian revision and settings together without yielding.
+    /// A busy state cannot certify an immediate automatic approval.
+    pub(crate) fn guardian_approval_policy_snapshot(
+        &self,
+    ) -> Option<(u64, ThreadSettingsSnapshot, Vec<TurnEnvironmentSelection>)> {
+        let state = self.state.try_lock().ok()?;
+        let config = &state.session_configuration;
+        Some((
+            config.original_config_do_not_use.guardian_policy_revision,
+            config.thread_settings_snapshot(&config.environments),
+            config.environments.clone(),
+        ))
+    }
+
     pub(crate) async fn thread_settings_snapshot(&self) -> ThreadSettingsSnapshot {
         let state = self.state.lock().await;
         state
@@ -4671,6 +4685,12 @@ impl Session {
             })
         };
         if let Some(turn_state) = turn_state {
+            crate::GuardianAsyncRoute::retire_if_changed(
+                &self.services.thread_extension_data,
+                &step_context.model_provider_id,
+                &step_context.model_provider,
+                step_context.model_provider_owner.as_ref(),
+            );
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
         }
     }
@@ -4781,6 +4801,7 @@ impl Session {
             let settings = turn_context.next_step_settings.load_full();
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
+            let (model_provider_id, model_provider) = turn_context.model_provider_route();
             (
                 settings,
                 active_collaboration_mode,
@@ -4788,8 +4809,8 @@ impl Session {
                 self.features
                     .enabled(Feature::SubagentThreadEnvironments)
                     .then(|| self.services.turn_environments.configured_snapshot_now()),
-                turn_context.model_provider(),
-                turn_context.model_provider_id(),
+                model_provider,
+                model_provider_id,
             )
         };
         if self.inherits_root_service_tier(&turn_context) {
@@ -5081,6 +5102,8 @@ impl Session {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            issuing_response: None,
+            issuing_bridge_endpoint: None,
             serving_assessment: None,
             guardian_probe: None,
             hook_rewrote_input: false,

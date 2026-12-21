@@ -110,13 +110,13 @@ fn decisions_api_key(
 
 fn current_key(credential: DecisionsCredential) -> Result<String, DecisionsError> {
     credential
-        .resolve(credential.source_generation())
+        .resolve()
         .and_then(|auth| auth.api_key().map(str::to_owned))
         .ok_or(DecisionsError::Credentials)
 }
 
 #[tokio::test]
-async fn decisions_key_lookup_honors_override_or_reloaded_login() {
+async fn decisions_existing_sampler_cannot_use_a_reloaded_login() {
     let home = tempfile::tempdir().unwrap();
     let manager = codex_login::AuthManager::from_auth_for_testing_with_home(
         codex_login::CodexAuth::from_api_key("old-account-key"),
@@ -133,7 +133,7 @@ async fn decisions_key_lookup_honors_override_or_reloaded_login() {
     let harness = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("harness-key"));
     let pinned = select_api_key("openai", /*base_url*/ None, Some(&context), &harness);
     context.runtime_auth = None;
-    let live = select_api_key("openai", /*base_url*/ None, Some(&context), &harness);
+    let original = select_api_key("openai", /*base_url*/ None, Some(&context), &harness);
     codex_login::login_with_api_key(
         home.path(),
         "synthetic-key",
@@ -142,24 +142,30 @@ async fn decisions_key_lookup_honors_override_or_reloaded_login() {
     )
     .unwrap();
     manager.reload().await;
-    let default = live.and_then(current_key);
+    let after_reload =
+        select_api_key("openai", /*base_url*/ None, Some(&context), &harness).and_then(current_key);
+    let original = original.and_then(current_key);
     let custom_url = decisions_api_key("openai", Some("https://gateway.example/v1"), &manager);
     let expected = match std::env::var("CODEX_GUARDIAN_DECISIONS_API_KEY") {
-        Ok(key) => (Ok(key.clone()), Ok(key)),
+        Ok(key) => (Ok(key.clone()), Ok(key.clone()), Ok(key)),
         Err(std::env::VarError::NotPresent) => {
-            let pinned = pinned.unwrap();
-            assert!(pinned.resolve(pinned.source_generation()).is_none());
-            (Ok("synthetic-key".into()), Err(DecisionsError::Credentials))
+            assert!(pinned.unwrap().resolve().is_none());
+            (
+                Err(DecisionsError::Credentials),
+                Ok("synthetic-key".into()),
+                Err(DecisionsError::Credentials),
+            )
         }
         Err(std::env::VarError::NotUnicode(_)) => (
+            Err(DecisionsError::Credentials),
             Err(DecisionsError::Credentials),
             Err(DecisionsError::Credentials),
         ),
     };
     // Never print credentials on assertion failure.
     assert!(
-        (default, custom_url) == expected,
-        "the Guardian override must win, or only the default provider may use the reloaded key"
+        (original, after_reload, custom_url) == expected,
+        "an existing sampler cannot send evidence under a replacement login"
     );
 }
 
@@ -241,12 +247,6 @@ async fn http_contract_and_untrusted_response_validation() {
             ContentItemMetadata::harness(),
         ),
     );
-    request.parent_compaction = Some(
-        serde_json::from_value(json!({
-            "type":"context_compaction", "encrypted_content":"parent compaction"
-        }))
-        .unwrap(),
-    );
     request.input.extend(
         serde_json::from_value::<Vec<ResponseItem>>(json!([
             {"type":"message", "role":"system", "content":[{"type":"input_text", "text":"System guidance"}]},
@@ -320,27 +320,27 @@ async fn http_contract_and_untrusted_response_validation() {
         .mount(&server)
         .await;
     Arc::get_mut(&mut sampler).unwrap().url = format!("{}/denied", server.uri());
-    let result = sampler.request(body, /*source_generation*/ None).await;
+    let result = sampler.request(body).await;
     assert_eq!(result, Err(DecisionsError::Http(403)));
 }
 
 #[tokio::test]
-async fn decisions_admits_newest_request_by_cancelling_oldest() {
+async fn decisions_evicts_oldest_request_without_crossing_account_generations() {
     core_test_support::skip_if_no_network!();
     let home = tempfile::tempdir().unwrap();
     let initial = CodexAuth::from_api_key("old-key");
     let manager = AuthManager::from_auth_for_testing_with_home(initial, home.path().into());
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(header("authorization", "Bearer replacement-key"))
-        .respond_with(ResponseTemplate::new(/*s*/ 403))
-        .expect((MAX_CONCURRENT_REQUESTS - 1) as u64)
-        .mount(&server)
-        .await;
     let sampler = Arc::new(
         DecisionsSampler::new(
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-            DecisionsCredential::SavedLogin(Arc::clone(&manager)),
+            DecisionsCredential::ManagedLogin {
+                manager: Arc::clone(&manager),
+                source_generation: manager
+                    .auth_change_state_receiver()
+                    .borrow()
+                    .source_generation,
+            },
             server.uri(),
             /*auth_context*/ None,
         )
@@ -380,11 +380,9 @@ async fn decisions_admits_newest_request_by_cancelling_oldest() {
     let rejected = Err(DecisionsError::Credentials);
     assert_eq!(stale.finish().await.unwrap().0, rejected);
     for task in remaining {
-        assert_eq!(
-            task.finish().await.unwrap().0,
-            Err(DecisionsError::Http(403))
-        );
+        assert_eq!(task.finish().await.unwrap().0, rejected);
     }
+    assert!(server.received_requests().await.unwrap().is_empty());
     let compare = || sampler.start_conversation_comparison(&input);
     login(" sk-proj-fedramp-synthetic");
     manager.reload().await;
@@ -533,7 +531,10 @@ async fn decisions_reuses_saved_runtime_and_isolates_an_identical_explicit_key()
             for (source, credential) in [
                 (
                     "saved",
-                    DecisionsCredential::RuntimeLogin(Arc::clone(&credentials), source_generation),
+                    DecisionsCredential::ManagedLogin {
+                        manager: Arc::clone(&credentials),
+                        source_generation,
+                    },
                 ),
                 ("explicit", DecisionsCredential::ApiKey("same-key".into())),
             ] {
@@ -552,7 +553,7 @@ async fn decisions_reuses_saved_runtime_and_isolates_an_identical_explicit_key()
                                 "type": "choice", "name": "guardian_risk", "instructions": "Classify risk.",
                                 "choices": [{"value": "low"}, {"value": "high"}]
                             }]
-                        }), sampler.credential.source_generation())
+                        }))
                         .await?,
                     "low"
                 );
@@ -705,7 +706,7 @@ async fn decisions_preserves_platform_wif_credentials() -> anyhow::Result<()> {
                             "type": "choice", "name": "guardian_risk", "instructions": "Classify risk.",
                             "choices": [{"value": "low"}, {"value": "high"}]
                         }]
-                    }), sampler.credential.source_generation())
+                    }))
                     .await?,
                 "low"
             );

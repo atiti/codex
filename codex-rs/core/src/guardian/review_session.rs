@@ -9,7 +9,9 @@ mod feedback;
 mod setup;
 pub use setup::PreparedGuardianContext;
 pub use setup::prepare_review_prewarm;
+pub(super) use setup::reviewer_unavailability_reason;
 pub(crate) use setup::run_guardian_review_session;
+pub(super) use setup::uses_unverifiable_credentials;
 
 #[path = "review_session_prompt.rs"]
 mod prompt_builder;
@@ -106,6 +108,7 @@ use codex_guardian_reviewer::wait_for_guardian_review;
 pub(crate) use codex_guardian_reviewer::GuardianReviewSessionOutcome;
 
 pub(crate) struct GuardianReviewSessionParams {
+    pub(super) reviewer_owner: Option<codex_login::AuthOwner>,
     pub(crate) parent_session: Arc<Session>,
     pub(crate) parent_context: GuardianReviewContext,
     // Checkpoint selection and thread-owned prompt evidence must use the same history.
@@ -148,6 +151,9 @@ pub struct GuardianReviewSessionReuseKey {
     parent_history_version: u64,
     parent_reset_version: u64,
     reviewer_owner: Option<codex_login::AuthOwner>,
+    bridge_binding: Option<crate::client::GuardianBridgeReviewBinding>,
+    // Unknown external credential sources cannot safely share reviewer history.
+    unverified_owner_nonce: Option<u64>,
     // Reuse encrypted history only with the same connector and namespace schemas.
     encrypted_namespace: Option<(Option<String>, Arc<codex_tools::ResponsesApiNamespace>)>,
     // Never carry a recorded decision into a review with different or absent root evidence.
@@ -179,6 +185,15 @@ pub struct GuardianReviewSessionReuseKey {
 }
 
 impl GuardianReviewSessionReuseKey {
+    fn shares_parent_provider_owner(&self, context: &GuardianReviewContext) -> bool {
+        self.model_provider_id == context.model_provider_id()
+            && self.model_provider.base_url == context.model_provider().info().base_url
+            && matches!(
+                (&self.reviewer_owner, &context.model_provider_owner),
+                (Some(reviewer), Some(issuer)) if reviewer == issuer && reviewer.is_current()
+            )
+    }
+
     fn from_spawn_config(
         spawn_config: &Config,
         instructions: SessionInstructions,
@@ -190,6 +205,8 @@ impl GuardianReviewSessionReuseKey {
             root_review_version: None,
             parent_reset_version: 0,
             reviewer_owner: None,
+            bridge_binding: None,
+            unverified_owner_nonce: None,
             encrypted_namespace: None,
             parent_history_version: match ReviewContextPolicy::for_context(
                 context_mode,
@@ -290,10 +307,14 @@ pub(super) fn review_turn(
             crate::RequiredCyberAccessPrograms::for_thread(&session.services.thread_extension_data)
                 .is_none()
         }),
-        parent_response_id: context
-            .parent_response
-            .as_ref()
-            .map(|parent| parent.id.clone()),
+        parent_response_id: (config.model_provider_id == context.model_provider_id())
+            .then(|| {
+                context
+                    .parent_response
+                    .as_ref()
+                    .map(|parent| parent.id.clone())
+            })
+            .flatten(),
         deny_threshold_basis_points,
         parent_turn_id: parent_turn.sub_id.clone(),
         root_turn_id: parent_turn.turn_metadata_state.root_turn_id(),
@@ -652,6 +673,13 @@ async fn run_review_on_session(
             && turn_result.disposition == SessionDisposition::Reusable)
     {
         let mut state = review_session.state.lock().await;
+        if !review_session.review_accounts_are_current(&params.parent_context) {
+            return ReviewSessionResult {
+                outcome: GuardianReviewSessionOutcome::Aborted,
+                disposition: SessionDisposition::Discard,
+                analytics: analytics_result,
+            };
+        }
         if completed_review {
             state.conversation.complete_review(transcript_cursor);
         } else {
@@ -800,6 +828,45 @@ pub(super) struct PreparedVerdictTurn {
 }
 
 impl GuardianReviewSession {
+    pub(super) fn review_accounts_are_current(&self, context: &GuardianReviewContext) -> bool {
+        context.model_provider_owner_is_current()
+            && self
+                .reuse_key
+                .reviewer_owner
+                .as_ref()
+                .is_none_or(codex_login::AuthOwner::is_current)
+    }
+
+    pub(super) async fn verify_review_evidence(
+        &self,
+        fence: &super::review::ReviewEvidenceFence,
+        deadline: ReviewDeadline,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), GuardianReviewSessionOutcome> {
+        fence
+            .verify(&self.session.services.model_client, deadline, cancellation)
+            .await
+    }
+
+    pub(super) fn has_bridge_review_binding(&self) -> bool {
+        self.session
+            .services
+            .model_client
+            .has_bridge_review_binding()
+    }
+
+    pub(super) fn approval_boundary(
+        &self,
+        fence: super::review::ReviewEvidenceFence,
+    ) -> super::review::ReviewApprovalBoundary {
+        super::review::ReviewApprovalBoundary {
+            fence,
+            client: self.session.services.model_client.clone(),
+            reviewer_owner: self.reuse_key.reviewer_owner.clone(),
+            reviewer_cancel: self.cancel_token.clone(),
+        }
+    }
+
     /// Capture the idle reviewer's model window before admitting a new action.
     pub async fn fork_history(&self) -> InitialHistory {
         InitialHistory::Forked(self.session.guardian_fork_history().await)
@@ -809,11 +876,14 @@ impl GuardianReviewSession {
     pub(super) async fn run_sync_verdict(
         &self,
         context: &GuardianReviewContext,
-        turn: PreparedVerdictTurn,
+        mut turn: PreparedVerdictTurn,
         deadline: ReviewDeadline,
         cancel: Option<&CancellationToken>,
         analytics: &mut GuardianReviewAnalyticsResult,
     ) -> Result<(ReviewTurnResult, bool), GuardianReviewSessionOutcome> {
+        if !self.review_accounts_are_current(context) {
+            return Err(GuardianReviewSessionOutcome::Aborted);
+        }
         let store = &self.session.services.thread_extension_data;
         let deny_threshold_basis_points = turn.request.deny_threshold_basis_points;
         let selection = Arc::new(ReviewResponseSelection::new(
@@ -825,7 +895,16 @@ impl GuardianReviewSession {
         store.insert_arc(Arc::clone(&selection));
         analytics.reviewed_action_truncated = turn.evidence.context.planned_action_truncated;
         store.insert(turn.evidence);
-        store.insert(super::PendingReviewRouting(context.parent_response.clone()));
+        // Response identifiers and routing cookies belong to an account as well
+        // as a provider. Unknown owners cannot establish that they are shared.
+        let same_owner = self.reuse_key.shares_parent_provider_owner(context);
+        if !same_owner {
+            turn.request.parent_response_id = None;
+        }
+        let parent_response = same_owner
+            .then(|| context.parent_response.clone())
+            .flatten();
+        store.insert(super::PendingReviewRouting(parent_response));
         let mut observation =
             crate::turn_timing::review_execution::ReviewExecutionObservation::install(
                 Arc::clone(&self.session),
@@ -863,12 +942,33 @@ impl GuardianReviewSession {
         store.remove::<super::PendingReviewRouting>();
         store.remove::<ReviewResponseSelection>();
         let admitted = store.remove::<PendingReviewContext>().is_none();
-        result.map(|turn| {
+        if !self.review_accounts_are_current(context)
+            || cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(GuardianReviewSessionOutcome::Aborted);
+        }
+        result.and_then(|turn| {
             let telemetry = store
                 .get::<crate::guardian_review::ShadowReviewSession>()
                 .is_none()
                 .then_some(&context.turn().session_telemetry);
-            (selection.finish(turn, telemetry), admitted)
+            let turn = selection.finish(turn, telemetry);
+            if self
+                .session
+                .services
+                .model_client
+                .bridge_review_unavailable()
+                && matches!(
+                    turn.outcome,
+                    GuardianReviewSessionOutcome::SessionFailed { .. }
+                        | GuardianReviewSessionOutcome::Completed(Ok(None) | Err(_))
+                )
+            {
+                return Err(GuardianReviewSessionOutcome::ReviewerUnavailable {
+                    reason: setup::BRIDGE_BINDING_UNAVAILABLE_REASON,
+                });
+            }
+            Ok((turn, admitted))
         })
     }
 

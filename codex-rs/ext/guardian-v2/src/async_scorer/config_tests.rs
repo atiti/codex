@@ -279,10 +279,9 @@ fn model_runtime_settings_preserve_local_overrides() {
             inherited.max_classifier_instruction_tokens,
             inherited.max_tool_call_lag,
             inherited.async_classifier_conversation_token_limit,
-            inherited.reuse_parent_compaction,
             inherited.transcript.include_images,
         ),
-        (Some(256), 1, 80_000, false, true)
+        (Some(256), 1, 80_000, true)
     );
 
     let overridden = GuardianV2Config::from_overrides(GuardianV2ConfigToml {
@@ -305,10 +304,9 @@ fn model_runtime_settings_preserve_local_overrides() {
             overridden.max_classifier_instruction_tokens,
             overridden.max_tool_call_lag,
             overridden.async_classifier_conversation_token_limit,
-            overridden.reuse_parent_compaction,
             overridden.transcript.include_images,
         ),
-        (Some(512), 4, 120_000, true, false)
+        (Some(512), 4, 120_000, false)
     );
 
     let uncapped_defaults = GuardianV2ModelConfig {

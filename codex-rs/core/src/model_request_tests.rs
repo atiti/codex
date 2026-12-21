@@ -32,6 +32,7 @@ async fn interceptors_forward_before_completion_in_order_and_cancel_upstream() {
             SamplingStream {
                 upstream_request_id: None,
                 routing_affinity: None,
+                guardian_bridge_endpoint: None,
                 rx_event,
                 interrupt: None,
                 consumer_dropped,

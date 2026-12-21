@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::Weak;
 
+use codex_core::GuardianAsyncRoute;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
 use codex_core::context::GuardianReviewEvidence;
@@ -76,10 +77,13 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
             let binding = input
                 .thread_store
                 .get::<codex_extension_api::GuardianProviderBinding>();
+            let reviewer_owner = input
+                .thread_store
+                .get::<GuardianAsyncRoute>()
+                .map(|route| route.reviewer_owner().clone());
             let scoring_enabled = policy.scoring_enabled()
-                && binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.is_compatible(binding));
+                && (reviewer_owner.is_some() || cfg!(test))
+                && binding.as_ref().is_some_and(|binding| binding.is_current());
             let should_start_scoring = scoring_enabled
                 && background_scoring_allowed(input.config.approvals_reviewer, || {
                     has_full_access(
@@ -112,7 +116,7 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
             input.thread_store.remove::<LunaSampler>();
             let sampler = input
                 .thread_store
-                .get_or_init(|| LunaSampler::new(sampler_config));
+                .get_or_init(|| LunaSampler::with_expected_owner(sampler_config, reviewer_owner));
             if should_start_scoring {
                 sampler.ensure_catalog_initialized().await;
             }
@@ -193,7 +197,15 @@ impl SkillInvocationContributor for GuardianV2Extension {
 
 impl ToolLifecycleContributor for GuardianV2Extension {
     fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
-        Box::pin(self.score_tool(input))
+        self.on_tool_start_bound(input, /*binding*/ None)
+    }
+
+    fn on_tool_start_bound<'a>(
+        &'a self,
+        input: ToolStartInput<'a>,
+        binding: Option<&'a codex_extension_api::GuardianProviderBinding>,
+    ) -> ToolLifecycleFuture<'a> {
+        Box::pin(self.score_tool(input, binding))
     }
 
     fn on_tool_finish<'a>(&'a self, input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {

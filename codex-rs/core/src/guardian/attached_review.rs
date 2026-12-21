@@ -55,7 +55,7 @@ impl AttachedApproval {
         context: &GuardianReviewContext,
         deadline: ReviewDeadline,
         cancel: &CancellationToken,
-    ) -> Result<Self, ReviewPreparationError> {
+    ) -> anyhow::Result<Self> {
         let prepare = async {
             let config = guardian_review_session_config(
                 parent,
@@ -75,8 +75,8 @@ impl AttachedApproval {
         };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(ReviewPreparationError::Cancelled),
-            _ = deadline.wait() => Err(ReviewPreparationError::PreparationTimedOut),
+            _ = cancel.cancelled() => Err(ReviewPreparationError::Cancelled.into()),
+            _ = deadline.wait() => Err(ReviewPreparationError::PreparationTimedOut.into()),
             result = prepare => result,
         }
     }
@@ -87,7 +87,7 @@ impl AttachedApproval {
         parent: &Arc<Session>,
         context: &GuardianReviewContext,
         cancel: &CancellationToken,
-    ) -> Result<Box<dyn PreparedAssessment>, ReviewPreparationError> {
+    ) -> anyhow::Result<Box<dyn PreparedAssessment>> {
         let setup = crate::guardian_review::PreparedGuardianContext::prepare(
             parent.clone(),
             context.clone(),
@@ -97,10 +97,10 @@ impl AttachedApproval {
             /*uses_root_evidence*/ false,
             /*reviewer*/ None,
             config.routed_auth_manager.clone(),
+            config.reviewer_owner.clone(),
         )
-        .await
-        .map_err(|_| ReviewPreparationError::ReviewerUnavailable)?;
-        provider.prepare(&setup, cancel).await
+        .await?;
+        Ok(provider.prepare(&setup, cancel).await?)
     }
 
     pub async fn attempt(
@@ -110,6 +110,7 @@ impl AttachedApproval {
         reasons: &ApprovalRequestReasons,
         deadline: ReviewDeadline,
         cancel: &CancellationToken,
+        authorization: &super::ReviewAuthorization,
     ) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
         let root_error = |error: codex_protocol::error::CodexErr| match error.details() {
             super::CodexErrorDetails::Timeout => GuardianReviewSessionOutcome::TimedOut,
@@ -137,7 +138,14 @@ impl AttachedApproval {
                     cancel,
                 )
                 .await
-                .map_err(|err| GuardianReviewSessionOutcome::PromptBuildFailed(err.into()))?,
+                .map_err(|error| {
+                    match crate::guardian::review_session::reviewer_unavailability_reason(&error) {
+                        Some(reason) => {
+                            GuardianReviewSessionOutcome::ReviewerUnavailable { reason }
+                        }
+                        None => GuardianReviewSessionOutcome::PromptBuildFailed(error),
+                    }
+                })?,
             };
             let model = reservation.insert(model);
             let config = &self.config;
@@ -230,15 +238,10 @@ impl AttachedApproval {
                     }
                 }
             }
-            if let GuardianReviewSessionOutcome::Completed(Ok(Some(response))) = &turn.outcome
-                && response.assessment().is_ok()
-            {
-                analytics.verdict_validated_at = Some(std::time::Instant::now());
-            }
             Ok((turn.outcome, turn.disposition))
         }
         .await;
-        let (outcome, disposition) =
+        let (mut outcome, mut disposition) =
             result.unwrap_or_else(|outcome| (outcome, SessionDisposition::Discard));
         let Some(model) = reservation else {
             return (outcome.into(), analytics);
@@ -263,6 +266,62 @@ impl AttachedApproval {
                 &outcome,
             )
             .await;
+        let has_assessment = matches!(
+            &outcome,
+            GuardianReviewSessionOutcome::Completed(Ok(Some(response))) if response.assessment().is_ok()
+        );
+        let runtime = model.runtime();
+        let fence = if has_assessment {
+            match super::ReviewEvidenceFence::capture(
+                parent,
+                authorization.needs_root() || approval.root_history.is_some(),
+                runtime.has_bridge_review_binding(),
+            )
+            .await
+            {
+                Ok(fence) => Some(fence),
+                Err(error) => {
+                    model.finish(SessionDisposition::Discard);
+                    return (error.into(), analytics);
+                }
+            }
+        } else {
+            None
+        };
+        let invalidation = if has_assessment {
+            authorization
+                .invalidation(parent, &approval.context, Some(cancel))
+                .await
+        } else {
+            None
+        };
+        let verification = if let Some(fence) = &fence {
+            runtime
+                .verify_review_evidence(fence, deadline, Some(cancel))
+                .await
+        } else {
+            Ok(())
+        };
+        if !runtime.review_accounts_are_current(&approval.context) || cancel.is_cancelled() {
+            outcome = GuardianReviewSessionOutcome::Aborted;
+            disposition = SessionDisposition::Discard;
+        } else if fence.as_ref().is_some_and(|fence| !fence.is_current()) {
+            outcome = GuardianReviewSessionOutcome::StaleAuthorization;
+            disposition = SessionDisposition::Discard;
+            analytics.context_changed = true;
+        } else if let Some(invalidation) = invalidation {
+            outcome = invalidation.outcome;
+            disposition = SessionDisposition::Discard;
+            analytics.context_changed |= invalidation.context_changed;
+        } else if let Err(error) = verification {
+            outcome = error;
+            disposition = SessionDisposition::Discard;
+        } else if let Some(fence) = fence {
+            analytics.verdict_validated_at = Some(std::time::Instant::now());
+            let _ = authorization
+                .approval_boundary
+                .set(runtime.approval_boundary(fence));
+        }
         let outcome = GuardianReviewOutcome::from(outcome);
         let disposition = if matches!(outcome, GuardianReviewOutcome::Error(_))
             && !should_retry_guardian_review(&outcome)

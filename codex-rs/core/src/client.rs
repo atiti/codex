@@ -34,7 +34,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+mod guardian_bridge;
 mod response_delivery;
+use guardian_bridge::BoundGuardianBridgeReview;
+use guardian_bridge::GUARDIAN_BRIDGE_REVIEW_PATH;
+use guardian_bridge::GUARDIAN_BRIDGE_VERIFY_PATH;
+pub(crate) use guardian_bridge::GuardianBridgeEndpoint;
+pub(crate) use guardian_bridge::GuardianBridgeReviewBinding;
+pub(crate) use guardian_bridge::GuardianBridgeReviewUnavailable;
+use guardian_bridge::direct_bridge_transport;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 #[path = "client_tool_namespaces.rs"]
@@ -49,7 +57,12 @@ use crate::tools::ExecutedToolCalls;
 use async_channel::Sender;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
+use codex_api::AuthError;
+use codex_api::AuthHeaderTelemetry;
+use codex_api::AuthHeadersFuture;
 use codex_api::AuthProvider;
+use codex_api::AuthProviderFuture;
+use codex_api::AuthRefreshFuture;
 use codex_api::Compression;
 use codex_api::MemoriesClient as ApiMemoriesClient;
 use codex_api::MemorySummarizeInput as ApiMemorySummarizeInput;
@@ -80,6 +93,7 @@ use codex_api::build_session_headers;
 use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::HttpTransport;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::RefreshTokenError;
@@ -368,6 +382,8 @@ pub(crate) struct QuoteGuardianReplies;
 /// call site.
 #[derive(Debug, Clone)]
 pub struct ModelClient {
+    required_auth_owner: Option<AuthOwner>,
+    guardian_bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
@@ -385,6 +401,66 @@ pub struct ModelClient {
     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
     pub(crate) prediction_source: Option<Arc<PredictionSource>>,
+}
+
+/// Startup binding for internal reviewer threads whose history belongs to one account.
+pub(crate) struct RequiredModelAuthOwner(pub(crate) AuthOwner);
+
+/// Recheck the bound account whenever a request attempt applies its resolved credentials.
+struct OwnerBoundRequestAuth {
+    owner: AuthOwner,
+    inner: SharedAuthProvider,
+}
+
+impl OwnerBoundRequestAuth {
+    fn ensure_current(&self) -> std::result::Result<(), AuthError> {
+        if self.owner.is_current() {
+            Ok(())
+        } else {
+            Err(AuthError::Build("model request account changed".to_owned()))
+        }
+    }
+}
+
+impl AuthProvider for OwnerBoundRequestAuth {
+    fn add_auth_headers(&self, headers: &mut ApiHeaderMap) -> std::result::Result<(), AuthError> {
+        self.ensure_current()?;
+        self.inner.add_auth_headers(headers)?;
+        self.ensure_current()
+    }
+
+    fn auth_header_telemetry(&self) -> std::result::Result<AuthHeaderTelemetry, AuthError> {
+        self.inner.auth_header_telemetry()
+    }
+
+    fn apply_auth_headers(&self, headers: ApiHeaderMap) -> AuthHeadersFuture<'_> {
+        Box::pin(async move {
+            self.ensure_current()?;
+            let headers = self.inner.apply_auth_headers(headers).await?;
+            self.ensure_current()?;
+            Ok(headers)
+        })
+    }
+
+    fn apply_auth(&self, request: codex_client::Request) -> AuthProviderFuture<'_> {
+        Box::pin(async move {
+            self.ensure_current()?;
+            let request = self.inner.apply_auth(request).await?;
+            self.ensure_current()?;
+            Ok(request)
+        })
+    }
+
+    fn refresh_after_unauthorized(&self, rejected_headers: ApiHeaderMap) -> AuthRefreshFuture<'_> {
+        Box::pin(async move {
+            self.owner.is_current()
+                && self
+                    .inner
+                    .refresh_after_unauthorized(rejected_headers)
+                    .await
+                && self.owner.is_current()
+        })
+    }
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -960,6 +1036,8 @@ impl ModelClient {
             && !crate::guardian::is_basic_session_source(&session_source)
             && !memory_consolidation;
         Self {
+            required_auth_owner: None,
+            guardian_bridge_review: None,
             quote_guardian_replies: false,
             state: Arc::new(ModelClientState {
                 thread_id,
@@ -1041,6 +1119,17 @@ impl ModelClient {
         self.session_id_override = session_id_override;
         self.event_sender = Some(event_sender);
         self.codex_responses_headers = thread_extension_data.get::<CodexResponsesHeaders>();
+        self.required_auth_owner = thread_extension_data
+            .remove::<RequiredModelAuthOwner>()
+            .map(|owner| owner.0.clone());
+        self.guardian_bridge_review = thread_extension_data
+            .remove::<GuardianBridgeReviewBinding>()
+            .map(|binding| {
+                Arc::new(BoundGuardianBridgeReview {
+                    binding,
+                    unavailable: AtomicBool::new(false),
+                })
+            });
         self.usage_attribution_policy = thread_extension_data
             .get::<UsageAttributionPolicy>()
             .map(|policy| *policy)
@@ -1051,6 +1140,77 @@ impl ModelClient {
         // by a later change to that parent's active model.
         self.prediction_source = thread_extension_data.remove();
         self
+    }
+
+    pub(crate) fn has_bridge_review_binding(&self) -> bool {
+        self.guardian_bridge_review.is_some()
+    }
+
+    pub(crate) fn bridge_review_unavailable(&self) -> bool {
+        self.guardian_bridge_review
+            .as_ref()
+            .is_some_and(|review| review.unavailable.load(Ordering::Acquire))
+    }
+
+    /// Revalidate the issuing account before the caller accepts an automatic verdict.
+    pub(crate) async fn verify_bridge_review_binding(
+        &self,
+        deadline: codex_guardian_reviewer::ReviewDeadline,
+        cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<(), codex_guardian_reviewer::GuardianReviewSessionOutcome> {
+        use codex_guardian_reviewer::GuardianReviewSessionOutcome;
+
+        let Some(review) = self.guardian_bridge_review.as_ref() else {
+            return Ok(());
+        };
+        codex_guardian_reviewer::run_before_review_deadline(deadline, cancellation, async {
+            if self.bridge_review_unavailable() {
+                return Err(GuardianReviewSessionOutcome::Aborted);
+            }
+            let setup = self
+                .current_client_setup(ClientRouting::Workspace)
+                .await
+                .map_err(|_| GuardianReviewSessionOutcome::Aborted)?;
+            if GuardianBridgeEndpoint::from_provider(self.state.provider.info()).as_ref()
+                != Some(&review.binding.endpoint)
+                || !review
+                    .binding
+                    .endpoint
+                    .matches_resolved_provider(&setup.api_provider)
+            {
+                return Err(GuardianReviewSessionOutcome::Aborted);
+            }
+            let mut request = setup
+                .api_provider
+                .build_request(http::Method::POST, GUARDIAN_BRIDGE_VERIFY_PATH);
+            request.response_body_limit_bytes = Some(1024);
+            review.binding.insert_headers(&mut request.headers);
+            request.headers.insert(
+                X_OPENAI_SUBAGENT_HEADER,
+                HeaderValue::from_static("guardian"),
+            );
+            match direct_bridge_transport(&setup.http_client_factory)
+                .execute(request)
+                .await
+            {
+                Ok(response) if response.status == StatusCode::NO_CONTENT => Ok(()),
+                Err(TransportError::Http {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => Err(GuardianReviewSessionOutcome::ReviewerUnavailable {
+                    reason: "the configured Claude bridge does not support receipt verification",
+                }),
+                Err(TransportError::Http {
+                    status: StatusCode::BAD_REQUEST,
+                    body: Some(body),
+                    ..
+                }) if guardian_bridge::has_binding_unavailable_code(&body) => {
+                    Err(GuardianReviewSessionOutcome::StaleAuthorization)
+                }
+                _ => Err(GuardianReviewSessionOutcome::Aborted),
+            }
+        })
+        .await?
     }
 
     pub(crate) fn validate_required_cyber_access_program(
@@ -1151,6 +1311,8 @@ impl ModelClient {
             collect_auth_env_telemetry(provider.info(), codex_api_key_env_enabled);
         let include_attestation = provider.supports_attestation();
         let client = Self {
+            required_auth_owner: self.required_auth_owner.clone(),
+            guardian_bridge_review: self.guardian_bridge_review.clone(),
             quote_guardian_replies: self.quote_guardian_replies,
             usage_attribution_policy: self.usage_attribution_policy.clone(),
             prediction_source: self.prediction_source.clone(),
@@ -1824,6 +1986,7 @@ impl ModelClient {
     /// WebSocket use is controlled by provider capability and session-scoped fallback state.
     pub fn responses_websocket_enabled(&self) -> bool {
         if !self.state.provider.info().supports_websockets
+            || self.guardian_bridge_review.is_some()
             || self.state.disable_websockets.load(Ordering::Relaxed)
         {
             return false;
@@ -1837,8 +2000,29 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self, routing: ClientRouting) -> Result<CurrentClientSetup> {
-        self.provider_client_setup(routing, &self.state.provider)
-            .await
+        self.check_required_auth_owner(self.required_auth_owner.as_ref())?;
+        let mut setup = self
+            .provider_client_setup(routing, &self.state.provider)
+            .await?;
+        self.check_required_auth_owner(setup.auth_owner.as_ref())?;
+        if let Some(owner) = &self.required_auth_owner {
+            setup.api_auth = Arc::new(OwnerBoundRequestAuth {
+                owner: owner.clone(),
+                inner: setup.api_auth,
+            });
+        }
+        Ok(setup)
+    }
+
+    fn check_required_auth_owner(&self, actual: Option<&AuthOwner>) -> Result<()> {
+        if self
+            .required_auth_owner
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != actual || !expected.is_current())
+        {
+            return Err(CodexErr::TurnAborted);
+        }
+        Ok(())
     }
 
     async fn provider_client_setup(
@@ -2653,6 +2837,16 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        // Bridge parent identity travels exclusively in the private HTTP headers.
+        let bridge_metadata = self.client.guardian_bridge_review.as_ref().map(|_| {
+            let mut metadata = responses_metadata.clone();
+            metadata.parent_thread_id = None;
+            metadata.forked_from_thread_id = None;
+            metadata.parent_response_id = None;
+            metadata.parent_routing_affinity = None;
+            metadata
+        });
+        let responses_metadata = bridge_metadata.as_ref().unwrap_or(responses_metadata);
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -2664,6 +2858,25 @@ impl ResponsesHttpExecutor<'_> {
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            let bridge_endpoint = GuardianBridgeEndpoint::from_provider(
+                self.client.state.provider.info(),
+            )
+            .filter(|endpoint| endpoint.matches_resolved_provider(&client_setup.api_provider));
+            let bridge_review = self.client.guardian_bridge_review.as_ref();
+            if let Some(review) = bridge_review
+                && (bridge_endpoint.as_ref() != Some(&review.binding.endpoint)
+                    || self.client.bridge_review_unavailable())
+            {
+                review.unavailable.store(true, Ordering::Release);
+                return Err(CodexErr::InvalidRequest(
+                    GuardianBridgeReviewUnavailable.to_string(),
+                ));
+            }
+            let responses_path = if bridge_review.is_some() {
+                GUARDIAN_BRIDGE_REVIEW_PATH
+            } else {
+                RESPONSES_PATH
+            };
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
@@ -2689,8 +2902,12 @@ impl ResponsesHttpExecutor<'_> {
                 include_internal && self.client.captures_result_bodies(),
                 &responses_headers,
             );
-            tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
+            tracing::Span::current().record("api.path", responses_path);
+            let transport = if bridge_endpoint.is_some() {
+                direct_bridge_transport(&client_setup.http_client_factory)
+            } else {
+                client_setup.http_transport(responses_path)?
+            };
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2702,8 +2919,9 @@ impl ResponsesHttpExecutor<'_> {
             let (request_telemetry, sse_telemetry) = ModelClientSession::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
-                RequestRouteTelemetry::for_endpoint("/responses"),
+                RequestRouteTelemetry::for_endpoint(responses_path),
                 self.client.state.auth_env_telemetry.clone(),
+                bridge_review.cloned(),
             );
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
             let mut options = self
@@ -2735,6 +2953,19 @@ impl ResponsesHttpExecutor<'_> {
             );
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
+                if bridge_review.is_none()
+                    && GuardianBridgeEndpoint::is_expected(
+                        prompt.model_provider_id.as_deref().unwrap_or_default(),
+                        self.client.state.provider.info(),
+                    )
+                {
+                    return Err(CodexErr::InvalidRequest(
+                        GuardianBridgeReviewUnavailable.to_string(),
+                    ));
+                }
+            }
+            if bridge_review.is_some() {
+                request.prompt_cache_key = None;
             }
             if let Some(header_value) = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
@@ -2773,6 +3004,9 @@ impl ResponsesHttpExecutor<'_> {
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
             options.extra_headers.extend(responses_headers);
+            if let Some(review) = bridge_review {
+                review.binding.insert_headers(&mut options.extra_headers);
+            }
             if include_installation_id {
                 add_responses_installation_id(
                     &mut options.extra_headers,
@@ -2824,12 +3058,15 @@ impl ResponsesHttpExecutor<'_> {
                 with_default_stream_exclusions(client_setup.api_provider),
                 client_setup.api_auth,
             )
+            .with_path(responses_path)
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
             options.tool_results = self.client.sampling_result_bodies(
                 responses_metadata,
                 result_body_destination.as_ref(),
                 &request.input,
             );
+            self.client
+                .check_required_auth_owner(client_setup.auth_owner.as_ref())?;
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
                     inference_trace_attempt.record_started(
@@ -2846,6 +3083,7 @@ impl ResponsesHttpExecutor<'_> {
                 Ok(stream) => {
                     return Ok(OpenedModelResponse {
                         stream,
+                        guardian_bridge_endpoint: bridge_endpoint,
                         wait_for_output: false,
                         telemetry: request_session_telemetry,
                         trace: inference_trace_attempt,
@@ -2884,6 +3122,11 @@ impl ResponsesHttpExecutor<'_> {
                     continue;
                 }
                 Err(err) => {
+                    if let Some(review) = bridge_review
+                        && guardian_bridge::is_binding_unavailable(&err)
+                    {
+                        review.unavailable.store(true, Ordering::Release);
+                    }
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
                     let err = crate::quota_recovery::tag_error(
@@ -3283,6 +3526,8 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            self.client
+                .check_required_auth_owner(self.websocket_session.auth_owner.as_ref())?;
             let stream_result = websocket_connection
                 .stream_request_with_observer(
                     ws_request,
@@ -3340,6 +3585,7 @@ impl ModelClientSession {
             let (last_response_tx, last_response_rx) = oneshot::channel();
             let stream = OpenedModelResponse {
                 stream: stream_result,
+                guardian_bridge_endpoint: None,
                 wait_for_output: false,
                 telemetry: request_session_telemetry,
                 trace: inference_trace_attempt,
@@ -3359,13 +3605,16 @@ impl ModelClientSession {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
+        bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     ) -> (Arc<dyn RequestTelemetry>, Arc<dyn SseTelemetry>) {
-        let telemetry = Arc::new(ApiTelemetry::new(
+        let mut telemetry = ApiTelemetry::new(
             session_telemetry.clone(),
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
-        ));
+        );
+        telemetry.bridge_review = bridge_review;
+        let telemetry = Arc::new(telemetry);
         let request_telemetry: Arc<dyn RequestTelemetry> = telemetry.clone();
         let sse_telemetry: Arc<dyn SseTelemetry> = telemetry;
         (request_telemetry, sse_telemetry)
@@ -3694,6 +3943,7 @@ const STREAM_DROPPED_REASON: &str = "response stream dropped before provider ter
 /// a synchronous post-hook must finish before Core can use the response.
 pub(crate) struct OpenedModelResponse {
     stream: codex_api::ResponseStream,
+    guardian_bridge_endpoint: Option<GuardianBridgeEndpoint>,
     /// Defer provisional events until this attempt has output to publish.
     pub(crate) wait_for_output: bool,
     telemetry: SessionTelemetry,
@@ -3749,6 +3999,7 @@ impl OpenedModelResponse {
         );
         stream.interrupt = interrupt;
         stream.routing_affinity = routing_affinity;
+        stream.guardian_bridge_endpoint = self.guardian_bridge_endpoint;
         Ok(stream)
     }
 }
@@ -3946,6 +4197,7 @@ where
     SamplingStream {
         upstream_request_id: request_id,
         routing_affinity: None,
+        guardian_bridge_endpoint: None,
         rx_event,
         interrupt: None,
         consumer_dropped: consumer_dropped_for_stream,
@@ -4230,6 +4482,7 @@ fn api_error_http_status(error: &ApiError) -> Option<u16> {
 }
 
 struct ApiTelemetry {
+    bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     session_telemetry: SessionTelemetry,
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
@@ -4244,6 +4497,7 @@ impl ApiTelemetry {
         auth_env_telemetry: AuthEnvTelemetry,
     ) -> Self {
         Self {
+            bridge_review: None,
             session_telemetry,
             auth_context,
             request_route_telemetry,
@@ -4320,6 +4574,12 @@ impl SseTelemetry for ApiTelemetry {
         >,
         duration: Duration,
     ) {
+        if let Some(review) = &self.bridge_review
+            && let Ok(Some(Ok(event))) = result
+            && guardian_bridge::sse_binding_unavailable(&event.data)
+        {
+            review.unavailable.store(true, Ordering::Release);
+        }
         self.session_telemetry.log_sse_event(result, duration);
     }
 }

@@ -33,8 +33,7 @@ use super::coverage::background_scoring_allowed;
 use super::coverage::scores_tool;
 use super::extension::GuardianV2Extension;
 use super::metrics::record_classification;
-use super::parent_compaction::ParentCompactionError;
-use super::parent_compaction::select_parent_compaction;
+use super::parent_compaction::requires_synchronous_review;
 use super::sampler::LunaSampler;
 use codex_protocol::openai_models::GuardianUnscoredAction as UnscoredAction;
 
@@ -51,7 +50,11 @@ impl GuardianV2Extension {
             tool_call_index = tracing::field::Empty,
         )
     )]
-    pub(super) async fn score_tool(&self, input: ToolStartInput<'_>) {
+    pub(super) async fn score_tool(
+        &self,
+        input: ToolStartInput<'_>,
+        binding: Option<&codex_extension_api::GuardianProviderBinding>,
+    ) {
         // Polling a code cell does not introduce another action or age its score.
         if input.tool_name.is_default_namespace() && input.tool_name.name == "wait" {
             return;
@@ -69,7 +72,7 @@ impl GuardianV2Extension {
             return;
         };
         let score_progress = Arc::clone(&conversation.progress);
-        if !conversation.accepts_binding(input.guardian_provider_binding) {
+        if !conversation.accepts_binding(binding) {
             // A classifier bound to a different provider/account cannot authorize this action.
             // Invalidate its current evidence and leave the decision to synchronous Guardian.
             let index = score_progress.observe(&input);
@@ -271,10 +274,15 @@ impl GuardianV2Extension {
             .turn_store
             .get::<CyberAccessProgram>()
             .map(|program| *program);
-        let parent_response_id = input
-            .turn_store
-            .get::<codex_api::ResponseId>()
-            .map(|id| id.0.clone());
+        // An explicitly selected reviewer does not own the actor's response ID.
+        let parent_response_id = if has_explicit_guardian_provider {
+            None
+        } else {
+            input
+                .turn_store
+                .get::<codex_api::ResponseId>()
+                .map(|id| id.0.clone())
+        };
         let thread_context = match early_thread_context {
             Some(context) => context,
             None => lookup_thread().await,
@@ -370,46 +378,19 @@ impl GuardianV2Extension {
             ),
             None => sampler.max_input_tokens(),
         };
-        let selected_compaction = match select_parent_compaction(
-            context_mode,
-            &guardian_config,
-            input.conversation_history.as_ref(),
-            &sampler,
-            parent_model
-                .as_ref()
-                .and_then(|model| model.comp_hash.as_deref()),
-        ) {
-            Ok(compaction) => compaction,
-            Err(error) => {
-                let (outcome, failure_reason) = match error {
-                    ParentCompactionError::RequiresSync => {
-                        score_progress.invalidate(tool_call_index);
-                        ("skipped", None)
-                    }
-                    ParentCompactionError::Serialization => {
-                        ("failure", Some("parent_compaction_serialization"))
-                    }
-                    ParentCompactionError::Oversized => {
-                        ("failure", Some("parent_compaction_oversized"))
-                    }
-                    ParentCompactionError::Unusable => {
-                        ("failure", Some("parent_compaction_unusable"))
-                    }
-                };
-                score_progress.fail_closed(sampled_at, tool_call_index);
-                record_classification(
-                    metrics.as_deref(),
-                    probe_comparison.as_ref(),
-                    context_mode,
-                    classification_started_at.elapsed(),
-                    outcome,
-                    /*classification_risk*/ None,
-                    failure_reason,
-                );
-                return;
-            }
-        };
-        let parent_compaction = selected_compaction.item;
+        if requires_synchronous_review(input.conversation_history.as_ref()) {
+            score_progress.fail_closed(sampled_at, tool_call_index);
+            record_classification(
+                metrics.as_deref(),
+                probe_comparison.as_ref(),
+                context_mode,
+                classification_started_at.elapsed(),
+                "failure",
+                /*classification_risk*/ None,
+                Some("parent_compaction_unattributed"),
+            );
+            return;
+        }
         let call_id = input.call_id.to_owned();
         let mcp_tool = input.mcp_tool.cloned();
         let action = GuardianAction {
@@ -541,7 +522,6 @@ impl GuardianV2Extension {
             thread,
             config,
             context_mode,
-            parent_compaction,
             max_input_tokens,
             call_id,
             mcp_tool,

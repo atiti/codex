@@ -270,6 +270,12 @@ impl LocalAgentRuntime {
         runtime
     }
 
+    /// Resolve the current local root to fence authorization while a reviewer waits.
+    pub(crate) async fn guardian_root_thread(&self) -> Option<Arc<crate::CodexThread>> {
+        let root = self.registry.agent_id_for_path(&AgentPath::root())?;
+        self.upgrade().ok()?.get_thread(root).await.ok()
+    }
+
     pub(crate) async fn wait_for_children(&self, parent: ThreadId) {
         let children = self
             .shutdown_state

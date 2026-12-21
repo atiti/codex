@@ -1,0 +1,197 @@
+//! Keep the issuing account selector confined to the marked local bridge.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use codex_api::ApiError;
+use codex_api::Provider as ApiProvider;
+use codex_api::TransportError;
+use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClientBuilder;
+use codex_http_client::HttpClientFactory;
+use codex_http_client::ReqwestTransport;
+use codex_http_client::RouteAwareClientPool;
+use codex_model_provider_info::ModelProviderInfo;
+use codex_protocol::ThreadId;
+use http::HeaderMap;
+use http::HeaderValue;
+use http::StatusCode;
+use url::Host;
+use url::Url;
+
+const BRIDGE_MARKER: &str = "x-agentroute-guardian-bridge";
+const PARENT_RESPONSE_HEADER: &str = "x-agentroute-guardian-parent-response";
+const PARENT_THREAD_HEADER: &str = "x-agentroute-guardian-parent-thread";
+pub(super) const GUARDIAN_BRIDGE_REVIEW_PATH: &str = "/guardian/review";
+pub(super) const GUARDIAN_BRIDGE_VERIFY_PATH: &str = "/guardian/review/verify";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GuardianBridgeEndpoint(Url);
+
+impl GuardianBridgeEndpoint {
+    pub(crate) fn same_configured_route(
+        actor: &ModelProviderInfo,
+        reviewer: &ModelProviderInfo,
+    ) -> bool {
+        let canonical = |provider: &ModelProviderInfo| {
+            let url = provider.base_url.as_deref()?.trim_end_matches('/');
+            Url::parse(url).ok()
+        };
+        match (canonical(actor), canonical(reviewer)) {
+            (Some(actor), Some(reviewer)) => actor == reviewer,
+            _ => actor.base_url == reviewer.base_url,
+        }
+    }
+
+    pub(crate) fn is_expected(provider_id: &str, provider: &ModelProviderInfo) -> bool {
+        has_bridge_marker(provider)
+            || matches!(provider_id, "agentroute-claude" | "agentroute-claude-fable")
+    }
+
+    pub(crate) fn from_provider(provider: &ModelProviderInfo) -> Option<Self> {
+        if !has_bridge_marker(provider)
+            || provider
+                .http_headers
+                .as_ref()
+                .is_some_and(|headers| headers.len() != 1)
+            || provider.requires_openai_auth
+            || provider.supports_websockets
+            || provider.env_key.is_some()
+            || provider.experimental_bearer_token.is_some()
+            || provider.auth.is_some()
+            || provider.gateway_oauth.is_some()
+            || provider.aws.is_some()
+            || provider.is_gcp()
+            || provider
+                .env_http_headers
+                .as_ref()
+                .is_some_and(|headers| !headers.is_empty())
+            || provider
+                .query_params
+                .as_ref()
+                .is_some_and(|query| !query.is_empty())
+        {
+            return None;
+        }
+        let uri = provider.base_url.as_deref()?.trim_end_matches('/');
+        let endpoint = Url::parse(uri).ok()?;
+        let is_loopback = match endpoint.host()? {
+            Host::Ipv4(address) => address.is_loopback(),
+            Host::Ipv6(address) => address.is_loopback(),
+            Host::Domain(_) => false,
+        };
+        (is_loopback
+            && endpoint.scheme() == "http"
+            && endpoint.path() == "/v1"
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.query().is_none()
+            && endpoint.fragment().is_none())
+        .then_some(Self(endpoint))
+    }
+
+    pub(super) fn matches_resolved_provider(&self, provider: &ApiProvider) -> bool {
+        let mut endpoint = self.0.clone();
+        endpoint.set_path("/v1/responses");
+        Url::parse(&provider.url_for_path("/responses")).as_ref() == Ok(&endpoint)
+    }
+}
+
+fn has_bridge_marker(provider: &ModelProviderInfo) -> bool {
+    provider.http_headers.as_ref().is_some_and(|headers| {
+        headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case(BRIDGE_MARKER) && value.as_str() == "1")
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Guardian cannot verify the issuing response on the Claude bridge")]
+pub(crate) struct GuardianBridgeReviewUnavailable;
+
+/// One immutable issuing response bound to a concrete bridge destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GuardianBridgeReviewBinding {
+    pub(super) endpoint: GuardianBridgeEndpoint,
+    response: HeaderValue,
+    thread: HeaderValue,
+}
+
+impl GuardianBridgeReviewBinding {
+    pub(crate) fn new(
+        endpoint: GuardianBridgeEndpoint,
+        thread: ThreadId,
+        response: &str,
+    ) -> Result<Self, GuardianBridgeReviewUnavailable> {
+        if !response.strip_prefix("resp_").is_some_and(|suffix| {
+            suffix.len() == 24
+                && suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(GuardianBridgeReviewUnavailable);
+        }
+        let mut response =
+            HeaderValue::from_str(response).map_err(|_| GuardianBridgeReviewUnavailable)?;
+        response.set_sensitive(true);
+        let mut thread = HeaderValue::from_str(&thread.to_string())
+            .map_err(|_| GuardianBridgeReviewUnavailable)?;
+        thread.set_sensitive(true);
+        Ok(Self {
+            endpoint,
+            response,
+            thread,
+        })
+    }
+
+    pub(super) fn insert_headers(&self, headers: &mut HeaderMap) {
+        headers.insert(PARENT_RESPONSE_HEADER, self.response.clone());
+        headers.insert(PARENT_THREAD_HEADER, self.thread.clone());
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct BoundGuardianBridgeReview {
+    pub(super) binding: Arc<GuardianBridgeReviewBinding>,
+    pub(super) unavailable: AtomicBool,
+}
+
+/// The exact loopback bridge must be the HTTP peer, including when a proxy is configured.
+pub(super) fn direct_bridge_transport(factory: &HttpClientFactory) -> ReqwestTransport {
+    let builder = HttpClientBuilder::new()
+        .without_redirects()
+        .without_request_logging();
+    let pool = RouteAwareClientPool::with_builder(factory.clone(), ClientRouteClass::Api, builder)
+        .with_direct_proxy();
+    ReqwestTransport::from_http_client(pool.into_client())
+}
+
+pub(super) fn is_binding_unavailable(error: &ApiError) -> bool {
+    let ApiError::Transport(TransportError::Http { status, body, .. }) = error else {
+        return false;
+    };
+    *status == StatusCode::NOT_FOUND
+        || status.is_redirection()
+        || body.as_deref().is_some_and(has_binding_unavailable_code)
+}
+
+pub(super) fn has_binding_unavailable_code(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|value| value["error"]["code"].as_str() == Some("guardian_binding_unavailable"))
+}
+
+pub(super) fn sse_binding_unavailable(event: &str) -> bool {
+    if !event.contains("guardian_binding_unavailable") {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(event) else {
+        return false;
+    };
+    let error = match value["type"].as_str() {
+        Some("response.failed") => &value["response"]["error"],
+        Some("error") => &value["error"],
+        _ => return false,
+    };
+    error["code"].as_str() == Some("guardian_binding_unavailable")
+        || error["type"].as_str() == Some("guardian_binding_unavailable")
+}

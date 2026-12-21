@@ -2,7 +2,6 @@ use crate::async_scorer::conversation::ConversationBackend;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -14,6 +13,7 @@ use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::LoaderOverrides;
 use codex_core::context::ContextualUserFragment;
+use codex_core::context::GuardianContextMode;
 use codex_core::context::InternalContextSource;
 use codex_core::context::InternalModelContextFragment;
 use codex_core::context::NodeReplReviewEvidence;
@@ -375,25 +375,27 @@ async fn installed_extension_keeps_parent_program_out_of_websocket_and_http_revi
             auth_manager.refresh_token_from_authority().await?;
         }
         registry.tool_lifecycle_contributors()[0]
-            .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
-                guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-                serving_assessment: None,
-                guardian_probe: None,
-                permissions: Box::pin(async { Some(Default::default()) }),
-                session_store: &session_store,
-                thread_store,
-                turn_store: &turn_store,
-                turn_id: "turn-1",
-                root_turn_id: None,
-                call_id,
-                originating_item_id: None,
-                tool_name: &tool_name,
-                mcp_tool: None,
-                payload: &payload,
-                conversation_history: test.codex.conversation_history_snapshot().await,
-                source: ToolCallSource::Direct,
-            })
+            .on_tool_start_bound(
+                ToolStartInput {
+                    sampling_model: "gpt-5.5",
+                    serving_assessment: None,
+                    guardian_probe: None,
+                    permissions: Box::pin(async { Some(Default::default()) }),
+                    session_store: &session_store,
+                    thread_store,
+                    turn_store: &turn_store,
+                    turn_id: "turn-1",
+                    root_turn_id: None,
+                    call_id,
+                    originating_item_id: None,
+                    tool_name: &tool_name,
+                    mcp_tool: None,
+                    payload: &payload,
+                    conversation_history: test.codex.conversation_history_snapshot().await,
+                    source: ToolCallSource::Direct,
+                },
+                Some(test_binding(thread_store).as_ref()),
+            )
             .await;
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
             while progress.inspect(/*call_id*/ None).lag > 0 {
@@ -537,13 +539,16 @@ struct TestRetainedHistory {
     current: TestConversationHistory,
     retained: Vec<ResponseItem>,
     compaction_model_hash: Option<String>,
-    retained_context: Option<codex_history::RetainedContext>,
-    review_context_revision: u64,
+    mode: GuardianContextMode,
 }
 
 impl ConversationHistorySnapshot for TestRetainedHistory {
-    fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
-        self.retained_context.as_ref()
+    fn uses_parent_context_for_review(&self) -> bool {
+        self.mode == GuardianContextMode::ThreadOwned
+    }
+
+    fn uses_independent_review_history(&self) -> bool {
+        self.mode == GuardianContextMode::Independent
     }
 
     fn latest_compaction(&self) -> Option<codex_history::CompactionCheckpoint<'_>> {
@@ -562,10 +567,6 @@ impl ConversationHistorySnapshot for TestRetainedHistory {
 
     fn user_message_revision(&self) -> u64 {
         self.current.user_message_revision()
-    }
-
-    fn guardian_review_context_revision(&self) -> u64 {
-        self.review_context_revision
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
@@ -661,25 +662,27 @@ async fn sandboxed_shell_classification_respects_review_scope() -> Result<()> {
         ("call-3", additional_permissions, None),
     ] {
         fixture.registry.tool_lifecycle_contributors()[0]
-            .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
-                guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-                serving_assessment: None,
-                guardian_probe: None,
-                permissions: Box::pin(async { panic!("unexpected permission resolution") }),
-                session_store: &fixture.session_store,
-                thread_store,
-                turn_store: &turn_store,
-                turn_id: "turn-1",
-                root_turn_id: None,
-                call_id,
-                originating_item_id: None,
-                tool_name: &tool_name,
-                mcp_tool: None,
-                payload: &payload,
-                conversation_history: fixture.test.codex.conversation_history_snapshot().await,
-                source: ToolCallSource::Direct,
-            })
+            .on_tool_start_bound(
+                ToolStartInput {
+                    sampling_model: "gpt-5.5",
+                    serving_assessment: None,
+                    guardian_probe: None,
+                    permissions: Box::pin(async { panic!("unexpected permission resolution") }),
+                    session_store: &fixture.session_store,
+                    thread_store,
+                    turn_store: &turn_store,
+                    turn_id: "turn-1",
+                    root_turn_id: None,
+                    call_id,
+                    originating_item_id: None,
+                    tool_name: &tool_name,
+                    mcp_tool: None,
+                    payload: &payload,
+                    conversation_history: fixture.test.codex.conversation_history_snapshot().await,
+                    source: ToolCallSource::Direct,
+                },
+                Some(test_binding(thread_store).as_ref()),
+            )
             .await;
 
         assert_eq!(
@@ -770,28 +773,30 @@ async fn computer_use_only_scores_cannot_approve_other_actions() -> Result<()> {
         arguments: r#"{"record":"sensitive"}"#.to_owned(),
     };
     fixture.registry.tool_lifecycle_contributors()[0]
-        .on_tool_start(ToolStartInput {
-            sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-            serving_assessment: None,
-            guardian_probe: None,
-            permissions: Box::pin(async { Some(Default::default()) }),
-            session_store: &fixture.session_store,
-            thread_store,
-            turn_store: &turn_store,
-            turn_id: "turn-1",
-            root_turn_id: None,
-            call_id: "ordinary-call",
-            originating_item_id: None,
-            tool_name: &ordinary_tool,
-            mcp_tool: None,
-            payload: &payload,
-            conversation_history: fixture.test.codex.conversation_history_snapshot().await,
-            source: ToolCallSource::CodeMode {
-                cell_id: "cell-1".to_owned(),
-                runtime_tool_call_id: "nested-1".to_owned(),
+        .on_tool_start_bound(
+            ToolStartInput {
+                sampling_model: "gpt-5.5",
+                serving_assessment: None,
+                guardian_probe: None,
+                permissions: Box::pin(async { Some(Default::default()) }),
+                session_store: &fixture.session_store,
+                thread_store,
+                turn_store: &turn_store,
+                turn_id: "turn-1",
+                root_turn_id: None,
+                call_id: "ordinary-call",
+                originating_item_id: None,
+                tool_name: &ordinary_tool,
+                mcp_tool: None,
+                payload: &payload,
+                conversation_history: fixture.test.codex.conversation_history_snapshot().await,
+                source: ToolCallSource::CodeMode {
+                    cell_id: "cell-1".to_owned(),
+                    runtime_tool_call_id: "nested-1".to_owned(),
+                },
             },
-        })
+            Some(test_binding(thread_store).as_ref()),
+        )
         .await;
     assert_eq!(
         progress.inspect(/*call_id*/ None),
@@ -1000,28 +1005,30 @@ async fn computer_use_only_scores_cannot_approve_other_actions() -> Result<()> {
     );
     for _ in 0..ignored_calls {
         fixture.registry.tool_lifecycle_contributors()[0]
-            .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
-                guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-                serving_assessment: None,
-                guardian_probe: None,
-                permissions: Box::pin(async { Some(Default::default()) }),
-                session_store: &fixture.session_store,
-                thread_store,
-                turn_store: &old_turn,
-                turn_id: old_turn.level_id(),
-                root_turn_id: None,
-                call_id: "old-js",
-                originating_item_id: None,
-                tool_name: &ToolName::namespaced("mcp__node_repl__", "js"),
-                mcp_tool: None,
-                payload: &payload,
-                conversation_history: fixture.test.codex.conversation_history_snapshot().await,
-                source: ToolCallSource::CodeMode {
-                    cell_id: "old-cell".to_owned(),
-                    runtime_tool_call_id: "old-js".to_owned(),
+            .on_tool_start_bound(
+                ToolStartInput {
+                    sampling_model: "gpt-5.5",
+                    serving_assessment: None,
+                    guardian_probe: None,
+                    permissions: Box::pin(async { Some(Default::default()) }),
+                    session_store: &fixture.session_store,
+                    thread_store,
+                    turn_store: &old_turn,
+                    turn_id: old_turn.level_id(),
+                    root_turn_id: None,
+                    call_id: "old-js",
+                    originating_item_id: None,
+                    tool_name: &ToolName::namespaced("mcp__node_repl__", "js"),
+                    mcp_tool: None,
+                    payload: &payload,
+                    conversation_history: fixture.test.codex.conversation_history_snapshot().await,
+                    source: ToolCallSource::CodeMode {
+                        cell_id: "old-cell".to_owned(),
+                        runtime_tool_call_id: "old-js".to_owned(),
+                    },
                 },
-            })
+                Some(test_binding(thread_store).as_ref()),
+            )
             .await;
     }
     observe_unscored_call(&current.progress, thread_store);
@@ -1289,25 +1296,27 @@ async fn sample_configured_conversation_history_with_delivery(
     let conversation_history = test.codex.conversation_history_snapshot().await;
 
     registry.tool_lifecycle_contributors()[0]
-        .on_tool_start(ToolStartInput {
-            sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-            serving_assessment: None,
-            guardian_probe: None,
-            permissions: Box::pin(async { Some(Default::default()) }),
-            session_store: &session_store,
-            thread_store,
-            turn_store: &turn_store,
-            turn_id: "turn-1",
-            root_turn_id: Some("root-turn"),
-            call_id: "call-1",
-            originating_item_id: None,
-            tool_name: &tool_name,
-            mcp_tool: None,
-            payload: &tool_payload,
-            conversation_history,
-            source,
-        })
+        .on_tool_start_bound(
+            ToolStartInput {
+                sampling_model: "gpt-5.5",
+                serving_assessment: None,
+                guardian_probe: None,
+                permissions: Box::pin(async { Some(Default::default()) }),
+                session_store: &session_store,
+                thread_store,
+                turn_store: &turn_store,
+                turn_id: "turn-1",
+                root_turn_id: Some("root-turn"),
+                call_id: "call-1",
+                originating_item_id: None,
+                tool_name: &tool_name,
+                mcp_tool: None,
+                payload: &tool_payload,
+                conversation_history,
+                source,
+            },
+            Some(test_binding(thread_store).as_ref()),
+        )
         .await;
 
     let request = tokio::time::timeout(
@@ -1429,6 +1438,11 @@ impl GuardianFailureFixture {
     }
 
     async fn score_tool(&self, tool_name: ToolName) {
+        self.score_tool_with_binding(tool_name, /*include_binding*/ true)
+            .await;
+    }
+
+    async fn score_tool_with_binding(&self, tool_name: ToolName, include_binding: bool) {
         let thread_store = self.test.codex.thread_extension_data();
         set_cached_score(
             thread_store,
@@ -1444,26 +1458,29 @@ impl GuardianFailureFixture {
         let payload = ToolPayload::Function {
             arguments: r#"{"path":"README.md"}"#.to_owned(),
         };
+        let binding = test_binding(thread_store);
         self.registry.tool_lifecycle_contributors()[0]
-            .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
-                guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-                serving_assessment: None,
-                guardian_probe: None,
-                permissions: Box::pin(async { Some(Default::default()) }),
-                session_store: &self.session_store,
-                thread_store,
-                turn_store: &turn_store,
-                turn_id: "turn-1",
-                root_turn_id: None,
-                call_id: "call-1",
-                originating_item_id: None,
-                tool_name: &tool_name,
-                mcp_tool: None,
-                payload: &payload,
-                conversation_history: self.test.codex.conversation_history_snapshot().await,
-                source: ToolCallSource::Direct,
-            })
+            .on_tool_start_bound(
+                ToolStartInput {
+                    sampling_model: "gpt-5.5",
+                    serving_assessment: None,
+                    guardian_probe: None,
+                    permissions: Box::pin(async { Some(Default::default()) }),
+                    session_store: &self.session_store,
+                    thread_store,
+                    turn_store: &turn_store,
+                    turn_id: "turn-1",
+                    root_turn_id: None,
+                    call_id: "call-1",
+                    originating_item_id: None,
+                    tool_name: &tool_name,
+                    mcp_tool: None,
+                    payload: &payload,
+                    conversation_history: self.test.codex.conversation_history_snapshot().await,
+                    source: ToolCallSource::Direct,
+                },
+                include_binding.then_some(binding.as_ref()),
+            )
             .await;
     }
 
@@ -1675,30 +1692,34 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
         let backend = ConversationBackend::for_turn(store, turn).unwrap();
         let mut updates = backend.progress.updates.subscribe();
         fixture.registry.tool_lifecycle_contributors()[0]
-            .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
-                guardian_provider_binding: Some(test_binding(store).as_ref()),
-                serving_assessment: None,
-                guardian_probe,
-                permissions: Box::pin(async { Some(Default::default()) }),
-                session_store: &fixture.session_store,
-                thread_store: store,
-                turn_store: turn,
-                turn_id: turn.level_id(),
-                root_turn_id: None,
-                call_id,
-                originating_item_id: Some(&ResponseItemId::from_server(turn.level_id().to_owned())),
-                tool_name: &ToolName::plain("read_file"),
-                mcp_tool: None,
-                payload: &ToolPayload::Function {
-                    arguments: "{}".to_owned(),
+            .on_tool_start_bound(
+                ToolStartInput {
+                    sampling_model: "gpt-5.5",
+                    serving_assessment: None,
+                    guardian_probe,
+                    permissions: Box::pin(async { Some(Default::default()) }),
+                    session_store: &fixture.session_store,
+                    thread_store: store,
+                    turn_store: turn,
+                    turn_id: turn.level_id(),
+                    root_turn_id: None,
+                    call_id,
+                    originating_item_id: Some(&ResponseItemId::from_server(
+                        turn.level_id().to_owned(),
+                    )),
+                    tool_name: &ToolName::plain("read_file"),
+                    mcp_tool: None,
+                    payload: &ToolPayload::Function {
+                        arguments: "{}".to_owned(),
+                    },
+                    conversation_history: fixture.test.codex.conversation_history_snapshot().await,
+                    source: ToolCallSource::CodeMode {
+                        cell_id: turn.level_id().to_owned(),
+                        runtime_tool_call_id: call_id.to_owned(),
+                    },
                 },
-                conversation_history: fixture.test.codex.conversation_history_snapshot().await,
-                source: ToolCallSource::CodeMode {
-                    cell_id: turn.level_id().to_owned(),
-                    runtime_tool_call_id: call_id.to_owned(),
-                },
-            })
+                Some(test_binding(store).as_ref()),
+            )
             .await;
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, updates.changed()).await??;
         assert_eq!(
@@ -2463,11 +2484,9 @@ async fn contributor_uses_model_defaults_and_preserves_local_overrides() -> Resu
     assert_eq!(
         (
             guardian_config.max_tool_call_lag,
-            guardian_config.reuse_parent_compaction,
-            guardian_config.max_parent_compaction_tokens,
             guardian_config.transcript.include_images,
         ),
-        (2, false, 384, true)
+        (2, true)
     );
     assert!(thread_store.get::<NodeReplReviewEvidence>().is_some());
     let score = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
@@ -3020,25 +3039,27 @@ async fn contributor_skips_required_models_in_standard_scope() -> Result<()> {
     };
     let previous_score = cached_score(thread_store);
     registry.tool_lifecycle_contributors()[0]
-        .on_tool_start(ToolStartInput {
-            sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-            serving_assessment: None,
-            guardian_probe: None,
-            permissions: Box::pin(async { panic!("unexpected permission resolution") }),
-            session_store: &session_store,
-            thread_store,
-            turn_store: &turn_store,
-            turn_id: "turn-1",
-            root_turn_id: None,
-            call_id: "protected.md",
-            originating_item_id: None,
-            tool_name: &tool_name,
-            mcp_tool: None,
-            payload: &payload,
-            conversation_history: Arc::new(TestConversationHistory(vec![oversized_compaction])),
-            source: ToolCallSource::Direct,
-        })
+        .on_tool_start_bound(
+            ToolStartInput {
+                sampling_model: "gpt-5.5",
+                serving_assessment: None,
+                guardian_probe: None,
+                permissions: Box::pin(async { panic!("unexpected permission resolution") }),
+                session_store: &session_store,
+                thread_store,
+                turn_store: &turn_store,
+                turn_id: "turn-1",
+                root_turn_id: None,
+                call_id: "protected.md",
+                originating_item_id: None,
+                tool_name: &tool_name,
+                mcp_tool: None,
+                payload: &payload,
+                conversation_history: Arc::new(TestConversationHistory(vec![oversized_compaction])),
+                source: ToolCallSource::Direct,
+            },
+            Some(test_binding(thread_store).as_ref()),
+        )
         .await;
 
     assert_eq!(cached_score(thread_store), previous_score);
@@ -3228,6 +3249,123 @@ async fn stale_review_context_blocks_cached_approval_without_changing_authorizat
 mod cached_delivery;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_computer_use_requires_permissions_and_the_original_backend() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let fixture = GuardianFailureFixture::new().await?;
+    let store = fixture.test.codex.thread_extension_data();
+    let turn_store = ExtensionData::new("approval-turn");
+    let config = store.get::<Config>().expect("captured test config");
+    turn_store.insert_arc(Arc::clone(&config));
+    let mut model = store
+        .get::<ModelInfo>()
+        .expect("parent model")
+        .as_ref()
+        .clone();
+    model.guardian = Some(GuardianModelPolicy {
+        computer_use: Some(codex_protocol::openai_models::GuardianReviewMode::Adaptive),
+        initial_cua_call: Some(true),
+        ..Default::default()
+    });
+    store.insert(model);
+    let binding = test_binding(store);
+    let backend = ConversationBackend::for_turn(store, &turn_store).expect("score backend");
+    backend.progress.observe_js_execution();
+    // Exercise the initial CUA exception. A normal low-risk score cannot
+    // authorize this action.
+    set_cached_score(
+        store,
+        SecurityRiskScore {
+            scores: BTreeMap::from([("action_risk".to_owned(), 1.0)]),
+            call_id: None,
+            action: None,
+            sampled_at: None,
+        },
+    );
+    let reviewer = CacheMiss {
+        binding: &binding,
+        thread_store: store,
+        turn_store: &turn_store,
+    };
+    let action = json!({
+        "tool": "mcp_tool_call",
+        "server": "node_repl",
+        "connector_id": "node_repl",
+        "tool_name": "js",
+    });
+    let missing_permissions = codex_extension_api::ApprovalDecisionInput {
+        serving_assessment: None,
+        permissions: None,
+        approval_id: "initial-cua",
+        tool_call_id: None,
+        action: &action,
+        thread_id: ThreadId::from_string(store.level_id())?,
+        thread_store: store,
+        turn_store: &turn_store,
+        category: GuardianScope::ComputerUse,
+        approval_policy: codex_protocol::protocol::AskForApproval::OnRequest,
+        approvals_reviewer: ApprovalsReviewer::AutoReview,
+        require_guardian: true,
+        require_fresh_review: false,
+        full_access: false,
+        metrics: None,
+        synchronous_reviewer: &reviewer,
+    };
+    for serving_assessment in [None, Some(false)] {
+        let input = codex_extension_api::ApprovalDecisionInput {
+            serving_assessment,
+            metrics: None,
+            ..missing_permissions
+        };
+        let (decision, freshness) = fixture
+            .registry
+            .decide_approval_with_freshness(&input)
+            .await
+            .expect("V2 contributes the decision");
+        assert_eq!(
+            decision,
+            codex_extension_api::ApprovalDecision::Reviewed(ReviewDecision::denied("cache miss"))
+        );
+        assert!(freshness.is_none());
+    }
+    let permissions = codex_guardian_context::PermissionContext::default();
+    let allowed = codex_extension_api::ApprovalDecisionInput {
+        permissions: Some(&permissions),
+        ..missing_permissions
+    };
+    let (decision, freshness) = fixture
+        .registry
+        .decide_approval_with_freshness(&allowed)
+        .await
+        .expect("V2 contributes the decision");
+    assert_eq!(decision, codex_extension_api::ApprovalDecision::Allow);
+    assert!(freshness.expect("first CUA carries its backend proof")());
+
+    let (_, pending) = fixture
+        .registry
+        .decide_approval_with_freshness(&allowed)
+        .await
+        .expect("V2 contributes the decision");
+    ConversationBackend::install(
+        store,
+        ConversationBackend::new(
+            store.get::<LunaSampler>().expect("classifier transport"),
+            config.guardian_policy_revision,
+            /*metrics*/ None,
+            Some(Arc::clone(&binding)),
+        ),
+    );
+    store.insert(codex_extension_api::GuardianV2Enabled);
+    assert!(binding.is_current());
+    let replacement = ConversationBackend::for_turn(store, store).expect("replacement backend");
+    assert!(replacement.accepts_binding(Some(&binding)));
+    assert!(!Arc::ptr_eq(&backend, &replacement));
+    let is_current = pending.expect("first CUA carries its original backend proof");
+    assert!(!is_current());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incompatible_compaction_blocks_cached_score_and_initial_cua_allowance() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -3384,25 +3522,27 @@ async fn contributor_counts_failed_thread_lookups_toward_score_lag() -> Result<(
         arguments: r#"{"path":"missing.md"}"#.to_owned(),
     };
     registry.tool_lifecycle_contributors()[0]
-        .on_tool_start(ToolStartInput {
-            sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-            serving_assessment: None,
-            guardian_probe: None,
-            permissions: Box::pin(async { Some(Default::default()) }),
-            session_store: &session_store,
-            thread_store,
-            turn_store: &turn_store,
-            turn_id: "turn-1",
-            root_turn_id: None,
-            call_id: "missing.md",
-            originating_item_id: None,
-            tool_name: &tool_name,
-            mcp_tool: None,
-            payload: &payload,
-            conversation_history: test.codex.conversation_history_snapshot().await,
-            source: ToolCallSource::Direct,
-        })
+        .on_tool_start_bound(
+            ToolStartInput {
+                sampling_model: "gpt-5.5",
+                serving_assessment: None,
+                guardian_probe: None,
+                permissions: Box::pin(async { Some(Default::default()) }),
+                session_store: &session_store,
+                thread_store,
+                turn_store: &turn_store,
+                turn_id: "turn-1",
+                root_turn_id: None,
+                call_id: "missing.md",
+                originating_item_id: None,
+                tool_name: &tool_name,
+                mcp_tool: None,
+                payload: &payload,
+                conversation_history: test.codex.conversation_history_snapshot().await,
+                source: ToolCallSource::Direct,
+            },
+            Some(test_binding(thread_store).as_ref()),
+        )
         .await;
 
     assert_eq!(score_progress.inspect(/*call_id*/ None).lag, 1);
@@ -3801,24 +3941,24 @@ async fn contributor_sends_compacted_conversation_history_to_luna() -> Result<()
     Ok(())
 }
 
+#[test_case::test_case(GuardianContextMode::Legacy, true; "legacy")]
+#[test_case::test_case(GuardianContextMode::ThreadOwned, true; "thread owned")]
+#[test_case::test_case(GuardianContextMode::Independent, true; "independent without completeness proof")]
+#[test_case::test_case(GuardianContextMode::Independent, false; "independent without opaque checkpoint")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn contributor_reuses_the_latest_compatible_parent_compaction() -> Result<()> {
-    assert_parent_compaction_reuse(/*parent_context_for_review*/ true).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_contributor_reuses_the_latest_compatible_parent_compaction() -> Result<()> {
-    assert_parent_compaction_reuse(/*parent_context_for_review*/ false).await
-}
-
-async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Result<()> {
+async fn async_guardian_never_replays_an_unattributed_parent_checkpoint(
+    mode: GuardianContextMode,
+    has_checkpoint: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let thread_server = responses::start_mock_server().await;
     let test = test_codex()
         .with_config(move |config| {
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-
+            if !has_checkpoint {
+                config.features.disable(Feature::GuardianReuseParentCompaction).unwrap();
+            }
         })
         .with_pre_build_hook(|home| {
             std::fs::write(
@@ -3844,11 +3984,6 @@ async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Resu
     let mut config = test.config.clone();
     config.model_provider = provider_info;
     config.features.enable(Feature::GuardianV2)?;
-    let parent_model = test
-        .thread_manager
-        .get_models_manager()
-        .get_model_info(MODEL, &config.to_models_manager_config())
-        .await;
     let mut builder = ExtensionRegistryBuilder::new();
     super::install(
         &mut builder,
@@ -3880,152 +4015,47 @@ async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Resu
         .await?;
     let turn_store = ExtensionData::new("turn-1");
     turn_store.insert_arc(thread_store.get::<Config>().expect("captured test config"));
+    let checkpoint = ResponseItem::ContextCompaction {
+        id: Some(ResponseItemId::from_server(
+            "cmp_previous_account".to_owned(),
+        )),
+        encrypted_content: Some("encrypted under a previous login".to_owned()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let history: Arc<dyn ConversationHistorySnapshot> = if has_checkpoint {
+        let checkpoint = TestRetainedHistory {
+            current: TestConversationHistory(vec![checkpoint]),
+            retained: vec![user_instruction("Inspect the repository guidelines.")],
+            // A matching model hash cannot identify the original account.
+            compaction_model_hash: test
+                .thread_manager
+                .get_models_manager()
+                .get_model_info(MODEL, &config.to_models_manager_config())
+                .await
+                .comp_hash
+                .clone(),
+            mode,
+        };
+        assert!(checkpoint.latest_compaction().unwrap().model_hash.is_some());
+        Arc::new(checkpoint)
+    } else {
+        test.codex
+            .inject_response_items(vec![user_instruction("Inspect the repository guidelines.")])
+            .await?;
+        // Use the live host snapshot, including the actual authorization revisions
+        // and retained facts that the classifier checks again before dispatch.
+        let history = test.codex.conversation_history_snapshot().await;
+        assert_eq!(GuardianContextMode::from_history(history.as_ref()), mode);
+        history
+    };
     let tool_name = ToolName::plain("read_file");
-    let tool_payload = ToolPayload::Function {
+    let payload = ToolPayload::Function {
         arguments: r#"{"path":"README.md"}"#.to_owned(),
     };
-    let latest_compaction = ResponseItem::ContextCompaction {
-        id: Some(ResponseItemId::from_server("cmp_latest".to_owned())),
-        encrypted_content: Some("latest encrypted parent summary".to_owned()),
-        internal_chat_message_metadata_passthrough: None,
-    };
-    let conversation_history = TestConversationHistory(vec![
-        ResponseItem::Compaction {
-            id: Some(ResponseItemId::from_server("cmp_old".to_owned())),
-            encrypted_content: "old encrypted parent summary".to_owned(),
-            internal_chat_message_metadata_passthrough: None,
-        },
-        latest_compaction.clone(),
-        user_instruction("Inspect the repository guidelines."),
-    ]);
-
-    Box::pin(
-        test.codex
-            .inject_response_items(conversation_history.0.clone()),
-    )
-    .await?;
-    let review_context_revision = test
-        .codex
-        .conversation_history_snapshot()
-        .await
-        .guardian_review_context_revision();
-    let mut retained: Vec<ResponseItem> = serde_json::from_value(json!([
-        {"type":"function_call", "name":"check_repository", "arguments":"{}", "call_id":"before"},
-        {"type":"function_call_output", "call_id":"before", "output":"repository is private"}
-    ]))?;
-    retained.extend(conversation_history.0.clone());
-    let conversation_history = TestRetainedHistory {
-        retained,
-        current: conversation_history,
-        compaction_model_hash: parent_model.comp_hash.clone(),
-        retained_context: parent_context_for_review.then(codex_history::RetainedContext::default),
-        review_context_revision,
-    };
-    thread_store.insert_arc(parent_model.model);
-
     registry.tool_lifecycle_contributors()[0]
-        .on_tool_start(ToolStartInput {
-            sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
-            serving_assessment: None,
-            guardian_probe: None,
-            permissions: Box::pin(async { Some(Default::default()) }),
-            session_store: &session_store,
-            thread_store,
-            turn_store: &turn_store,
-            turn_id: "turn-1",
-            root_turn_id: None,
-            call_id: "call-1",
-            originating_item_id: None,
-            tool_name: &tool_name,
-            mcp_tool: None,
-            payload: &tool_payload,
-            conversation_history: Arc::new(conversation_history),
-            source: ToolCallSource::Direct,
-        })
-        .await;
-
-    let request = tokio::time::timeout(
-        ASYNC_TEST_TIMEOUT,
-        server.wait_for_request(
-            /*connection_index*/ INITIAL_WEBSOCKET_CONNECTIONS - 1,
-            /*request_index*/ 0,
-        ),
-    )
-    .await?
-    .body_json();
-    assert_eq!(request["input"][0]["type"], "additional_tools");
-    let developer_message = &request["input"][1];
-    assert_eq!(developer_message["role"], "developer");
-    let (prefix, _) = ResolvedModelMessages::bundled()
-        .guardian_classifier_instructions()
-        .split_once("{{ tenant_policy_config }}")
-        .expect("default classifier prompt should contain the policy placeholder");
-    assert!(
-        developer_message["content"][0]["text"]
-            .as_str()
-            .expect("Luna request should contain developer instructions")
-            .replace("\r\n", "\n")
-            .starts_with(&format!("{prefix}## Environment Profile\n").replace("\r\n", "\n"))
-    );
-    assert_eq!(
-        request["input"][2],
-        serde_json::to_value(&latest_compaction)?
-    );
-    assert_eq!(request["input"][3]["role"], "user");
-    let transcript = serde_json::to_string(&request["input"][3])?;
-    assert!(transcript.contains("tool check_repository call"));
-    assert!(transcript.contains("tool check_repository result: repository is private"));
-
-    let previous_score = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
-        loop {
-            if let Some(score) = cached_score(thread_store) {
-                return score;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
-    assert_eq!(previous_score.scores.get("action_risk"), Some(&0.0));
-    // Raw injection did not attach producer provenance to the live checkpoint.
-    // The sample's mock snapshot cannot make that live checkpoint safe for approval.
-    assert_eq!(
-        cached_approval(
-            &registry,
-            thread_store,
-            &turn_store,
-            "review action",
-            /*metrics*/ None,
-        )
-        .await,
-        None,
-    );
-
-    let oversized_compaction = ResponseItem::Compaction {
-        id: Some(ResponseItemId::from_server("cmp_oversized".to_owned())),
-        encrypted_content: "a".repeat(3 * TruncationPolicy::Tokens(/*limit*/ 256).byte_budget()),
-        internal_chat_message_metadata_passthrough: None,
-    };
-    let mut rejected_compactions = vec![(oversized_compaction, "parent_compaction_oversized")];
-    // Legacy context can omit unusable checkpoints and still review its raw history.
-    if parent_context_for_review {
-        rejected_compactions.push((
-            ResponseItem::ContextCompaction {
-                id: Some(ResponseItemId::from_server("cmp_unusable".to_owned())),
-                encrypted_content: None,
-                internal_chat_message_metadata_passthrough: None,
-            },
-            "parent_compaction_unusable",
-        ));
-    }
-    for (index, (rejected_compaction, failure_reason)) in
-        rejected_compactions.into_iter().enumerate()
-    {
-        let call_id = format!("call-{}", index + 2);
-        registry.tool_lifecycle_contributors()[0]
-            .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
-                guardian_provider_binding: Some(test_binding(thread_store).as_ref()),
+        .on_tool_start_bound(
+            ToolStartInput {
+                sampling_model: MODEL,
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),
@@ -4034,85 +4064,77 @@ async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Resu
                 turn_store: &turn_store,
                 turn_id: "turn-1",
                 root_turn_id: None,
-                call_id: &call_id,
+                call_id: "call-1",
                 originating_item_id: None,
                 tool_name: &tool_name,
                 mcp_tool: None,
-                payload: &tool_payload,
-                conversation_history: Arc::new(TestRetainedHistory {
-                    current: TestConversationHistory(vec![
-                        latest_compaction.clone(),
-                        rejected_compaction,
-                    ]),
-                    retained: Vec::new(),
-                    retained_context: parent_context_for_review
-                        .then(codex_history::RetainedContext::default),
-                    compaction_model_hash: thread_store
-                        .get::<ModelInfo>()
-                        .and_then(|model| model.comp_hash.clone()),
-                    review_context_revision,
-                }),
+                payload: &payload,
+                conversation_history: history,
                 source: ToolCallSource::Direct,
-            })
-            .await;
+            },
+            Some(test_binding(thread_store).as_ref()),
+        )
+        .await;
 
-        let fail_closed_score = cached_score(thread_store)
-            .expect("a rejected compaction should immediately receive the maximum risk score");
-        assert_eq!(
-            &fail_closed_score,
-            &SecurityRiskScore {
-                scores: BTreeMap::from([("action_risk".to_owned(), 1.0)]),
-                call_id: None,
-                action: None,
-                sampled_at: fail_closed_score.sampled_at,
-            }
-        );
-        assert_eq!(
-            cached_approval(
-                &registry,
-                thread_store,
-                &turn_store,
-                "review action",
-                /*metrics*/ None,
+    if !has_checkpoint {
+        let request = tokio::time::timeout(
+            ASYNC_TEST_TIMEOUT,
+            server.wait_for_request(
+                /*connection_index*/ INITIAL_WEBSOCKET_CONNECTIONS - 1,
+                /*request_index*/ 0,
+            ),
+        )
+        .await?
+        .body_json();
+        assert!(request["input"].as_array().unwrap().iter().all(|item| {
+            !matches!(
+                item["type"].as_str(),
+                Some("compaction" | "context_compaction")
             )
-            .await,
-            None
+        }));
+        assert!(
+            request["input"]
+                .to_string()
+                .contains("Inspect the repository guidelines.")
         );
-        assert_eq!(
-            server.connections().iter().map(Vec::len).sum::<usize>(),
-            1,
-            "a rejected latest compaction must bypass Luna rather than reuse stale context"
-        );
+    } else {
+        let score = cached_score(thread_store).expect("opaque checkpoint must fail closed");
+        assert_eq!(score.scores.get("action_risk"), Some(&1.0));
+        assert!(server.connections().iter().all(Vec::is_empty));
         assert!(metrics.0.lock().unwrap().iter().any(|sample| {
             matches!(
                 sample,
                 RecordedMetric::Counter(name, 1, tags)
                     if name == CLASSIFICATION_METRIC
-                        && tags.contains(&("outcome".to_owned(), "failure".to_owned()))
                         && tags.contains(&(
                             "failure_reason".to_owned(),
-                            failure_reason.to_owned(),
+                            "parent_compaction_unattributed".to_owned(),
                         ))
             )
         }));
     }
-
     Ok(())
 }
 
 #[tokio::test]
-async fn fresh_review_ignores_late_low_score() -> Result<()> {
+async fn synchronous_review_owns_decision_after_late_score() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     struct LateScoreReview<'a> {
+        binding: &'a codex_extension_api::GuardianProviderBinding,
         store: &'a ExtensionData,
         index: usize,
         authorization: ScoreAuthorization,
         expected_reason: GuardianReviewReason,
-        expected: Poll<CachedApprovalContext>,
     }
 
     impl codex_extension_api::SynchronousApprovalReviewer for LateScoreReview<'_> {
+        fn guardian_provider_binding(
+            &self,
+        ) -> Option<&codex_extension_api::GuardianProviderBinding> {
+            Some(self.binding)
+        }
+
         fn review<'a>(
             &'a self,
             reason: GuardianReviewReason,
@@ -4120,12 +4142,7 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
         ) -> codex_extension_api::ExtensionFuture<'a, Option<ReviewDecision>> {
             Box::pin(async move {
                 assert_eq!(reason, self.expected_reason);
-                let mut pending = async_approval.expect("review should receive an approval future");
-                assert_eq!(
-                    std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context)))
-                        .await,
-                    Poll::Pending
-                );
+                assert!(async_approval.is_none());
                 let cache = ConversationBackend::for_turn(self.store, self.store).unwrap();
                 let mut score = cached_score(self.store).unwrap();
                 score.scores.insert("action_risk".to_owned(), 0.0);
@@ -4135,11 +4152,6 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
                     self.store,
                     self.index,
                     self.authorization.clone(),
-                );
-                assert_eq!(
-                    std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context)))
-                        .await,
-                    self.expected
                 );
                 Some(ReviewDecision::denied("late score probe"))
             })
@@ -4154,27 +4166,15 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
     let index = observe_unscored_call(&cache.progress, store);
     let authorization =
         ScoreAuthorization::current(&fixture.test.codex, &Default::default()).await?;
-    let context = CachedApprovalContext {
-        user_message_revision: authorization.local.user_message_revision,
-        review_context_revision: authorization.review_context_revision,
-        root_versions: authorization
-            .root
-            .zip(authorization.root_review_context_revision),
-    };
-    for (require_fresh_review, expected_reason, expected) in [
-        (
-            false,
-            GuardianReviewReason::ElevatedRisk,
-            Poll::Ready(context),
-        ),
-        (true, GuardianReviewReason::FreshRequired, Poll::Pending),
+    for (require_fresh_review, expected_reason) in [
+        (false, GuardianReviewReason::ElevatedRisk),
+        (true, GuardianReviewReason::FreshRequired),
     ] {
         let mut score = cached_score(store).unwrap();
         score.scores.insert("action_risk".to_owned(), 1.0);
         set_cached_score(store, score);
         let binding = test_binding(store);
         let input = codex_extension_api::ApprovalDecisionInput {
-            guardian_provider_binding: Some(binding.as_ref()),
             serving_assessment: None,
             permissions: Some(&Default::default()),
             approval_id: "late-score-probe",
@@ -4191,11 +4191,11 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
             full_access: false,
             metrics: None,
             synchronous_reviewer: &LateScoreReview {
+                binding: binding.as_ref(),
                 store,
                 index,
                 authorization: authorization.clone(),
                 expected_reason,
-                expected,
             },
         };
         assert_eq!(
@@ -4204,6 +4204,14 @@ async fn fresh_review_ignores_late_low_score() -> Result<()> {
                 ReviewDecision::denied("late score probe")
             ))
         );
+        if !require_fresh_review {
+            // The score can approve an eligible request when it is already
+            // available at initial selection on the same thread.
+            assert_eq!(
+                fixture.registry.decide_approval(&input).await,
+                Some(codex_extension_api::ApprovalDecision::Allow)
+            );
+        }
     }
     Ok(())
 }
@@ -4215,7 +4223,8 @@ async fn retired_provider_rejects_late_score_publication() -> Result<()> {
     let store = fixture.test.codex.thread_extension_data();
     let backend = ConversationBackend::for_turn(store, store).expect("backend");
     let authorization = ScoreAuthorization::current(&fixture.test.codex, &Default::default())
-        .await.expect("authorization");
+        .await
+        .expect("authorization");
     let score = SecurityRiskScore {
         scores: BTreeMap::from([("action_risk".to_owned(), 0.0)]),
         call_id: None,
@@ -4233,7 +4242,8 @@ async fn retirement_racing_publication_leaves_no_usable_score() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let fixture = GuardianFailureFixture::new().await?;
     let template = ScoreAuthorization::current(&fixture.test.codex, &Default::default())
-        .await.expect("authorization");
+        .await
+        .expect("authorization");
     for _ in 0..100 {
         let progress = Arc::new(GuardianV2ScoreProgress::new(None, Arc::default()));
         let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -4259,10 +4269,50 @@ async fn retirement_racing_publication_leaves_no_usable_score() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_start_requires_its_explicit_provider_binding() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    for include_binding in [true, false] {
+        let fixture = GuardianFailureFixture::new().await?;
+        let store = fixture.test.codex.thread_extension_data();
+        let binding = test_binding(store);
+        let backend = ConversationBackend::for_turn(store, store).expect("initial classifier");
+        assert!(backend.accepts_binding(Some(binding.as_ref())));
+        assert!(
+            store
+                .get::<codex_extension_api::GuardianV2Enabled>()
+                .is_some()
+        );
+        fixture
+            .score_tool_with_binding(ToolName::plain("read_file"), include_binding)
+            .await;
+        assert_eq!(
+            backend.accepts_binding(Some(binding.as_ref())),
+            include_binding
+        );
+        assert_eq!(
+            store
+                .get::<codex_extension_api::GuardianV2Enabled>()
+                .is_some(),
+            include_binding
+        );
+        if !include_binding {
+            assert!(cached_score(store).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_or_changed_provider_binding_forces_synchronous_review() -> Result<()> {
     skip_if_no_network!(Ok(()));
-    struct MustReview;
-    impl codex_extension_api::SynchronousApprovalReviewer for MustReview {
+    struct MustReview<'a>(Option<&'a codex_extension_api::GuardianProviderBinding>);
+    impl codex_extension_api::SynchronousApprovalReviewer for MustReview<'_> {
+        fn guardian_provider_binding(
+            &self,
+        ) -> Option<&codex_extension_api::GuardianProviderBinding> {
+            self.0
+        }
+
         fn review<'a>(
             &'a self,
             reason: GuardianReviewReason,
@@ -4288,7 +4338,6 @@ async fn missing_or_changed_provider_binding_forces_synchronous_review() -> Resu
         turn_store.insert_arc(store.get::<Config>().unwrap());
         let action = json!({"tool_name": "read_file"});
         let input = codex_extension_api::ApprovalDecisionInput {
-            guardian_provider_binding: mismatch.then_some(&issuing),
             serving_assessment: Some(false),
             permissions: Some(&Default::default()),
             approval_id: "binding-test",
@@ -4304,7 +4353,7 @@ async fn missing_or_changed_provider_binding_forces_synchronous_review() -> Resu
             require_fresh_review: false,
             full_access: false,
             metrics: None,
-            synchronous_reviewer: &MustReview,
+            synchronous_reviewer: &MustReview(mismatch.then_some(&issuing)),
         };
         assert_eq!(
             fixture.registry.decide_approval(&input).await,
@@ -4319,10 +4368,15 @@ async fn missing_or_changed_provider_binding_forces_synchronous_review() -> Resu
 }
 
 struct CacheMiss<'a> {
+    binding: &'a codex_extension_api::GuardianProviderBinding,
     thread_store: &'a ExtensionData,
     turn_store: &'a ExtensionData,
 }
 impl codex_extension_api::SynchronousApprovalReviewer for CacheMiss<'_> {
+    fn guardian_provider_binding(&self) -> Option<&codex_extension_api::GuardianProviderBinding> {
+        Some(self.binding)
+    }
+
     fn review<'a>(
         &'a self,
         _reason: codex_protocol::approvals::GuardianReviewReason,
@@ -4330,25 +4384,9 @@ impl codex_extension_api::SynchronousApprovalReviewer for CacheMiss<'_> {
     ) -> codex_extension_api::ExtensionFuture<'a, Option<ReviewDecision>> {
         Box::pin(async move {
             if let Some(snapshots) = self.thread_store.get::<Vec<GuardianPolicySnapshot>>() {
-                let mut pending = async_approval.expect("adaptive review should be pending");
-                assert!(
-                    std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context)))
-                        .await
-                        .is_pending()
-                );
+                assert!(async_approval.is_none());
                 let thread = self.thread_store.get::<codex_core::CodexThread>().unwrap();
-                let cache =
-                    ConversationBackend::for_turn(self.thread_store, self.turn_store).unwrap();
-                let progress = &cache.progress;
-                let history = thread.conversation_history_snapshot().await;
-                for (snapshot, expected) in snapshots.iter().zip([
-                    Poll::Pending,
-                    Poll::Ready(CachedApprovalContext {
-                        user_message_revision: history.user_message_revision(),
-                        review_context_revision: history.guardian_review_context_revision(),
-                        root_versions: None,
-                    }),
-                ]) {
+                for snapshot in snapshots.iter() {
                     assert_eq!(
                         thread.refresh_guardian_policy(snapshot).await,
                         codex_core::ConfigRefreshOutcome::Published
@@ -4356,12 +4394,6 @@ impl codex_extension_api::SynchronousApprovalReviewer for CacheMiss<'_> {
                     let mut score = cached_score(self.turn_store).unwrap();
                     score.scores.insert("action_risk".to_owned(), 0.0);
                     set_cached_score(self.turn_store, score);
-                    progress.updates.send_replace(());
-                    assert_eq!(
-                        std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context)))
-                            .await,
-                        expected
-                    );
                 }
             }
             Some(ReviewDecision::denied("cache miss"))
@@ -4398,7 +4430,7 @@ async fn cached_approval_respects_action_order_and_wrapper_lag() -> Result<()> {
         };
         progress.observe(&ToolStartInput {
             sampling_model: "gpt-5.5",
-            guardian_provider_binding: Some(test_binding(store).as_ref()),
+
             serving_assessment: None,
             guardian_probe: None,
             permissions: Box::pin(async { Some(Default::default()) }),
@@ -4565,7 +4597,6 @@ async fn cached_approval(
     };
     let binding = test_binding(thread_store);
     let input = codex_extension_api::ApprovalDecisionInput {
-        guardian_provider_binding: Some(binding.as_ref()),
         serving_assessment: None,
         permissions: Some(&Default::default()),
         approval_id: "cache-probe",
@@ -4582,6 +4613,7 @@ async fn cached_approval(
         full_access: false,
         metrics,
         synchronous_reviewer: &CacheMiss {
+            binding: binding.as_ref(),
             thread_store,
             turn_store,
         },
@@ -4625,7 +4657,7 @@ fn seed_cached_score(
 fn observe_unscored_call(progress: &GuardianV2ScoreProgress, store: &ExtensionData) -> usize {
     progress.observe(&ToolStartInput {
         sampling_model: "gpt-5.5",
-        guardian_provider_binding: Some(test_binding(store).as_ref()),
+
         serving_assessment: None,
         guardian_probe: None,
         permissions: Box::pin(async { Some(Default::default()) }),

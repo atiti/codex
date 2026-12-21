@@ -2125,3 +2125,64 @@ async fn live_review_cannot_override_manual_route_selected_during_lookup() {
     assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
+
+#[tokio::test]
+async fn admitted_provider_change_retires_guardian_scores_even_after_switching_back() {
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(activation_models()).await;
+    let store = &session.services.thread_extension_data;
+    let provider = turn.model_provider();
+    let provider_id = turn.model_provider_id();
+    let mut config = turn.config.as_ref().clone();
+    config
+        .features
+        .enable(Feature::GuardianV2)
+        .expect("enable Guardian V2");
+    crate::GuardianAsyncRoute::install(&config, &provider, store);
+    let binding = store
+        .get::<codex_extension_api::GuardianProviderBinding>()
+        .expect("verified startup binding");
+    let owner = codex_model_provider::request_auth_owner(provider.as_ref());
+    let issued =
+        crate::GuardianAsyncRoute::issuing_binding(store, &provider_id, &provider, owner.as_ref())
+            .expect("unchanged actor should keep async scoring");
+    assert!(binding.is_compatible(&issued));
+    lookup.release();
+    let switch = |provider_id| {
+        session.apply_routed_turn_settings(
+            &turn.sub_id,
+            Default::default(),
+            Some(provider_id),
+            /*chatgpt_profile_home*/ None,
+        )
+    };
+    assert!(matches!(
+        switch("missing-provider".to_owned()).await,
+        TurnSettingsUpdateOutcome::Rejected { .. }
+    ));
+    assert!(
+        issued.is_current(),
+        "a rejected route cannot retire the startup classifier"
+    );
+    assert!(matches!(
+        switch("test-compatible".to_owned()).await,
+        TurnSettingsUpdateOutcome::Applied
+    ));
+    assert!(matches!(
+        switch(provider_id.clone()).await,
+        TurnSettingsUpdateOutcome::Applied
+    ));
+    assert!(
+        !issued.is_current(),
+        "switching back cannot revive the old classifier"
+    );
+    assert!(
+        crate::GuardianAsyncRoute::issuing_binding(store, &provider_id, &provider, owner.as_ref())
+            .is_none()
+    );
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}

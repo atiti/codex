@@ -1,3 +1,6 @@
+#[path = "client/guardian_bridge_tests.rs"]
+mod guardian_bridge_tests;
+
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 
@@ -916,6 +919,169 @@ async fn client_setup_rebuilds_chatgpt_refresh_but_rejects_account_switches() {
         }
         assert_eq!(provider.setup_calls.load(Ordering::SeqCst), expected_calls);
     }
+}
+
+#[test_case::test_case(false, false; "http keeps captured account")]
+#[test_case::test_case(false, true; "http rejects switched account")]
+#[test_case::test_case(true, false; "websocket keeps captured account")]
+#[test_case::test_case(true, true; "websocket rejects switched account")]
+#[tokio::test]
+async fn reviewer_transport_preserves_its_captured_account(
+    websocket: bool,
+    switch_account: bool,
+) -> anyhow::Result<()> {
+    use codex_extension_api::ExtensionFuture;
+    use codex_extension_api::ModelRequestContributor;
+    use codex_extension_api::ModelRequestInput;
+    use codex_extension_api::ModelResponseInterceptor;
+    use core_test_support::responses;
+    use tokio::sync::Barrier;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    #[derive(Debug)]
+    struct HoldDispatch {
+        checkpoint: usize,
+        calls: AtomicUsize,
+        gate: Barrier,
+    }
+
+    impl ModelRequestContributor for HoldDispatch {
+        fn budget_exhausted<'a>(&'a self, _thread_id: &'a str) -> ExtensionFuture<'a, bool> {
+            let hold = self.calls.fetch_add(1, Ordering::SeqCst) == self.checkpoint;
+            Box::pin(async move {
+                if hold {
+                    self.gate.wait().await;
+                    self.gate.wait().await;
+                }
+                false
+            })
+        }
+
+        fn request(&self, _: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
+            None
+        }
+    }
+
+    let events = vec![
+        responses::ev_response_created("guardian-review"),
+        responses::ev_completed("guardian-review"),
+    ];
+    let (http, socket, base_url) = if websocket {
+        let server = responses::start_websocket_server(vec![vec![events]]).await;
+        let base_url = format!("{}/v1", server.uri().replacen("ws://", "http://", 1));
+        (None, Some(server), base_url)
+    } else {
+        let server = responses::start_mock_server().await;
+        let base_url = format!("{}/v1", server.uri());
+        wiremock::Mock::given(wiremock::matchers::path("/v1/responses"))
+            .respond_with(responses::sse_response(responses::sse(events)))
+            .mount(&server)
+            .await;
+        (Some(server), None, base_url)
+    };
+    let home = TempDir::new()?;
+    let manager = AuthManager::from_auth_for_testing_with_home(
+        CodexAuth::from_api_key("reviewer-account-a"),
+        home.path().to_path_buf(),
+    );
+    let mut provider = ModelProviderInfo::create_openai_provider(Some(base_url));
+    provider.supports_websockets = websocket;
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(Arc::clone(&manager)));
+    let store = codex_extension_api::ExtensionData::new("reviewer-transport-test".to_owned());
+    store.insert(super::RequiredModelAuthOwner(manager.auth_owner()));
+    let (tx_event, _rx_event) = async_channel::unbounded();
+    client = client.with_session_context(
+        crate::PromptCacheKey::default(),
+        /*session_id_override*/ None,
+        tx_event,
+        &store,
+        crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+        /*required_cyber_access_programs*/ None,
+    );
+    let dispatch = Arc::new(HoldDispatch {
+        // WebSocket checks before connection and again before a prompt frame.
+        checkpoint: usize::from(websocket),
+        calls: AtomicUsize::new(0),
+        gate: Barrier::new(2),
+    });
+    client.request_contributors = vec![dispatch.clone()];
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("guardian-turn"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let mut session = client.new_session();
+    let prompt = Arc::new(Prompt::default());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let trace = InferenceTraceContext::disabled();
+    let generation = async {
+        let mut stream = session
+            .stream(
+                &prompt,
+                &model,
+                &telemetry,
+                /*effort*/ None,
+                codex_protocol::config_types::ReasoningSummary::None,
+                /*service_tier*/ None,
+                &metadata,
+                &trace,
+            )
+            .await?;
+        while let Some(event) = stream.next().await {
+            if matches!(event?, ResponseEvent::Completed { .. }) {
+                return Ok::<(), CodexErr>(());
+            }
+        }
+        panic!("review stream ended before completion");
+    };
+    tokio::pin!(generation);
+    tokio::select! {
+        result = &mut generation => panic!("review returned before the account check: {result:?}"),
+        gate = tokio::time::timeout(Duration::from_secs(5), dispatch.gate.wait()) => { gate?; }
+    }
+    if switch_account {
+        codex_login::login_with_api_key(
+            home.path(),
+            "reviewer-account-b",
+            codex_login::AuthCredentialsStoreMode::File,
+            codex_login::AuthKeyringBackendKind::default(),
+        )?;
+        manager.reload().await;
+    }
+    let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(generation, dispatch.gate.wait())
+    })
+    .await?;
+    if switch_account {
+        assert!(
+            matches!(&result, Err(error) if matches!(error.details(), CodexErrorDetails::TurnAborted)),
+            "{result:?}"
+        );
+    } else {
+        result?;
+    }
+    let request_count = if let Some(server) = socket {
+        let handshakes = server.handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert_eq!(
+            handshakes[0].header("authorization").as_deref(),
+            Some("Bearer reviewer-account-a")
+        );
+        let count = server.single_connection().len();
+        server.shutdown().await;
+        count
+    } else {
+        let requests = http.unwrap().received_requests().await.unwrap();
+        requests.len()
+    };
+    assert_eq!(request_count, usize::from(!switch_account));
+    Ok(())
 }
 
 fn test_responses_metadata_for_client(
@@ -3442,6 +3608,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     drop(tx_event);
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
+        guardian_bridge_endpoint: None,
         wait_for_output: false,
         stream: codex_api::ResponseStream {
             routing_affinity: None,

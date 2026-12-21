@@ -1102,6 +1102,7 @@ mod tests {
         SamplingStream {
             upstream_request_id: None,
             routing_affinity: None,
+            guardian_bridge_endpoint: None,
             rx_event,
             interrupt: None,
             consumer_dropped: CancellationToken::new(),

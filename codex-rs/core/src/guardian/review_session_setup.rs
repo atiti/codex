@@ -20,6 +20,34 @@ use codex_guardian_reviewer::ReviewerRequest;
 use codex_guardian_reviewer::ReviewerSelection;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 
+/// These sources can change accounts independently of the Codex auth manager.
+pub(in crate::guardian) fn uses_unverifiable_credentials(info: &ModelProviderInfo) -> bool {
+    info.gateway_oauth.is_some()
+        || info.has_command_auth()
+        || info.aws.is_some()
+        || info.is_amazon_bedrock()
+        || info.is_gcp()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Guardian cannot verify the account that produced the opaque parent checkpoint")]
+struct ParentCheckpointOwnerUnavailable;
+
+pub(in crate::guardian) const BRIDGE_BINDING_UNAVAILABLE_REASON: &str =
+    "the configured Claude bridge could not verify the reviewer account";
+
+pub(in crate::guardian) fn reviewer_unavailability_reason(
+    error: &anyhow::Error,
+) -> Option<&'static str> {
+    if error.is::<ParentCheckpointOwnerUnavailable>() {
+        Some("the account that produced the opaque parent checkpoint could not be verified")
+    } else if error.is::<crate::guardian::GuardianBridgeReviewUnavailable>() {
+        Some(BRIDGE_BINDING_UNAVAILABLE_REASON)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone)]
 pub struct PreparedGuardianContext {
     parent: Arc<Session>,
@@ -45,7 +73,29 @@ impl PreparedGuardianContext {
         uses_root_evidence: bool,
         reviewer: Option<&ReviewerIdentity>,
         routed_auth_manager: Option<Arc<codex_login::AuthManager>>,
+        reviewer_owner: Option<codex_login::AuthOwner>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            context.model_provider_owner_is_current(),
+            "issuing provider credential owner changed before reviewer preparation"
+        );
+        let parent_auth_manager = &parent.services.auth_manager;
+        let auth_manager = routed_auth_manager.unwrap_or_else(|| Arc::clone(parent_auth_manager));
+        let inference = crate::guardian::GuardianInferenceContext::for_config(
+            &context.turn().config,
+            &parent.services.thread_extension_data,
+        )?;
+        anyhow::ensure!(
+            reviewer_owner
+                .as_ref()
+                .is_none_or(codex_login::AuthOwner::is_current),
+            "reviewer credential owner changed before preparation"
+        );
+        let bridge_binding = context.bridge_review_binding(
+            parent.thread_id,
+            &config.model_provider_id,
+            &config.model_provider,
+        )?;
         let (reset_version, history_reset) = parent.history_reset().await;
         // Preparation may have raced with a history reset before capturing the reviewer context.
         if reset_version != history.reset_version {
@@ -60,19 +110,22 @@ impl PreparedGuardianContext {
             None
         };
         let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
-        if let Some(reviewer) = &reviewer {
+        // History records the producing provider, but never the credential generation.
+        // A current reviewer matching the issuing account does not establish who compacted it.
+        if parent_compaction.is_some() {
             anyhow::ensure!(
-                reviewer.is_current(context.turn()),
-                "reviewer provider or account changed during preparation"
+                context.model_provider_owner_is_current()
+                    && reviewer_owner
+                        .as_ref()
+                        .is_none_or(codex_login::AuthOwner::is_current),
+                "reviewer credential owner changed during preparation"
             );
-            // An alternate account cannot resume an opaque checkpoint from the actor.
-            anyhow::ensure!(
-                !reviewer.fallback
-                    || (context.encrypted_mcp_call.is_none()
-                        && !has_opaque_parent_checkpoint(history)),
-                "reviewer account fallback requires portable parent evidence"
-            );
+            return Err(ParentCheckpointOwnerUnavailable.into());
         }
+        anyhow::ensure!(
+            reviewer.is_none_or(|reviewer| reviewer.is_current(context.turn())),
+            "reviewer provider or account changed during preparation"
+        );
         let mut instructions = parent.inherited_instructions().await;
         context.capture_project_instructions(&parent).await;
         instructions.project_snapshot = context.project_instructions.clone();
@@ -88,19 +141,35 @@ impl PreparedGuardianContext {
         key.root_evidence = context.root_evidence.clone();
         key.root_review_version = root_review_version;
         key.parent_reset_version = history.reset_version;
-        let parent_auth_manager = &parent.services.auth_manager;
-        let auth_manager = routed_auth_manager.unwrap_or_else(|| Arc::clone(parent_auth_manager));
-        key.reviewer_owner = reviewer.map(|reviewer| reviewer.owner.clone()).or_else(|| {
-            (!Arc::ptr_eq(&auth_manager, parent_auth_manager)).then(|| auth_manager.auth_owner())
-        });
+        key.reviewer_owner = reviewer_owner;
+        key.bridge_binding = bridge_binding;
+        // A different provider or account needs portable evidence. Discarding an opaque
+        // checkpoint can also discard the only copy of a restriction or authorization.
+        let requires_account_bound_evidence = context.encrypted_mcp_call.is_some()
+            || reviewer.is_some_and(|reviewer| reviewer.fallback)
+                && has_opaque_parent_checkpoint(history);
+        anyhow::ensure!(
+            !requires_account_bound_evidence || key.shares_parent_provider_owner(&context),
+            "Guardian review needs portable parent evidence after a provider or account change"
+        );
+        if key.reviewer_owner.is_none() {
+            static NEXT_UNVERIFIED_REVIEW: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            key.unverified_owner_nonce =
+                Some(NEXT_UNVERIFIED_REVIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
+        anyhow::ensure!(
+            context.model_provider_owner_is_current()
+                && key
+                    .reviewer_owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.is_current()),
+            "reviewer credential owner changed during preparation"
+        );
         key.encrypted_namespace = context
             .encrypted_mcp_call
             .as_ref()
             .map(|call| (call.connector_id.clone(), Arc::clone(&call.declaration)));
-        let inference = crate::guardian::GuardianInferenceContext::for_config(
-            &context.turn().config,
-            &parent.services.thread_extension_data,
-        )?;
         Ok(Self {
             parent,
             context,
@@ -113,6 +182,22 @@ impl PreparedGuardianContext {
             reviewer_selection: ReviewerSelection::ReuseIfAvailable,
             history_reset,
         })
+    }
+}
+
+#[cfg(test)]
+mod account_owner_tests {
+    #[tokio::test]
+    async fn parent_manager_account_change_invalidates_cached_reviewer_owner() {
+        let manager = codex_login::test_support::auth_manager_from_optional_auth(Some(
+            codex_login::CodexAuth::from_api_key("first-account"),
+        ));
+        let original = manager.auth_owner();
+        assert_eq!(original, manager.auth_owner());
+        manager.logout().await.expect("logout should advance owner");
+        let changed = manager.auth_owner();
+        assert!(!original.is_current());
+        assert_ne!(original, changed);
     }
 }
 
@@ -211,6 +296,14 @@ impl PreparedGuardianContext {
             options
                 .thread_extension_init
                 .insert(crate::client::QuoteGuardianReplies);
+        }
+        if let Some(binding) = &self.key.bridge_binding {
+            options.thread_extension_init.insert(binding.clone());
+        }
+        if let Some(owner) = &self.key.reviewer_owner {
+            options
+                .thread_extension_init
+                .insert(crate::client::RequiredModelAuthOwner(owner.clone()));
         }
         if let Some(inference) = &self.inference {
             options
@@ -365,31 +458,68 @@ impl ReviewerRequest for PreparedReview {
         } else {
             None
         };
-        // All checkpoint capture and lock acquisition must precede validation. No await
-        // may follow a valid assessment before publication; new guidance during capture
-        // invalidates either verdict without overwriting the last committed review.
+        // Capture the checkpoint and acquire its lock before final validation so new
+        // guidance during capture can invalidate the verdict before publication.
         let has_assessment = matches!(
             &result.outcome,
             GuardianReviewSessionOutcome::Completed(Ok(Some(response))) if response.assessment().is_ok()
         );
         if has_assessment
-            && let Some(authorization) = &self.params.authorization
-            && let Some(invalidation) = authorization
+            && session.has_bridge_review_binding()
+            && self.params.authorization.is_none()
+        {
+            result.outcome = GuardianReviewSessionOutcome::ReviewerUnavailable {
+                reason: "the review has no authorization snapshot to validate",
+            };
+            result.disposition = SessionDisposition::Discard;
+            return result;
+        }
+        let fence = if has_assessment {
+            match crate::guardian::review::ReviewEvidenceFence::capture(
+                &self.params.parent_session,
+                self.params
+                    .authorization
+                    .as_ref()
+                    .is_some_and(|authorization| authorization.needs_root()),
+                session.has_bridge_review_binding(),
+            )
+            .await
+            {
+                Ok(fence) => Some(fence),
+                Err(outcome) => {
+                    result.outcome = outcome;
+                    result.disposition = SessionDisposition::Discard;
+                    return result;
+                }
+            }
+        } else {
+            None
+        };
+        let invalidation = if has_assessment && let Some(authorization) = &self.params.authorization
+        {
+            authorization
                 .invalidation(
                     &self.params.parent_session,
                     &self.params.parent_context,
                     self.params.external_cancel.as_ref(),
                 )
                 .await
+        } else {
+            None
+        };
+        if !session.review_accounts_are_current(&self.params.parent_context) {
+            result.outcome = GuardianReviewSessionOutcome::Aborted;
+            result.disposition = SessionDisposition::Discard;
+            return result;
+        }
+        let recovered_denial = invalidation.as_ref().is_some_and(|invalidation| {
+            matches!(invalidation.outcome, GuardianReviewSessionOutcome::TimedOut)
+                && result.outcome.is_recovered_denial()
+        });
+        if let Some(invalidation) = invalidation
+            && !recovered_denial
         {
             let outcome = invalidation.outcome;
-            if matches!(outcome, GuardianReviewSessionOutcome::TimedOut)
-                && result.outcome.is_recovered_denial()
-            {
-                // Keep the first denial and the interrupted turn's rollback or discard.
-                result.analytics.verdict_validated_at = Some(std::time::Instant::now());
-                return result;
-            }
             result.analytics.context_changed |= invalidation.context_changed;
             result.disposition =
                 if matches!(outcome, GuardianReviewSessionOutcome::StaleAuthorization)
@@ -402,21 +532,9 @@ impl ReviewerRequest for PreparedReview {
             result.outcome = outcome;
             return result;
         }
-        result.analytics.verdict_validated_at = has_assessment.then(std::time::Instant::now);
-        if let Some((items, history_version, mut state)) = checkpoint {
-            state.commit_snapshot(
-                items,
-                history_version,
-                session
-                    .session
-                    .services
-                    .thread_extension_data
-                    .get::<CheckpointRecovery>()
-                    .as_deref(),
-            );
-        }
-        if self.context.reviewer_selection == ReviewerSelection::FreshParentCheckpoint
-            || !recovery_requested
+        if !recovered_denial
+            && (self.context.reviewer_selection == ReviewerSelection::FreshParentCheckpoint
+                || !recovery_requested)
         {
             session
                 .record_failed_review(
@@ -431,6 +549,54 @@ impl ReviewerRequest for PreparedReview {
                     &result.outcome,
                 )
                 .await;
+        }
+        let cancellation = self.params.external_cancel.as_ref();
+        let verification = if let Some(fence) = &fence {
+            session
+                .verify_review_evidence(fence, self.params.deadline, cancellation)
+                .await
+        } else {
+            Ok(())
+        };
+        // No await follows these checks before the verdict and checkpoint are accepted.
+        if !session.review_accounts_are_current(&self.params.parent_context)
+            || self.context.history_reset.is_cancelled()
+            || cancellation.is_some_and(CancellationToken::is_cancelled)
+        {
+            result.outcome = GuardianReviewSessionOutcome::Aborted;
+            result.disposition = SessionDisposition::Discard;
+            return result;
+        }
+        if fence.as_ref().is_some_and(|fence| !fence.is_current()) {
+            result.outcome = GuardianReviewSessionOutcome::StaleAuthorization;
+            result.disposition = SessionDisposition::Discard;
+            result.analytics.context_changed = true;
+            return result;
+        }
+        if let Err(outcome) = verification {
+            result.outcome = outcome;
+            result.disposition = SessionDisposition::Discard;
+            return result;
+        }
+        result.analytics.verdict_validated_at = has_assessment.then(std::time::Instant::now);
+        if let Some(fence) = fence
+            && let Some(authorization) = &self.params.authorization
+        {
+            let _ = authorization
+                .approval_boundary
+                .set(session.approval_boundary(fence));
+        }
+        if !recovered_denial && let Some((items, history_version, mut state)) = checkpoint {
+            state.commit_snapshot(
+                items,
+                history_version,
+                session
+                    .session
+                    .services
+                    .thread_extension_data
+                    .get::<CheckpointRecovery>()
+                    .as_deref(),
+            );
         }
         result
     }
@@ -464,7 +630,10 @@ pub(crate) async fn run_guardian_review_session(
             }
         }
         Err(error) => (
-            GuardianReviewSessionOutcome::PromptBuildFailed(error),
+            match reviewer_unavailability_reason(&error) {
+                Some(reason) => GuardianReviewSessionOutcome::ReviewerUnavailable { reason },
+                None => GuardianReviewSessionOutcome::PromptBuildFailed(error),
+            },
             GuardianReviewAnalyticsResult::without_session(),
         ),
     };
@@ -485,6 +654,7 @@ pub(in crate::guardian) async fn prepare_review(
         /*uses_root_evidence*/ true,
         params.reviewer.as_ref(),
         params.routed_auth_manager.clone(),
+        params.reviewer_owner.clone(),
     )
     .await?;
     Ok(PreparedReview {
@@ -527,6 +697,7 @@ pub(super) fn prepare_prewarm(
             uses_root_evidence,
             /*reviewer*/ None,
             config.routed_auth_manager,
+            config.reviewer_owner,
         )
         .await
     })

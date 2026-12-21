@@ -7,18 +7,17 @@ use super::config::GuardianV2Config;
 use super::conversation::ConversationBackend;
 use super::metrics::TOOL_CALL_LAG_METRIC;
 use super::metrics::record_fast_decision;
-use super::parent_compaction::select_parent_compaction;
-use super::sampler::LunaSampler;
+use super::parent_compaction::requires_synchronous_review;
+use super::score::CachedScore;
 use codex_core::CodexThread;
 use codex_core::ThreadManager;
-use codex_core::context::GuardianContextMode;
 use codex_extension_api::ApprovalDecision;
+use codex_extension_api::ApprovalDecisionFreshness;
 use codex_extension_api::ApprovalDecisionInput;
 use codex_extension_api::ApprovalReviewContributor;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionMetrics;
-use codex_guardian_context::CachedApprovalContext;
 use codex_protocol::approvals::GuardianReviewReason;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::mcp::is_node_repl_backed_connector;
@@ -27,7 +26,10 @@ use codex_protocol::openai_models::GuardianReviewMode;
 use codex_protocol::openai_models::GuardianScope;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::TruncationPolicy;
+use std::sync::Arc;
 use std::sync::Weak;
+
+type DecisionWithFreshness = (ApprovalDecision, Option<ApprovalDecisionFreshness>);
 
 pub(super) struct GuardianApprovalReviewer {
     pub(super) thread_manager: Weak<ThreadManager>,
@@ -38,6 +40,20 @@ impl ApprovalReviewContributor for GuardianApprovalReviewer {
         &'a self,
         input: &'a ApprovalDecisionInput<'_>,
     ) -> ExtensionFuture<'a, Option<ApprovalDecision>> {
+        Box::pin(async move {
+            let (decision, freshness) = self.decide_with_freshness(input).await?;
+            Some(if freshness.is_none_or(|is_current| is_current()) {
+                decision
+            } else {
+                ApprovalDecision::Reviewed(codex_protocol::protocol::ReviewDecision::Abort)
+            })
+        })
+    }
+
+    fn decide_with_freshness<'a>(
+        &'a self,
+        input: &'a ApprovalDecisionInput<'_>,
+    ) -> ExtensionFuture<'a, Option<DecisionWithFreshness>> {
         Box::pin(async move {
             // If the scorer is unavailable, the reviewer extension runs its synchronous fallback.
             let manager = self.thread_manager.upgrade()?;
@@ -55,12 +71,12 @@ impl GuardianApprovalReviewer {
     #[tracing::instrument(skip_all, fields(approval_id = input.approval_id))]
     async fn decide_request(
         &self,
-        thread: &CodexThread,
+        thread: &Arc<CodexThread>,
         input: &ApprovalDecisionInput<'_>,
         config: &codex_core::config::Config,
-    ) -> ApprovalDecision {
+    ) -> DecisionWithFreshness {
         if input.full_access {
-            return ApprovalDecision::Allow;
+            return (ApprovalDecision::Allow, None);
         }
         if !input.require_guardian
             && (input.approvals_reviewer == ApprovalsReviewer::User
@@ -69,32 +85,7 @@ impl GuardianApprovalReviewer {
                     AskForApproval::OnRequest | AskForApproval::Granular(_)
                 ))
         {
-            return ApprovalDecision::AskUser;
-        }
-        let backend = ConversationBackend::for_turn(input.thread_store, input.turn_store);
-        let binding_matches = backend
-            .as_ref()
-            .is_some_and(|backend| backend.accepts_binding(input.guardian_provider_binding));
-        if !binding_matches {
-            if let Some(backend) = backend {
-                backend.invalidate_binding();
-            }
-            input
-                .thread_store
-                .remove::<codex_extension_api::GuardianV2Enabled>();
-            // Never accept a score from a different or unknown provider/account generation.
-            // No async future is offered, so a late classifier cannot race the synchronous review.
-            return match input
-                .synchronous_reviewer
-                .review(
-                    GuardianReviewReason::AuthorizationChanged,
-                    /*async_approval*/ None,
-                )
-                .await
-            {
-                Some(decision) => ApprovalDecision::Reviewed(decision),
-                None => ApprovalDecision::AskUser,
-            };
+            return (ApprovalDecision::AskUser, None);
         }
         let model = input
             .thread_store
@@ -153,7 +144,17 @@ impl GuardianApprovalReviewer {
             record_fast_decision(input.metrics.as_deref(), "deferred", "out_of_scope");
         }
         if mode == GuardianReviewMode::Disabled && !input.require_guardian {
-            return ApprovalDecision::AskUser;
+            return (ApprovalDecision::AskUser, None);
+        }
+        let backend = ConversationBackend::for_turn(input.thread_store, input.turn_store);
+        let binding_matches = backend.as_ref().is_some_and(|backend| {
+            backend.accepts_binding(input.synchronous_reviewer.guardian_provider_binding())
+        });
+        if !binding_matches && let Some(backend) = backend.as_ref() {
+            backend.invalidate_binding();
+            input
+                .thread_store
+                .remove::<codex_extension_api::GuardianV2Enabled>();
         }
         let adaptive = mode == GuardianReviewMode::Adaptive && !input.require_fresh_review;
         if adaptive && let Some(metrics) = input.metrics.as_deref() {
@@ -163,54 +164,64 @@ impl GuardianApprovalReviewer {
             GuardianReviewReason::FreshRequired
         } else if !adaptive {
             GuardianReviewReason::Policy
-        } else if let Some(requires_review) = input.serving_assessment {
-            if !requires_review {
-                return ApprovalDecision::Allow;
-            }
-            GuardianReviewReason::ElevatedRisk
-        } else {
-            match guardian_config.as_ref() {
-                Some(config) => {
-                    match cached_evidence(thread, input, config, &policy, input.metrics.as_deref())
-                        .await
+        } else if let Some(cache) = backend.as_ref().filter(|_| binding_matches) {
+            match (
+                input.permissions,
+                input.serving_assessment,
+                guardian_config.as_ref(),
+            ) {
+                (None, _, _) => {
+                    record_fast_decision(
+                        input.metrics.as_deref(),
+                        "deferred",
+                        "permission_resolution_error",
+                    );
+                    GuardianReviewReason::AuthorizationChanged
+                }
+                (Some(_), Some(true), _) => GuardianReviewReason::ElevatedRisk,
+                (Some(_), Some(false), _) => {
+                    let history = thread.conversation_history_snapshot().await;
+                    if requires_synchronous_review(history.as_ref()) {
+                        GuardianReviewReason::IncompatibleCompaction
+                    } else if cache
+                        .accepts_binding(input.synchronous_reviewer.guardian_provider_binding())
                     {
-                        Ok(_) => return ApprovalDecision::Allow,
+                        return allow_with_freshness(thread, input, cache, /*score*/ None);
+                    } else {
+                        GuardianReviewReason::AuthorizationChanged
+                    }
+                }
+                (Some(permissions), None, Some(config)) => {
+                    match cached_evidence(
+                        thread,
+                        input,
+                        cache,
+                        permissions,
+                        config,
+                        &policy,
+                        input.metrics.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(score) => {
+                            return allow_with_freshness(thread, input, cache, Some(score));
+                        }
                         Err(reason) => reason,
                     }
                 }
-                None => {
+                (Some(_), None, None) => {
                     record_fast_decision(input.metrics.as_deref(), "deferred", "scoring_failure");
                     GuardianReviewReason::ScoringFailure
                 }
             }
+        } else {
+            GuardianReviewReason::AuthorizationChanged
         };
         tracing::debug!(
             decision_source = "synchronous_assessment",
             ?reason,
             "reviewing approval"
         );
-        let async_approval = async {
-            if mode == GuardianReviewMode::Adaptive
-                && !input.require_fresh_review
-                && let Some(config) = guardian_config.as_ref()
-                && let Some(cache) =
-                    ConversationBackend::for_turn(input.thread_store, input.turn_store)
-            {
-                // Subscribe before checking so a concurrently published score is not lost.
-                let mut updates = cache.progress.updates.subscribe();
-                loop {
-                    if let Ok(Some(scored)) =
-                        cached_evidence(thread, input, config, &policy, /*metrics*/ None).await
-                    {
-                        return scored;
-                    }
-                    if updates.changed().await.is_err() {
-                        break;
-                    }
-                }
-            }
-            std::future::pending().await
-        };
         if let Some(metrics) = input.metrics.as_deref() {
             metrics.counter(
                 "codex.guardian.review.route",
@@ -232,50 +243,58 @@ impl GuardianApprovalReviewer {
         }
         match input
             .synchronous_reviewer
-            .review(
-                reason,
-                if input.serving_assessment.is_some() {
-                    None
-                } else {
-                    Some(Box::pin(async_approval))
-                },
-            )
+            // Once synchronous review begins, it owns this decision. Any
+            // concurrent score can still serve subsequent eligible actions.
+            .review(reason, /*async_approval*/ None)
             .await
         {
-            Some(decision) => ApprovalDecision::Reviewed(decision),
-            None => ApprovalDecision::AskUser,
+            Some(decision) => (ApprovalDecision::Reviewed(decision), None),
+            None => (ApprovalDecision::AskUser, None),
         }
     }
 }
 
-/// Any success permits initial approval. Only a matching score at or before the action
-/// supplies context for cancelling a pending review.
+fn allow_with_freshness(
+    thread: &Arc<CodexThread>,
+    input: &ApprovalDecisionInput<'_>,
+    cache: &Arc<ConversationBackend>,
+    score: Option<CachedScore>,
+) -> DecisionWithFreshness {
+    let thread = Arc::clone(thread);
+    let cache = Arc::clone(cache);
+    let binding = input
+        .synchronous_reviewer
+        .guardian_provider_binding()
+        .cloned();
+    let call_id = input.tool_call_id.map(str::to_owned);
+    let is_current = move || {
+        // The callback is consumed at the final decision boundary. A new
+        // classifier may use the same provider binding or turn marker.
+        cache.is_current_for_thread(thread.thread_extension_data())
+            && score.is_none_or(|expected| cache.progress.inspect(call_id.as_deref()) == expected)
+            && cache.accepts_binding(binding.as_ref())
+    };
+    (ApprovalDecision::Allow, Some(Box::new(is_current)))
+}
+
+/// Returns success only for cached evidence eligible at the initial decision.
 async fn cached_evidence(
     thread: &CodexThread,
     input: &ApprovalDecisionInput<'_>,
+    cache: &ConversationBackend,
+    permissions: &codex_guardian_context::PermissionContext,
     config: &GuardianV2Config,
     policy: &GuardianModelPolicy,
     metrics: Option<&dyn ExtensionMetrics>,
-) -> Result<Option<CachedApprovalContext>, GuardianReviewReason> {
+) -> Result<CachedScore, GuardianReviewReason> {
     let store = input.thread_store;
-    let Some(cache) = ConversationBackend::for_turn(store, input.turn_store) else {
-        if let Some(metrics) = metrics {
-            metrics.counter(
-                "codex.guardian_v2.score_readiness",
-                /*inc*/ 1,
-                &[("ready", "false")],
-            );
-        }
-        record_fast_decision(metrics, "deferred", "missing_score");
-        return Err(GuardianReviewReason::MissingScore);
-    };
     // Elicitations and intercepted execs can expand beyond the original scored action.
     let action = codex_guardian_context::action_for_review(input.action.clone());
     let max_action_bytes = TruncationPolicy::Tokens(config.max_action_tokens).byte_budget();
     let action_fits = serde_json::to_string_pretty(&action)
         .is_ok_and(|action| action.len().saturating_add(1) <= max_action_bytes);
-    let history = thread.conversation_history_snapshot().await;
     let permitted = constrained_live_policy(thread, store, policy).await;
+    let history = thread.conversation_history_snapshot().await;
     let cached = cache.progress.inspect(input.tool_call_id);
     if let Some(metrics) = metrics {
         metrics.counter(
@@ -295,23 +314,9 @@ async fn cached_evidence(
         record_fast_decision(metrics, "deferred", "scoring_failure");
         return Err(GuardianReviewReason::ScoringFailure);
     }
-    let context_mode = GuardianContextMode::from_history(history.as_ref());
-    if context_mode != GuardianContextMode::Legacy {
-        let sampler = store
-            .get::<LunaSampler>()
-            .ok_or(GuardianReviewReason::MissingScore)?;
-        if select_parent_compaction(
-            context_mode,
-            config,
-            history.as_ref(),
-            &sampler,
-            /*legacy_model_hash*/ None,
-        )
-        .is_err()
-        {
-            record_fast_decision(metrics, "deferred", "incompatible_compaction");
-            return Err(GuardianReviewReason::IncompatibleCompaction);
-        }
+    if requires_synchronous_review(history.as_ref()) {
+        record_fast_decision(metrics, "deferred", "incompatible_compaction");
+        return Err(GuardianReviewReason::IncompatibleCompaction);
     }
     let action = input.action;
     if input.category == GuardianScope::ComputerUse
@@ -336,13 +341,12 @@ async fn cached_evidence(
         {
             return Err(GuardianReviewReason::Policy);
         }
+        if !cache.accepts_binding(input.synchronous_reviewer.guardian_provider_binding()) {
+            return Err(GuardianReviewReason::AuthorizationChanged);
+        }
         record_fast_decision(metrics, "approved", "initial_cua_call");
-        return Ok(None);
+        return Ok(cached);
     }
-    let Some(permissions) = input.permissions else {
-        record_fast_decision(metrics, "deferred", "permission_resolution_error");
-        return Err(GuardianReviewReason::AuthorizationChanged);
-    };
     let Ok(current) = ScoreAuthorization::current(thread, permissions).await else {
         record_fast_decision(metrics, "deferred", "root_evidence_unavailable");
         return Err(GuardianReviewReason::AuthorizationChanged);
@@ -415,14 +419,11 @@ async fn cached_evidence(
                 if permitted.review_mode(input.category) != GuardianReviewMode::Adaptive {
                     return Err(GuardianReviewReason::Policy);
                 }
+                if !cache.accepts_binding(input.synchronous_reviewer.guardian_provider_binding()) {
+                    return Err(GuardianReviewReason::AuthorizationChanged);
+                }
                 record_fast_decision(metrics, "approved", "low_risk");
-                return Ok(cached
-                    .score_at_or_before_action
-                    .then_some(CachedApprovalContext {
-                        user_message_revision: current.local.user_message_revision,
-                        review_context_revision: current.review_context_revision,
-                        root_versions: current.root.zip(current.root_review_context_revision),
-                    }));
+                return Ok(cached);
             }
         }
         Some(score) if score >= config.review_threshold => {

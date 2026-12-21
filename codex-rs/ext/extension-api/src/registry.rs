@@ -299,6 +299,22 @@ impl<C: Sync> ExtensionRegistry<C> {
         None
     }
 
+    /// Returns authority for the same contributor that claimed the request.
+    pub async fn decide_approval_with_freshness(
+        &self,
+        input: &crate::ApprovalDecisionInput<'_>,
+    ) -> Option<(
+        crate::ApprovalDecision,
+        Option<crate::ApprovalDecisionFreshness>,
+    )> {
+        for contributor in &self.approval_review_contributors {
+            if let Some(decision) = contributor.decide_with_freshness(input).await {
+                return Some(decision);
+            }
+        }
+        None
+    }
+
     /// Returns the registered prompt contributors.
     pub fn context_contributors(&self) -> &[Arc<dyn ContextContributor>] {
         &self.context_contributors

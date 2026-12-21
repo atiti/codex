@@ -1,6 +1,7 @@
 //! Request-scoped approval decisions. A review only satisfies the review gate; the host enforces permissions.
 
 use std::sync::Arc;
+use tokio::sync::watch;
 
 use codex_guardian_context::CachedApprovalContext;
 use codex_protocol::ThreadId;
@@ -12,7 +13,7 @@ use crate::ExtensionData;
 /// The validity callback must return false when credential ownership changes or is unknown.
 #[derive(Clone)]
 pub struct GuardianProviderBinding {
-    identity: Arc<()>,
+    retired: Arc<watch::Sender<bool>>,
     valid: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -20,14 +21,29 @@ impl GuardianProviderBinding {
     /// Construct a new binding for one verified provider/account generation.
     pub fn new(valid: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
-            identity: Arc::new(()),
+            retired: Arc::new(watch::Sender::new(/*init*/ false)),
             valid: Arc::new(valid),
         }
     }
 
+    /// Retire the startup binding when an admitted route changes.
+    pub fn retire(&self) {
+        self.retired.send_replace(/*value*/ true);
+    }
+
+    /// Whether this route and credential ownership still apply.
+    pub fn is_current(&self) -> bool {
+        !*self.retired.borrow() && (self.valid)()
+    }
+
+    /// Wait for host retirement after an admitted change to the actor route.
+    pub async fn retired(&self) {
+        let _ = self.retired.subscribe().wait_for(|retired| *retired).await;
+    }
+
     /// Only the same, still-valid provider/account generation may share async scores.
     pub fn is_compatible(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.identity, &other.identity) && (self.valid)() && (other.valid)()
+        Arc::ptr_eq(&self.retired, &other.retired) && self.is_current()
     }
 }
 
@@ -40,6 +56,9 @@ impl std::fmt::Debug for GuardianProviderBinding {
 
 /// Thread-local state installed only after Guardian V2's async classifier initializes.
 pub struct GuardianV2Enabled;
+
+/// A request-owned check for the contributor's authority at approval commit.
+pub type ApprovalDecisionFreshness = Box<dyn FnOnce() -> bool + Send>;
 
 /// Guardian's choice for one approval. Synchronous results pass through unchanged.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +74,11 @@ pub enum ApprovalDecision {
 /// and host policy permits it. An optional async approval resolves only when current
 /// cached evidence authorizes the action; it races the complete synchronous review.
 pub trait SynchronousApprovalReviewer: Send + Sync {
+    /// Returns this action's frozen reviewer identity when the host can verify it.
+    fn guardian_provider_binding(&self) -> Option<&GuardianProviderBinding> {
+        None
+    }
+
     fn review<'a>(
         &'a self,
         reason: codex_protocol::approvals::GuardianReviewReason,
@@ -66,8 +90,6 @@ pub trait SynchronousApprovalReviewer: Send + Sync {
 pub struct ApprovalDecisionInput<'a> {
     /// Final serving value for this action. The host still requires fresh review when stale.
     pub serving_assessment: Option<bool>,
-    /// Frozen issuing-step binding; absence requires synchronous review.
-    pub guardian_provider_binding: Option<&'a GuardianProviderBinding>,
     pub approval_id: &'a str,
     /// Host tool invocation being approved, absent for approvals without a tool call.
     pub tool_call_id: Option<&'a str>,
@@ -92,10 +114,9 @@ pub struct ApprovalDecisionInput<'a> {
 #[cfg(test)]
 mod provider_binding_tests {
     use super::GuardianProviderBinding;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn binding_requires_same_live_owner_generation() {

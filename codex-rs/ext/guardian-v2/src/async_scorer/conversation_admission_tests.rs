@@ -40,7 +40,8 @@ fn earlier_observation_keeps_the_last_available_slot() {
 #[test]
 fn provider_binding_mismatch_retires_async_generation() {
     use codex_extension_api::GuardianProviderBinding;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     let valid = Arc::new(AtomicBool::new(true));
     let is_valid = Arc::clone(&valid);

@@ -500,6 +500,7 @@ impl TurnContext {
             extension_data.insert_arc(discovery);
         }
 
+        let (model_provider_id, provider) = self.model_provider_route();
         Self {
             sub_id,
             history_sequence_at_start: self.history_sequence_at_start,
@@ -518,8 +519,8 @@ impl TurnContext {
             active_host_plugin_identities: None,
             next_step_settings: ArcSwap::from(step_settings),
             session_telemetry,
-            provider: std::sync::RwLock::new(self.model_provider()),
-            model_provider_id: std::sync::RwLock::new(self.model_provider_id()),
+            provider: std::sync::RwLock::new(provider),
+            model_provider_id: std::sync::RwLock::new(model_provider_id),
             session_source: self.session_source.clone(),
             root_capabilities_restricted: self.root_capabilities_restricted,
             history_mode: self.history_mode,
@@ -672,11 +673,22 @@ impl TurnContext {
             .clone()
     }
 
+    /// Capture the provider and ID from the same route publication.
+    pub(crate) fn model_provider_route(&self) -> (String, SharedModelProvider) {
+        let provider = self
+            .provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.model_provider_id(), Arc::clone(&provider))
+    }
+
     pub(crate) fn set_model_provider(&self, provider_id: String, provider: SharedModelProvider) {
-        *self
+        // Keep the provider locked until the route ID is published.
+        let mut current = self
             .provider
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = provider;
         *self
             .model_provider_id
             .write()
@@ -996,6 +1008,7 @@ impl TurnContext {
         config.service_tier = step_settings.service_tier.clone();
         let session_telemetry = step_settings.telemetry(&self.session_telemetry);
 
+        let (model_provider_id, provider) = self.model_provider_route();
         Self {
             sub_id: self.sub_id.clone(),
             history_sequence_at_start: self.history_sequence_at_start,
@@ -1015,8 +1028,8 @@ impl TurnContext {
             active_host_plugin_identities: self.active_host_plugin_identities.clone(),
             next_step_settings: ArcSwap::from(step_settings),
             session_telemetry,
-            provider: std::sync::RwLock::new(self.model_provider()),
-            model_provider_id: std::sync::RwLock::new(self.model_provider_id()),
+            provider: std::sync::RwLock::new(provider),
+            model_provider_id: std::sync::RwLock::new(model_provider_id),
             session_source: self.session_source.clone(),
             root_capabilities_restricted: self.root_capabilities_restricted,
             history_mode: self.history_mode,

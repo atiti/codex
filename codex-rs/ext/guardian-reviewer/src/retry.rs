@@ -223,6 +223,7 @@ pub fn should_retry_guardian_review(outcome: &GuardianReviewOutcome) -> bool {
         | GuardianReviewOutcome::Completed(_)
         | GuardianReviewOutcome::Error(
             GuardianReviewError::InputBudgetExceeded
+            | GuardianReviewError::ReviewerUnavailable { .. }
             | GuardianReviewError::PromptBuild { .. }
             | GuardianReviewError::Session {
                 error_info: None, ..

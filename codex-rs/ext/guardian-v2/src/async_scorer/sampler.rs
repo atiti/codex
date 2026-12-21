@@ -73,7 +73,6 @@ pub struct LunaSamplerConfig {
     /// Host-selected catalog, initialized when scoring needs Luna metadata.
     pub(super) guardian_catalog: Option<SharedModelsManager>,
     /// Luna model's host-resolved encrypted-compaction compatibility hash.
-    pub luna_compaction_hash: Option<String>,
     /// Complete input allowance resolved for the classifier model.
     pub max_input_tokens: usize,
     /// Host-provided metrics capability with the owning session's attribution.
@@ -101,7 +100,6 @@ pub struct LunaSamplingRequest {
     #[cfg(test)]
     pub input: Vec<ResponseItem>,
     /// Opaque parent compaction to reuse only for compatible model configurations.
-    pub parent_compaction: Option<ResponseItem>,
     /// Reasoning budget explicitly selected for this request.
     pub reasoning_effort: ReasoningEffort,
     /// Owning turn that initiated this classification, not the classifier turn.
@@ -163,25 +161,26 @@ pub enum LunaSamplerError {
 /// Runs bounded Luna classifications over pooled WebSockets or HTTP.
 pub struct LunaSampler {
     config: Arc<LunaSamplerConfig>,
+    expected_owner: Option<AuthOwner>,
     connections: Arc<ConnectionPool>,
     catalog_initialization_lock: Arc<Mutex<()>>,
 }
 
 impl LunaSampler {
-    /// A checkpoint is reusable only when both models declare the same nonempty hash.
-    pub(super) fn supports_parent_compaction(&self, parent_hash: Option<&str>) -> bool {
-        parent_hash
-            .zip(self.config.luna_compaction_hash.as_deref())
-            .is_some_and(|(parent_hash, luna_hash)| {
-                !parent_hash.is_empty() && parent_hash == luna_hash
-            })
+    #[cfg(test)]
+    pub(super) fn new(config: LunaSamplerConfig) -> Self {
+        Self::with_expected_owner(config, /*expected_owner*/ None)
     }
 
-    pub(super) fn new(config: LunaSamplerConfig) -> Self {
+    pub(super) fn with_expected_owner(
+        config: LunaSamplerConfig,
+        expected_owner: Option<AuthOwner>,
+    ) -> Self {
         let config = Arc::new(config);
         Self {
-            connections: ConnectionPool::new(Arc::clone(&config)),
+            connections: ConnectionPool::new(Arc::clone(&config), expected_owner.clone()),
             config,
+            expected_owner,
             catalog_initialization_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -220,6 +219,7 @@ impl LunaSampler {
         self.connections.prewarm().await;
     }
 
+    #[cfg(test)]
     fn auth_owner(&self) -> Option<AuthOwner> {
         let provider = &self.config.provider;
         if provider.info().auth.is_none() {
@@ -239,12 +239,6 @@ impl LunaSampler {
             }),
             ResponseItemEnvelope::new(ResponseItem::from(request.instructions.clone())),
         ];
-        input.extend(
-            request
-                .parent_compaction
-                .clone()
-                .map(ResponseItemEnvelope::new),
-        );
         Self::assign_item_ids(request, &mut input);
         input
     }
@@ -332,7 +326,13 @@ impl LunaSampler {
             input: review_request,
             sampling,
         } = sample;
-        let auth_owner = self.auth_owner();
+        let auth_owner = self.expected_owner.clone().or_else(|| {
+            // Direct sampler tests can exercise unbound transport and credential refresh.
+            #[cfg(test)]
+            return self.auth_owner();
+            #[cfg(not(test))]
+            None
+        });
         let mut completion = execution::RetainedCompletion {
             ready: Some(ready),
             output: Some(Vec::new()),

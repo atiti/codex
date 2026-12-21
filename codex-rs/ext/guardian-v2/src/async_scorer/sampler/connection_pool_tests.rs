@@ -592,7 +592,7 @@ async fn http_cache_preserves_no_constraint_redirect_policy_and_configured_heade
         ModelProviderInfo::create_openai_provider(Some(base_url)),
         Some(auth),
     );
-    let pool = ConnectionPool::new(Arc::new(config));
+    let pool = ConnectionPool::new(Arc::new(config), /*expected_owner*/ None);
     // Exercise HTTP leases without starting a background WebSocket opener.
     *pool.retry_after.lock().unwrap() = Some(Instant::now() + CONNECT_COOLDOWN);
     let mut previous: Option<Arc<HttpTransport>> = None;
@@ -635,7 +635,7 @@ async fn http_cache_preserves_no_constraint_redirect_policy_and_configured_heade
         "us".into(),
     )]));
     config.provider = create_model_provider(info, config.provider.auth_manager());
-    let pool = ConnectionPool::new(Arc::new(config));
+    let pool = ConnectionPool::new(Arc::new(config), /*expected_owner*/ None);
     *pool.retry_after.lock().unwrap() = Some(Instant::now() + CONNECT_COOLDOWN);
     assert_eq!(
         pool.client_setup().await?.redirect_policy,

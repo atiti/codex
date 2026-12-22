@@ -662,6 +662,25 @@ pub(crate) fn assign_missing_item_id(
     }
 }
 
+/// Settings that authorize one automatic approval.
+#[derive(PartialEq)]
+pub(crate) struct GuardianApprovalPolicy {
+    pub(crate) revision: u64,
+    settings: ThreadSettingsSnapshot,
+    environments: Vec<TurnEnvironmentSelection>,
+}
+
+impl GuardianApprovalPolicy {
+    fn capture(state: &SessionState) -> Self {
+        let config = &state.session_configuration;
+        Self {
+            revision: config.original_config_do_not_use.guardian_policy_revision,
+            settings: config.thread_settings_snapshot(&config.environments),
+            environments: config.environments.clone(),
+        }
+    }
+}
+
 impl Session {
     fn compaction_resume_metadata(&self, state: &SessionState) -> CompactionResumeMetadata {
         CompactionResumeMetadata {
@@ -2555,17 +2574,15 @@ impl Session {
         state.session_configuration.environments.clone()
     }
 
-    /// Reads the stable managed Guardian revision and settings together without yielding.
-    /// A busy state cannot certify an immediate automatic approval.
-    pub(crate) fn guardian_approval_policy_snapshot(
-        &self,
-    ) -> Option<(u64, ThreadSettingsSnapshot, Vec<TurnEnvironmentSelection>)> {
-        let state = self.state.try_lock().ok()?;
-        let config = &state.session_configuration;
-        Some((
-            config.original_config_do_not_use.guardian_policy_revision,
-            config.thread_settings_snapshot(&config.environments),
-            config.environments.clone(),
+    /// Reads the managed Guardian revision and settings together.
+    pub(crate) async fn guardian_approval_policy(&self) -> GuardianApprovalPolicy {
+        GuardianApprovalPolicy::capture(&*self.state.lock().await)
+    }
+
+    /// As above without yielding. `None` means the state is busy, not that it changed.
+    pub(crate) fn try_guardian_approval_policy(&self) -> Option<GuardianApprovalPolicy> {
+        Some(GuardianApprovalPolicy::capture(
+            &*self.state.try_lock().ok()?,
         ))
     }
 

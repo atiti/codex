@@ -1,6 +1,7 @@
 //! Exercises async approval, recovered denials and shadow cancellation at the host boundary.
 
 use super::*;
+use crate::CachedApprovalState;
 use crate::ReviewMetadata;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::GuardianApprovalRequestSource;
@@ -49,6 +50,7 @@ struct GatedHost {
     cached_policy_revision: Arc<AtomicUsize>,
     cached_evidence_revision: Arc<AtomicUsize>,
     cached_backend_active: Arc<AtomicBool>,
+    busy_checks: Arc<AtomicUsize>,
 }
 
 impl ReviewHost for GatedHost {
@@ -61,9 +63,26 @@ impl ReviewHost for GatedHost {
         let evidence = Arc::clone(&self.cached_evidence_revision);
         let captured_policy = policy.load(Ordering::SeqCst);
         let captured_evidence = evidence.load(Ordering::SeqCst);
+        let busy = Arc::clone(&self.busy_checks);
+        let changes_while_busy = matches!(self.state, ApprovalState::ImmediateBusyThenChanged);
         Some(Box::new(move || {
-            policy.load(Ordering::SeqCst) == captured_policy
+            if busy
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                if changes_while_busy {
+                    evidence.fetch_add(1, Ordering::SeqCst);
+                }
+                CachedApprovalState::Busy
+            } else if policy.load(Ordering::SeqCst) == captured_policy
                 && evidence.load(Ordering::SeqCst) == captured_evidence
+            {
+                CachedApprovalState::Current
+            } else {
+                CachedApprovalState::Changed
+            }
         }))
     }
 
@@ -206,6 +225,8 @@ impl ReviewHost for GatedHost {
             | ApprovalState::NoTrackerApproval
             | ApprovalState::NoTrackerRevoked
             | ApprovalState::ImmediateCurrent
+            | ApprovalState::ImmediateBusy
+            | ApprovalState::ImmediateBusyThenChanged
             | ApprovalState::ImmediatePolicyChanged
             | ApprovalState::ImmediateEvidenceChanged
             | ApprovalState::ImmediateBackendCurrent
@@ -314,6 +335,8 @@ enum ApprovalState {
     NoTrackerApproval,
     NoTrackerRevoked,
     ImmediateCurrent,
+    ImmediateBusy,
+    ImmediateBusyThenChanged,
     ImmediatePolicyChanged,
     ImmediateEvidenceChanged,
     ImmediateBackendCurrent,
@@ -375,6 +398,8 @@ impl codex_extension_api::ApprovalReviewContributor for GatedInitialAllow {
 #[test_case::test_case(ApprovalState::NoTrackerApproval; "approval without a task tracker")]
 #[test_case::test_case(ApprovalState::NoTrackerRevoked; "approval without a tracker is revoked during delivery")]
 #[test_case::test_case(ApprovalState::ImmediateCurrent; "immediate cached approval with unchanged authority")]
+#[test_case::test_case(ApprovalState::ImmediateBusy; "immediate cached approval waits for busy state")]
+#[test_case::test_case(ApprovalState::ImmediateBusyThenChanged; "authority changes while the state is busy")]
 #[test_case::test_case(ApprovalState::ImmediatePolicyChanged; "immediate cached approval rejects changed policy")]
 #[test_case::test_case(ApprovalState::ImmediateEvidenceChanged; "immediate cached approval rejects changed evidence")]
 #[test_case::test_case(ApprovalState::ImmediateBackendCurrent; "immediate cached approval accepts its active backend")]
@@ -395,6 +420,7 @@ async fn review_handles_async_approval_and_timeout(state: ApprovalState) {
         cached_policy_revision: Arc::new(AtomicUsize::new(/*v*/ 0)),
         cached_evidence_revision: Arc::new(AtomicUsize::new(/*v*/ 0)),
         cached_backend_active: Arc::new(AtomicBool::new(/*v*/ true)),
+        busy_checks: Arc::default(),
     };
     let thread_id = ThreadId::new();
     let store = ExtensionData::new(thread_id.to_string());
@@ -459,6 +485,8 @@ async fn review_handles_async_approval_and_timeout(state: ApprovalState) {
     };
     let expected = match state {
         ApprovalState::ImmediateCurrent
+        | ApprovalState::ImmediateBusy
+        | ApprovalState::ImmediateBusyThenChanged
         | ApprovalState::ImmediatePolicyChanged
         | ApprovalState::ImmediateEvidenceChanged
         | ApprovalState::ImmediateBackendCurrent
@@ -473,6 +501,9 @@ async fn review_handles_async_approval_and_timeout(state: ApprovalState) {
                 () = host.started.notified() => {}
             }
             match state {
+                ApprovalState::ImmediateBusy | ApprovalState::ImmediateBusyThenChanged => {
+                    host.busy_checks.store(/*val*/ 3, Ordering::SeqCst);
+                }
                 ApprovalState::ImmediatePolicyChanged => {
                     host.cached_policy_revision.fetch_add(1, Ordering::SeqCst);
                 }
@@ -487,7 +518,9 @@ async fn review_handles_async_approval_and_timeout(state: ApprovalState) {
                 Some(
                     if matches!(
                         state,
-                        ApprovalState::ImmediateCurrent | ApprovalState::ImmediateBackendCurrent
+                        ApprovalState::ImmediateCurrent
+                            | ApprovalState::ImmediateBusy
+                            | ApprovalState::ImmediateBackendCurrent
                     ) {
                         ReviewDecision::Approved
                     } else {

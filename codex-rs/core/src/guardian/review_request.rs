@@ -13,6 +13,7 @@ use crate::guardian_review::ReviewPreparationError;
 use attached::AttachedApproval;
 use codex_config::config_toml::CircuitBreakAction;
 use codex_guardian_context::CachedApprovalContext;
+use codex_guardian_reviewer::CachedApprovalState;
 use codex_guardian_reviewer::ReviewDeadline;
 use codex_guardian_reviewer::ReviewHost;
 use codex_protocol::approvals::GuardianReviewReason;
@@ -353,13 +354,13 @@ impl ReviewHost for ReviewRuntime {
     async fn capture_cached_approval_freshness(
         &self,
     ) -> Option<codex_guardian_reviewer::CachedApprovalFreshness> {
-        let invalid =
-            || Some(Box::new(|| false) as codex_guardian_reviewer::CachedApprovalFreshness);
-        let session = &self.session;
-        let Some(policy) = session.guardian_approval_policy_snapshot() else {
-            return invalid();
+        let invalid = || {
+            Some(Box::new(|| CachedApprovalState::Changed)
+                as codex_guardian_reviewer::CachedApprovalFreshness)
         };
-        if policy.0 != self.guardian_policy_revision {
+        let session = &self.session;
+        let policy = session.guardian_approval_policy().await;
+        if policy.revision != self.guardian_policy_revision {
             return invalid();
         }
         let needs_root = session.host_guardian_context().is_some()
@@ -395,7 +396,10 @@ impl ReviewHost for ReviewRuntime {
         let host = self.clone();
         Some(Box::new(move || {
             let session = &host.session;
-            session.guardian_approval_policy_snapshot().as_ref() == Some(&policy)
+            let Some(current_policy) = session.try_guardian_approval_policy() else {
+                return CachedApprovalState::Busy;
+            };
+            let is_current = current_policy == policy
                 && session.services.turn_environments.selections() == environments
                 && session
                     .services
@@ -405,7 +409,12 @@ impl ReviewHost for ReviewRuntime {
                 && host.permissions() == permissions
                 && !host.history_reset.is_cancelled()
                 && host.context.model_provider_owner_is_current()
-                && fence.is_current()
+                && fence.is_current();
+            if is_current {
+                CachedApprovalState::Current
+            } else {
+                CachedApprovalState::Changed
+            }
         }))
     }
 

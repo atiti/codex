@@ -29,8 +29,17 @@ use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
-/// Verifies that captured approval authority still applies without yielding.
-pub type CachedApprovalFreshness = codex_extension_api::ApprovalDecisionFreshness;
+/// Whether captured approval authority still applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CachedApprovalState {
+    Current,
+    Changed,
+    /// Another task is using the state, so nothing can be concluded yet. Check again.
+    Busy,
+}
+
+/// Checks captured approval authority without yielding.
+pub type CachedApprovalFreshness = Box<dyn Fn() -> CachedApprovalState + Send>;
 
 /// Operations bound to one immutable action and its issuing context.
 /// Hosts validate authority, publish supplied events and interrupt only the selected turn;

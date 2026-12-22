@@ -159,12 +159,15 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
                 {
                     Some(
                         match cached_preparation.expect("cached approval was prepared") {
-                            Ok((servicing_turn, freshness)) => self.commit_cached_approval(
-                                servicing_turn.as_deref(),
-                                cache_deadline,
-                                freshness,
-                                contributor_freshness,
-                            ),
+                            Ok((servicing_turn, freshness)) => {
+                                self.commit_cached_approval(
+                                    servicing_turn.as_deref(),
+                                    cache_deadline,
+                                    freshness,
+                                    contributor_freshness,
+                                )
+                                .await
+                            }
                             Err(crate::GuardianReviewSessionOutcome::TimedOut) => {
                                 ReviewDecision::TimedOut
                             }
@@ -230,28 +233,35 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
             /*freshness*/ None,
             /*contributor_freshness*/ None,
         )
+        .await
     }
 
-    fn commit_cached_approval(
+    async fn commit_cached_approval(
         &self,
         servicing_turn: Option<&str>,
         deadline: crate::ReviewDeadline,
         freshness: Option<crate::CachedApprovalFreshness>,
         contributor_freshness: Option<codex_extension_api::ApprovalDecisionFreshness>,
     ) -> ReviewDecision {
-        let (turn_id, item_id) = match self.host.validate_action() {
-            Ok(target) => target,
-            Err(decision) => return decision,
+        // Repeat every check after waiting. Nothing below the loop yields before the approval.
+        let (turn_id, item_id) = loop {
+            let target = match self.host.validate_action() {
+                Ok(target) => target,
+                Err(decision) => return decision,
+            };
+            if self.cancellation.is_cancelled() {
+                return ReviewDecision::Abort;
+            }
+            if deadline.is_elapsed() {
+                return ReviewDecision::TimedOut;
+            }
+            match freshness.as_ref().map(|state| state()) {
+                None | Some(crate::CachedApprovalState::Current) => break target,
+                Some(crate::CachedApprovalState::Changed) => return ReviewDecision::Abort,
+                Some(crate::CachedApprovalState::Busy) => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };
-        if self.cancellation.is_cancelled() {
-            return ReviewDecision::Abort;
-        }
-        if deadline.is_elapsed() {
-            return ReviewDecision::TimedOut;
-        }
-        if freshness.is_some_and(|is_current| !is_current()) {
-            return ReviewDecision::Abort;
-        }
         if self
             .host
             .guardian_provider_binding()

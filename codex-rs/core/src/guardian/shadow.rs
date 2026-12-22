@@ -108,6 +108,7 @@ pub(in crate::guardian) fn start(
             return;
         };
         attached.config.spawn_config.feedback_enabled = false;
+        attached.comparison_only = true;
         // Drive a single attempt to completion, including cancellation and draining the session.
         // A retry could observe instructions that arrived after the live decision.
         let (outcome, analytics, _evidence) = shadow.attempt(&prepared, deadline, &cancel).await;

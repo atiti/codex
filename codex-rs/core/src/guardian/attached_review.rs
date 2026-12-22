@@ -46,6 +46,9 @@ pub(super) struct AttachedApproval {
     provider: Arc<dyn AttachedReviewer>,
     config: GuardianReviewSessionConfig,
     first: Mutex<Option<Box<dyn PreparedAssessment>>>,
+    /// A shadow outlives the decision it is compared with, so later evidence does not void it.
+    /// It never receives an approval boundary, so it cannot release an action.
+    pub(super) comparison_only: bool,
 }
 
 impl AttachedApproval {
@@ -78,6 +81,7 @@ impl AttachedApproval {
                 provider,
                 config,
                 first: Mutex::new(Some(reserved)),
+                comparison_only: false,
             })
         };
         tokio::select! {
@@ -279,7 +283,8 @@ impl AttachedApproval {
             GuardianReviewSessionOutcome::Completed(Ok(Some(response))) if response.assessment().is_ok()
         );
         let runtime = model.runtime();
-        let fence = if has_assessment {
+        let grants_approval = has_assessment && !self.comparison_only;
+        let fence = if grants_approval {
             match super::ReviewEvidenceFence::capture(
                 parent,
                 authorization.needs_root() || approval.root_history.is_some(),
@@ -296,7 +301,7 @@ impl AttachedApproval {
         } else {
             None
         };
-        let invalidation = if has_assessment {
+        let invalidation = if grants_approval {
             authorization
                 .invalidation(parent, &approval.context, Some(cancel))
                 .await
@@ -313,14 +318,17 @@ impl AttachedApproval {
         if !runtime.review_accounts_are_current(&approval.context) || cancel.is_cancelled() {
             outcome = GuardianReviewSessionOutcome::Aborted;
             disposition = SessionDisposition::Discard;
-        } else if fence.as_ref().is_some_and(|fence| !fence.is_current()) {
-            outcome = GuardianReviewSessionOutcome::StaleAuthorization;
-            disposition = SessionDisposition::Discard;
-            analytics.context_changed = true;
         } else if let Some(invalidation) = invalidation {
             outcome = invalidation.outcome;
-            disposition = SessionDisposition::Discard;
+            // Changed instructions void only this verdict. An attached conversation cannot be
+            // rolled back, so keep it: the retry still needs the reviewer's earlier denials.
+            if !matches!(outcome, GuardianReviewSessionOutcome::StaleAuthorization) {
+                disposition = SessionDisposition::Discard;
+            }
             analytics.context_changed |= invalidation.context_changed;
+        } else if fence.as_ref().is_some_and(|fence| !fence.is_current()) {
+            outcome = GuardianReviewSessionOutcome::StaleAuthorization;
+            analytics.context_changed = true;
         } else if let Err(error) = verification {
             outcome = error;
             disposition = SessionDisposition::Discard;
@@ -329,6 +337,8 @@ impl AttachedApproval {
             let _ = authorization
                 .approval_boundary
                 .set(runtime.approval_boundary(fence));
+        } else if has_assessment {
+            analytics.verdict_validated_at = Some(std::time::Instant::now());
         }
         let outcome = GuardianReviewOutcome::from(outcome);
         let disposition = if matches!(outcome, GuardianReviewOutcome::Error(_))

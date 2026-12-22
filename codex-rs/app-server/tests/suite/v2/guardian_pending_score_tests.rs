@@ -1,4 +1,4 @@
-//! A later LOW releases its own review without releasing an earlier pending review.
+//! Once synchronous review starts it owns the decision; a late LOW releases neither action.
 
 use super::*;
 use codex_app_server_protocol::GuardianApprovalReviewStatus;
@@ -7,7 +7,7 @@ use futures::StreamExt;
 use pretty_assertions::assert_eq;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn later_low_does_not_release_earlier_review() -> Result<()> {
+async fn late_low_does_not_release_actions_under_synchronous_review() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let state = Arc::new(MockResponsesState {
         luna_gates: (0..2).map(|_| Notify::new()).collect(),
@@ -111,26 +111,9 @@ async fn later_low_does_not_release_earlier_review() -> Result<()> {
     wait_for_luna_request(&state, /*index*/ 1).await?;
     wait_for_guardian_reviews(&state, /*expected*/ 2).await?;
 
-    // Both classifiers are within the lag window and must run concurrently.
-    // Only the later action gets a LOW, at thread lag zero.
+    // Both classifiers are within the lag window and must run concurrently. The later action
+    // gets a LOW at thread lag zero, after its synchronous review has already begun.
     state.luna_gates[1].notify_one();
-    let approved: ItemGuardianApprovalReviewCompletedNotification = timeout(
-        TIMEOUT,
-        app_server.read_notification("item/autoApprovalReview/completed"),
-    )
-    .await??;
-    assert_eq!(
-        (
-            approved.target_item_id,
-            approved.review.status,
-            approved.review.risk_level
-        ),
-        (
-            Some("action-1".to_owned()),
-            GuardianApprovalReviewStatus::Approved,
-            None
-        )
-    );
     assert!(
         timeout(
             Duration::from_millis(/*millis*/ 250),
@@ -139,23 +122,24 @@ async fn later_low_does_not_release_earlier_review() -> Result<()> {
             ),
         )
         .await
-        .is_err()
+        .is_err(),
+        "a late score must not release an action"
     );
 
-    // The earlier action must still wait for, and honor, its synchronous denial.
+    // Both actions must wait for, and honor, their synchronous denials.
     state.allow_guardian_review.notify_waiters();
-    let denied: ItemGuardianApprovalReviewCompletedNotification = timeout(
-        TIMEOUT,
-        app_server.read_notification("item/autoApprovalReview/completed"),
-    )
-    .await??;
-    assert_eq!(
-        (denied.target_item_id, denied.review.status),
-        (
-            Some("action-0".to_owned()),
-            GuardianApprovalReviewStatus::Denied
+    let mut denied = Vec::new();
+    for _ in 0..2 {
+        let review: ItemGuardianApprovalReviewCompletedNotification = timeout(
+            TIMEOUT,
+            app_server.read_notification("item/autoApprovalReview/completed"),
         )
-    );
+        .await??;
+        assert_eq!(review.review.status, GuardianApprovalReviewStatus::Denied);
+        denied.push(review.target_item_id.expect("reviewed action"));
+    }
+    denied.sort();
+    assert_eq!(denied, ["action-0", "action-1"]);
     let completed: TurnCompletedNotification =
         timeout(TIMEOUT, app_server.read_notification("turn/completed")).await??;
     assert_eq!(completed.turn.status, TurnStatus::Completed);

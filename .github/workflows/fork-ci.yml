@@ -156,6 +156,8 @@ jobs:
             test(durable_identity) |
             test(a_configured_key_can_prewarm_its_reviewer) |
             test(only_a_local_provider_can_score_without_a_credential) |
+            test(openai_classifier_ignores_the_catalog_approval_reviewer) |
+            test(a_model_policy_can_enable_scoring_without_the_legacy_feature) |
             test(non_utf8_cwd_preserves_approval_routing)'
           just test --locked --target '${{ matrix.target }}' \
             -p codex-core -p codex-guardian-v2 -p codex-guardian-reviewer \
@@ -171,7 +173,7 @@ jobs:
           just test --locked --target '${{ matrix.target }}' -p codex-core --test all \
             --test-threads 2 -E "$core_filter"
           just test --locked --target '${{ matrix.target }}' -p codex-app-server --test all \
-            --test-threads 2 -E 'test(/conversation_classifier_preserves_approval_matrix::(low|resume)$/) | test(guardian_v2_low_scores_require_current_authorization) | test(synchronous_cua_call_consumes_the_initial_call_allowance)'
+            --test-threads 2 -E 'test(/suite::v2::guardian/) - test(reviews_sequential_batches_without_execution)'
       - name: Verify AgentRoute launcher override startup
         run: |
           just test --locked --target '${{ matrix.target }}' \

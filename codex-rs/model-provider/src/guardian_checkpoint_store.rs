@@ -28,6 +28,7 @@ use crate::static_guardian_credential::push_field;
 
 const SERVICE: &str = "Codex Guardian Checkpoints";
 const VERSION: u8 = 1;
+const TEST_STORE_ENV_VAR: &str = "CODEX_TEST_GUARDIAN_CHECKPOINT_STORE";
 /// A locked store can wait for the user. Compaction and resume must not.
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Transport tuning that selects neither a destination nor an account.
@@ -145,11 +146,20 @@ pub struct GuardianCheckpointStore {
 }
 
 impl GuardianCheckpointStore {
-    /// Use the operating system's secure store. Debug builds have none, which keeps test runs
-    /// out of the developer's keychain and leaves their checkpoints unattributed after restart.
+    /// Use the operating system's secure store. Debug builds never touch it, which keeps test
+    /// runs out of the developer's keychain. Their checkpoints stay unattributed after restart
+    /// unless a test names a directory to use instead. Release builds ignore that variable.
     pub fn platform(codex_home: &Path) -> Self {
         if cfg!(debug_assertions) {
-            Self::from_store(/*store*/ None)
+            match std::env::var_os(TEST_STORE_ENV_VAR) {
+                Some(directory) => Self::with_keyring(
+                    codex_home,
+                    Arc::new(codex_keyring_store::tests::FileKeyringStore::new(
+                        directory.into(),
+                    )),
+                ),
+                None => Self::from_store(/*store*/ None),
+            }
         } else {
             Self::with_keyring(codex_home, Arc::new(DefaultKeyringStore))
         }

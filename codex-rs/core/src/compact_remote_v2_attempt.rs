@@ -283,7 +283,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
     let mut audio_retries = 0;
     let mut retried_file = false;
     let RemoteCompactionV2Output {
-        credential,
+        checkpoint_transport,
         mut compaction_output,
         response_id,
         token_usage,
@@ -403,28 +403,30 @@ pub(super) async fn run_remote_compact_v2_attempt(
     sess.assign_missing_response_item_id(&mut compaction_output);
     // A compactor can return a new item after receiving an older opaque summary.
     // Attribute that output only if every opaque ancestor has the same live owner.
-    let checkpoint_account = credential
-        .filter(|credential| {
+    let checkpoint_account = checkpoint_transport
+        .filter(|(credential, destination)| {
             compaction_output.id().is_some()
                 && prompt_input.iter().all(|item| {
                     !matches!(
                         item,
                         ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
                     ) || parent_checkpoint_account.as_ref().is_some_and(|proof| {
-                        proof.recognizes(
-                            item,
-                            &step_context.model_provider_id,
-                            &step_context.model_provider,
-                            credential,
-                        )
+                        &proof.destination == destination
+                            && proof.recognizes(
+                                item,
+                                &step_context.model_provider_id,
+                                &step_context.model_provider,
+                                credential,
+                            )
                     })
                 })
         })
-        .map(|credential| CompactionCheckpointAccount {
+        .map(|(credential, destination)| CompactionCheckpointAccount {
             item: Arc::new(compaction_output.clone()),
             provider_id: step_context.model_provider_id.clone(),
             provider: Arc::clone(&step_context.model_provider),
             credential,
+            destination,
         });
     Ok(RemoteCompactV2Attempt {
         checkpoint_account,

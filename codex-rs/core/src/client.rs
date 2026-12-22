@@ -385,6 +385,7 @@ pub(crate) struct QuoteGuardianReplies;
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     required_auth_owner: Option<Arc<RequiredModelAuthOwner>>,
+    required_checkpoint_destination: Option<Arc<codex_model_provider::CheckpointDestination>>,
     required_static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     guardian_bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     external_guardian_actor_bridge: Option<Arc<ExternalGuardianActorBridge>>,
@@ -1092,6 +1093,7 @@ impl ModelClient {
             && !memory_consolidation;
         Self {
             required_auth_owner: None,
+            required_checkpoint_destination: None,
             required_static_guardian_credential: None,
             guardian_bridge_review: None,
             external_guardian_actor_bridge: None,
@@ -1177,6 +1179,8 @@ impl ModelClient {
         self.event_sender = Some(event_sender);
         self.codex_responses_headers = thread_extension_data.get::<CodexResponsesHeaders>();
         self.required_auth_owner = thread_extension_data.remove::<RequiredModelAuthOwner>();
+        self.required_checkpoint_destination =
+            thread_extension_data.remove::<codex_model_provider::CheckpointDestination>();
         self.required_static_guardian_credential = thread_extension_data
             .remove::<RequiredStaticGuardianCredential>()
             .map(|owner| owner.0.clone());
@@ -1387,6 +1391,7 @@ impl ModelClient {
         let include_attestation = provider.supports_attestation();
         let client = Self {
             required_auth_owner: self.required_auth_owner.clone(),
+            required_checkpoint_destination: self.required_checkpoint_destination.clone(),
             required_static_guardian_credential: self.required_static_guardian_credential.clone(),
             guardian_bridge_review: self.guardian_bridge_review.clone(),
             external_guardian_actor_bridge: self.external_guardian_actor_bridge.clone(),
@@ -2092,6 +2097,14 @@ impl ModelClient {
             .provider_client_setup(routing, &self.state.provider)
             .await?;
         self.check_required_auth_owner(setup.auth_owner.as_ref())?;
+        if let Some(expected) = &self.required_checkpoint_destination {
+            if expected.as_ref()
+                != &codex_model_provider::CheckpointDestination::from_resolved(&setup.api_provider)
+            {
+                return Err(CodexErr::TurnAborted);
+            }
+            setup.redirect_policy = ClientRedirectPolicy::Reject;
+        }
         if let Some(binding) = &self.required_auth_owner {
             setup.api_auth = Arc::new(OwnerBoundRequestAuth {
                 owner: binding.owner.clone(),
@@ -2187,6 +2200,29 @@ impl ModelClient {
             return Err(CodexErr::TurnAborted);
         }
         Ok(())
+    }
+
+    pub(crate) async fn resolved_checkpoint_transport(
+        &self,
+        provider: &SharedModelProvider,
+    ) -> Option<(
+        crate::context_manager::CompactionCredential,
+        codex_model_provider::CheckpointDestination,
+    )> {
+        use crate::context_manager::CompactionCredential;
+        let setup = self
+            .provider_client_setup(ClientRouting::Workspace, provider)
+            .await
+            .ok()?;
+        let credential = if let Some(owner) = setup.auth_owner.as_ref() {
+            CompactionCredential::Managed(owner.clone())
+        } else {
+            CompactionCredential::Static(setup.static_guardian_credential(provider.as_ref())?)
+        };
+        Some((
+            credential,
+            codex_model_provider::CheckpointDestination::from_resolved(&setup.api_provider),
+        ))
     }
 
     async fn provider_client_setup(
@@ -3231,6 +3267,9 @@ impl ResponsesHttpExecutor<'_> {
                     )
                     .await?;
             }
+            let checkpoint_destination = codex_model_provider::CheckpointDestination::from_resolved(
+                &client_setup.api_provider,
+            );
             let reviewer_auth = client_setup.api_auth;
             let reviewer_auth = match &self.client.external_guardian_actor_bridge {
                 Some(actor) => actor.guard_http_auth(reviewer_auth),
@@ -3268,6 +3307,7 @@ impl ResponsesHttpExecutor<'_> {
                         stream,
                         guardian_bridge_endpoint: bridge_endpoint,
                         checkpoint_auth_owner,
+                        checkpoint_destination,
                         static_guardian_credential,
                         wait_for_output: false,
                         telemetry: request_session_telemetry,
@@ -3451,6 +3491,9 @@ impl ModelClientSession {
             } else {
                 session_telemetry_for_request(session_telemetry, &request)
             };
+            let checkpoint_destination = codex_model_provider::CheckpointDestination::from_resolved(
+                &client_setup.api_provider,
+            );
             match self
                 .websocket_connection(WebsocketConnectParams {
                     session_telemetry,
@@ -3799,6 +3842,7 @@ impl ModelClientSession {
                 stream: stream_result,
                 guardian_bridge_endpoint: None,
                 checkpoint_auth_owner: self.websocket_session.checkpoint_auth_owner.clone(),
+                checkpoint_destination,
                 static_guardian_credential: self
                     .websocket_session
                     .static_guardian_credential
@@ -4162,6 +4206,7 @@ pub(crate) struct OpenedModelResponse {
     stream: codex_api::ResponseStream,
     guardian_bridge_endpoint: Option<GuardianBridgeEndpoint>,
     checkpoint_auth_owner: Option<AuthOwner>,
+    checkpoint_destination: codex_model_provider::CheckpointDestination,
     static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     /// Defer provisional events until this attempt has output to publish.
     pub(crate) wait_for_output: bool,
@@ -4189,10 +4234,13 @@ impl OpenedModelResponse {
     }
 
     /// Return the account resolved by the successful transport attempt, if tracked.
-    pub(crate) fn checkpoint_credential(
+    pub(crate) fn checkpoint_transport(
         &self,
         provider: &SharedModelProvider,
-    ) -> Option<crate::context_manager::CompactionCredential> {
+    ) -> Option<(
+        crate::context_manager::CompactionCredential,
+        codex_model_provider::CheckpointDestination,
+    )> {
         use crate::context_manager::CompactionCredential;
         if !Arc::ptr_eq(&self.client.provider, provider) {
             return None;
@@ -4202,10 +4250,17 @@ impl OpenedModelResponse {
             .as_ref()
             .filter(|owner| owner.is_current())
         {
-            return Some(CompactionCredential::Managed(owner.clone()));
+            return Some((
+                CompactionCredential::Managed(owner.clone()),
+                self.checkpoint_destination.clone(),
+            ));
         }
-        self.static_guardian_credential(provider)
-            .map(CompactionCredential::Static)
+        self.static_guardian_credential(provider).map(|credential| {
+            (
+                CompactionCredential::Static(credential),
+                self.checkpoint_destination.clone(),
+            )
+        })
     }
 
     fn into_raw_stream(self) -> Result<ResponseStream> {

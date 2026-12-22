@@ -492,6 +492,9 @@ impl PreparedGuardianContext {
                 });
         }
         if let Some(proof) = checkpoint_account {
+            options
+                .thread_extension_init
+                .insert(proof.destination.clone());
             options.thread_extension_init.insert(proof);
         }
         if let Some(inference) = &self.inference {

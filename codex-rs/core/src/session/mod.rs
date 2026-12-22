@@ -1991,8 +1991,12 @@ impl Session {
                     .apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
                 if resumed_history.conversation_id == self.thread_id {
-                    self.restore_durable_guardian_checkpoint(&turn_context, &rollout_items)
-                        .await;
+                    self.restore_durable_guardian_checkpoint(
+                        &turn_context,
+                        &rollout_items,
+                        resumed_history.rollout_path,
+                    )
+                    .await;
                 }
 
                 // If resuming, warn when the last recorded model differs from the current one.
@@ -5417,6 +5421,13 @@ impl Session {
         // Wait for accepted updates to finish persisting, then keep later updates from
         // overtaking the current settings snapshot while its checkpoint is written.
         let _settings_guard = thread_settings::acquire_persistence_lock(self).await;
+        let publication = match self.reserve_guardian_checkpoint_publication().await {
+            Ok(publication) => publication,
+            Err(error) => {
+                tracing::warn!(%error, "could not retire the previous Guardian checkpoint generation");
+                return false;
+            }
+        };
         let observation_clock_floor_ms = match &self.realtime_history {
             Some(history) => history.lock().await.observation_clock.floor_ms(),
             None => None,
@@ -5606,9 +5617,13 @@ impl Session {
             self.emit_turn_item_started(turn_context, item).await;
         }
         let world_state_item = WorldStateItem::full(world_state_baseline.into_object());
-        let pending_checkpoint = self
-            .announce_guardian_checkpoint(&compacted_item, checkpoint_account)
-            .await;
+        let pending_checkpoint = match publication.as_ref() {
+            Some(publication) => {
+                self.announce_guardian_checkpoint(&compacted_item, checkpoint_account, publication)
+                    .await
+            }
+            None => None,
+        };
         let rollout_items = [
             RolloutItem::Compacted(Box::new(compacted_item)),
             RolloutItem::WorldState(world_state_item),
@@ -5617,9 +5632,9 @@ impl Session {
             RolloutItem::EventMsg(thread_settings::applied_event(self).await),
         ];
         if self.persist_rollout_items(&rollout_items).await
-            && let Some(pending) = pending_checkpoint
+            && let (Some(pending), Some(publication)) = (pending_checkpoint, publication)
         {
-            self.confirm_guardian_checkpoint(pending).await;
+            self.confirm_guardian_checkpoint(pending, publication).await;
         }
         {
             let mut state = self.state.lock().await;

@@ -20,7 +20,10 @@ fn managed(provider_id: &str, info: ModelProviderInfo, key: &str) -> CheckpointP
     ));
     let provider = create_model_provider(info, Some(manager));
     let owner = request_auth_owner(provider.as_ref()).unwrap();
-    CheckpointProducer::managed(provider_id, provider.as_ref(), &owner).unwrap()
+    let api =
+        crate::resolve_api_provider(provider.info(), Some(&CodexAuth::from_api_key(key))).unwrap();
+    let destination = CheckpointDestination::from_resolved(&api);
+    CheckpointProducer::managed(provider_id, provider.as_ref(), &owner, &destination).unwrap()
 }
 
 fn configured_info(key: &str) -> ModelProviderInfo {
@@ -35,7 +38,10 @@ fn configured_info(key: &str) -> ModelProviderInfo {
 fn configured(info: ModelProviderInfo) -> CheckpointProducer {
     let provider = create_model_provider(info, /*auth_manager*/ None);
     let credential = StaticGuardianCredential::capture(provider.as_ref()).unwrap();
-    CheckpointProducer::configured_key("azure", provider.as_ref(), &credential).unwrap()
+    let api = crate::resolve_api_provider(provider.info(), /*auth*/ None).unwrap();
+    let destination = CheckpointDestination::from_resolved(&api);
+    CheckpointProducer::configured_key("azure", provider.as_ref(), &credential, &destination)
+        .unwrap()
 }
 
 fn account(key: &str) -> CheckpointProducer {
@@ -49,7 +55,9 @@ fn claim(content: &str) -> CheckpointClaim {
 fn claim_in(thread_id: &str, content: &str) -> CheckpointClaim {
     CheckpointClaim::new(
         thread_id.to_owned(),
-        &json!({"replacement_history": [content], "window_id": "window-1"}),
+        b"generation-1",
+        &serde_json::to_vec(&json!({"replacement_history": [content], "window_id": "window-1"}))
+            .unwrap(),
     )
 }
 
@@ -165,7 +173,8 @@ async fn copied_altered_and_rolled_back_checkpoints_do_not_verify() {
         (
             CheckpointClaim::new(
                 THREAD.to_owned(),
-                &json!({"replacement_history": ["second"], "window_id": "window-2"}),
+                b"generation-1",
+                br#"{"replacement_history":["second"],"window_id":"window-2"}"#,
             ),
             "moved to another window",
         ),
@@ -361,14 +370,20 @@ async fn stored_entries_and_debug_output_reveal_no_account_or_key() {
 }
 
 #[tokio::test]
-async fn deleting_a_thread_forgets_its_anchor() {
+async fn deleting_a_thread_forgets_its_anchor_and_generation() {
     let home = tempfile::tempdir().unwrap();
     let store = restarted(home.path(), &MockKeyringStore::default());
-    record(&store, &claim("opaque"), account("key-a")).await;
+    let thread_id = ThreadId::new();
+    let generation_path = store.generation_path(thread_id);
+    std::fs::create_dir_all(generation_path.parent().unwrap()).unwrap();
+    std::fs::write(&generation_path, b"generation-1").unwrap();
+    let claim = claim_in(&thread_id.to_string(), "opaque");
+    record(&store, &claim, account("key-a")).await;
     store
-        .forget(vec!["never-anchored".to_owned(), THREAD.to_owned()])
+        .forget(vec![ThreadId::new().to_string(), thread_id.to_string()])
         .await;
-    assert!(!store.verify(&claim("opaque"), account("key-a")).await);
+    assert!(!generation_path.exists());
+    assert!(!store.verify(&claim, account("key-a")).await);
 }
 
 /// Uses the real secure store of the machine running it, so it only runs on request.
@@ -385,4 +400,58 @@ async fn platform_secure_store_round_trips() {
     DefaultKeyringStore
         .delete(SERVICE, &key_account(&open()))
         .unwrap();
+}
+
+#[tokio::test]
+async fn unchanged_workspace_account_cannot_verify_a_checkpoint_on_another_backend() {
+    use codex_login::WorkspaceRouting;
+
+    let home = tempfile::tempdir().unwrap();
+    let keyring = MockKeyringStore::default();
+    let auth = CodexAuth::from_api_key("issuing-key");
+    let manager = codex_login::test_support::auth_manager_from_optional_auth(Some(auth.clone()));
+    let provider = create_model_provider(managed_info(), Some(manager));
+    let owner = request_auth_owner(provider.as_ref()).unwrap();
+    let producer = |origin: &str, override_value: &str| {
+        let mut resolved = crate::resolve_api_provider(provider.info(), Some(&auth)).unwrap();
+        crate::workspace_routing::apply_workspace_routing(
+            &mut resolved,
+            WorkspaceRouting {
+                chatgpt_account_id: "workspace-account".to_owned(),
+                backend_origin: origin.to_owned(),
+                account_routing_override: override_value.to_owned(),
+            },
+        )
+        .unwrap();
+        CheckpointProducer::managed(
+            "openai",
+            provider.as_ref(),
+            &owner,
+            &CheckpointDestination::from_resolved(&resolved),
+        )
+        .unwrap()
+    };
+    let backend_a = "https://backend-a.example.invalid";
+    let checkpoint = claim("opaque routed checkpoint");
+    record(
+        &restarted(home.path(), &keyring),
+        &checkpoint,
+        producer(backend_a, "us"),
+    )
+    .await;
+    let store = restarted(home.path(), &keyring);
+    assert!(store.verify(&checkpoint, producer(backend_a, "us")).await);
+    assert!(
+        !store
+            .verify(&checkpoint, producer(backend_a, "us_cr"))
+            .await
+    );
+    assert!(
+        !store
+            .verify(
+                &checkpoint,
+                producer("https://backend-b.example.invalid", "us")
+            )
+            .await
+    );
 }

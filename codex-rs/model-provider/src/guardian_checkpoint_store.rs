@@ -8,6 +8,7 @@
 //! the checkpoint unattributed.
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -17,6 +18,7 @@ use codex_keyring_store::DefaultKeyringStore;
 use codex_keyring_store::KeyringStore;
 use codex_login::AuthOwner;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_protocol::ThreadId;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -27,7 +29,7 @@ use crate::provider_uses_first_party_auth_path;
 use crate::static_guardian_credential::push_field;
 
 const SERVICE: &str = "Codex Guardian Checkpoints";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const TEST_STORE_ENV_VAR: &str = "CODEX_TEST_GUARDIAN_CHECKPOINT_STORE";
 /// A locked store can wait for the user. Compaction and resume must not.
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +41,41 @@ const TRANSPORT_FIELDS: [&str; 5] = [
     "websocket_connect_timeout_ms",
     "supports_websockets",
 ];
+
+/// The effective destination of a Responses request after provider routing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckpointDestination(Vec<u8>);
+
+impl std::fmt::Debug for CheckpointDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckpointDestination")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CheckpointDestination {
+    pub fn from_resolved(provider: &codex_api::Provider) -> Self {
+        let mut material = Vec::new();
+        push_field(
+            &mut material,
+            provider.base_url.trim_end_matches('/').as_bytes(),
+        );
+        push_field(
+            &mut material,
+            provider
+                .headers
+                .get(crate::ACCOUNT_ROUTING_HEADER)
+                .map_or(&[], http::HeaderValue::as_bytes),
+        );
+        let mut query: Vec<_> = provider.query_params.iter().flatten().collect();
+        query.sort_unstable();
+        for (name, value) in query {
+            push_field(&mut material, name.as_bytes());
+            push_field(&mut material, value.as_bytes());
+        }
+        Self(material)
+    }
+}
 
 /// The provider destination and credential that produced a checkpoint. It can contain a key.
 #[derive(Clone)]
@@ -56,6 +93,7 @@ impl CheckpointProducer {
         provider_id: &str,
         provider: &dyn ModelProvider,
         owner: &AuthOwner,
+        resolved: &CheckpointDestination,
     ) -> Option<Self> {
         let info = provider.info();
         if provider.runtime_auth().is_some()
@@ -65,6 +103,7 @@ impl CheckpointProducer {
             return None;
         }
         let mut material = destination(provider_id, info)?;
+        push_field(&mut material, &resolved.0);
         push_field(&mut material, b"managed");
         for field in owner.durable_identity()?.fields() {
             push_field(&mut material, field);
@@ -77,8 +116,10 @@ impl CheckpointProducer {
         provider_id: &str,
         provider: &dyn ModelProvider,
         credential: &StaticGuardianCredential,
+        resolved: &CheckpointDestination,
     ) -> Option<Self> {
         let mut material = destination(provider_id, provider.info())?;
+        push_field(&mut material, &resolved.0);
         push_field(&mut material, b"configured-key");
         push_field(&mut material, &credential.durable_material(provider)?);
         Some(Self(material))
@@ -94,9 +135,10 @@ pub struct CheckpointClaim {
 
 impl CheckpointClaim {
     /// `checkpoint` is the complete saved record, including its context window lineage.
-    pub fn new(thread_id: String, checkpoint: &Value) -> Self {
+    pub fn new(thread_id: String, generation: &[u8], checkpoint: &[u8]) -> Self {
         let mut content = Vec::new();
-        push_canonical(&mut content, checkpoint);
+        push_field(&mut content, generation);
+        push_field(&mut content, checkpoint);
         Self { thread_id, content }
     }
 }
@@ -138,6 +180,7 @@ struct SecureStore {
 /// Records and verifies checkpoint producers through the platform secure store.
 #[derive(Clone)]
 pub struct GuardianCheckpointStore {
+    codex_home: PathBuf,
     store: Option<Arc<SecureStore>>,
     /// Serializes this process's read and write pairs for one thread.
     access: Arc<tokio::sync::Mutex<()>>,
@@ -158,11 +201,23 @@ impl GuardianCheckpointStore {
                         directory.into(),
                     )),
                 ),
-                None => Self::from_store(/*store*/ None),
+                None => Self::from_store(codex_home.to_path_buf(), /*store*/ None),
             }
         } else {
             Self::with_keyring(codex_home, Arc::new(DefaultKeyringStore))
         }
+    }
+
+    pub fn has_backend(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// The local publication generation is separate from the restorable rollout and is
+    /// authenticated by the secure-store anchor. Its absence always prevents verification.
+    pub fn generation_path(&self, thread_id: ThreadId) -> PathBuf {
+        self.codex_home
+            .join("guardian-checkpoint-generations")
+            .join(thread_id.to_string())
     }
 
     pub fn with_keyring(codex_home: &Path, keyring: Arc<dyn KeyringStore>) -> Self {
@@ -170,14 +225,18 @@ impl GuardianCheckpointStore {
             .canonicalize()
             .unwrap_or_else(|_| codex_home.to_path_buf());
         let digest = blake3::hash(home.to_string_lossy().as_bytes()).to_hex();
-        Self::from_store(Some(Arc::new(SecureStore {
-            keyring,
-            home: digest.chars().take(32).collect(),
-        })))
+        Self::from_store(
+            home,
+            Some(Arc::new(SecureStore {
+                keyring,
+                home: digest.chars().take(32).collect(),
+            })),
+        )
     }
 
-    fn from_store(store: Option<Arc<SecureStore>>) -> Self {
+    fn from_store(codex_home: PathBuf, store: Option<Arc<SecureStore>>) -> Self {
         Self {
+            codex_home,
             store,
             access: Arc::default(),
             unavailable: Arc::default(),
@@ -255,9 +314,17 @@ impl GuardianCheckpointStore {
         .unwrap_or(false)
     }
 
-    /// Drop the anchors of deleted threads.
+    /// Drop the generations and anchors of deleted threads.
     pub async fn forget(&self, thread_ids: Vec<String>) {
         let _access = self.access.lock().await;
+        for thread_id in &thread_ids {
+            if let Ok(id) = ThreadId::from_string(thread_id)
+                && let Err(error) = tokio::fs::remove_file(self.generation_path(id)).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "could not remove Guardian checkpoint generation");
+            }
+        }
         self.run(move |store| {
             for thread_id in thread_ids {
                 store

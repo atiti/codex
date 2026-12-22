@@ -299,7 +299,10 @@ async fn run_remote_compact_task_inner(
 }
 
 struct RemoteCompactionV2Output {
-    credential: Option<crate::context_manager::CompactionCredential>,
+    checkpoint_transport: Option<(
+        crate::context_manager::CompactionCredential,
+        codex_model_provider::CheckpointDestination,
+    )>,
     compaction_output: ResponseItem,
     response_id: String,
     token_usage: Option<TokenUsage>,
@@ -348,13 +351,13 @@ async fn run_remote_compaction_request_v2(
                 responses_metadata,
                 &trace,
             );
-            let mut credential = None;
+            let mut checkpoint_transport = None;
             let stream = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
                 stream = request.open(sess, step_context, &settings.model_info.slug, &cancellation, async {
                     let opened = send.await?;
-                    credential = opened.checkpoint_credential(&step_context.model_provider);
+                    checkpoint_transport = opened.checkpoint_transport(&step_context.model_provider);
                     Ok(opened)
                 }) => stream?,
             };
@@ -368,7 +371,7 @@ async fn run_remote_compaction_request_v2(
                 },
             )
             .await?;
-            output.credential = credential;
+            output.checkpoint_transport = checkpoint_transport;
             return Ok(output);
         }
         CompactionRequestTransport::Foreground(client_session, phase) => (client_session, *phase),
@@ -398,7 +401,7 @@ async fn run_remote_compaction_request_v2(
             responses_metadata,
             &trace,
         );
-        let mut credential = None;
+        let mut checkpoint_transport = None;
         let result = match request
             .open(
                 sess,
@@ -410,7 +413,8 @@ async fn run_remote_compaction_request_v2(
                         SamplingInterrupt::register(sess, turn_context, &interrupt_request).await?;
                     }
                     let opened = send.await?;
-                    credential = opened.checkpoint_credential(&step_context.model_provider);
+                    checkpoint_transport =
+                        opened.checkpoint_transport(&step_context.model_provider);
                     Ok(opened)
                 },
             )
@@ -425,7 +429,7 @@ async fn run_remote_compaction_request_v2(
             )
             .await
             .map(|mut output| {
-                output.credential = credential;
+                output.checkpoint_transport = checkpoint_transport;
                 output
             }),
             Err(err) => Err(err),
@@ -600,7 +604,7 @@ async fn collect_compaction_output(
         unreachable!("compaction output must exist when count is exactly one");
     };
     Ok(RemoteCompactionV2Output {
-        credential: None,
+        checkpoint_transport: None,
         compaction_output,
         response_id,
         token_usage: completed_token_usage,

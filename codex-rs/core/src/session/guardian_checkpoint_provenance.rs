@@ -5,6 +5,10 @@
 //! checkpoint and the account in use now reproduce the anchor. Failure never blocks compaction
 //! or resume. It leaves the checkpoint unattributed, so mandatory Guardian review stays closed.
 
+use std::io;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use codex_features::Feature;
@@ -15,12 +19,11 @@ use codex_model_provider::CheckpointClaim;
 use codex_model_provider::CheckpointProducer;
 use codex_model_provider::GuardianCheckpointStore;
 use codex_model_provider::PendingCheckpoint;
-use codex_model_provider::StaticGuardianCredential;
-use codex_model_provider::provider_uses_first_party_auth_path;
-use codex_model_provider::request_auth_owner;
-use codex_protocol::ThreadId;
-use codex_thread_store::LoadThreadHistoryParams;
-use codex_thread_store::ThreadStoreError;
+use codex_rollout::ReverseJsonlScanner;
+use codex_rollout::ScanOutcome;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use uuid::Uuid;
 
 use super::session::Session;
 use super::turn_context::TurnContext;
@@ -35,25 +38,65 @@ impl CompactionCheckpointAccount {
         let provider = self.provider.as_ref();
         match &self.credential {
             CompactionCredential::Managed(owner) => {
-                CheckpointProducer::managed(&self.provider_id, provider, owner)
+                CheckpointProducer::managed(&self.provider_id, provider, owner, &self.destination)
             }
-            CompactionCredential::Static(credential) => {
-                CheckpointProducer::configured_key(&self.provider_id, provider, credential)
-            }
+            CompactionCredential::Static(credential) => CheckpointProducer::configured_key(
+                &self.provider_id,
+                provider,
+                credential,
+                &self.destination,
+            ),
         }
     }
 }
 
-/// The whole record is bound, so retained instructions and window lineage are covered too.
-fn claim(thread_id: ThreadId, saved: &CompactedItem) -> Option<CheckpointClaim> {
-    let checkpoint = serde_json::to_value(saved).ok()?;
-    Some(CheckpointClaim::new(thread_id.to_string(), &checkpoint))
+/// The generation is kept outside the rollout. A keyring failure can leave the old
+/// anchor intact, but publishing another checkpoint must first retire its generation.
+pub(super) struct CheckpointPublication {
+    path: PathBuf,
+    generation: [u8; 16],
 }
 
-/// Describe a record as it will read back, since optional fields can normalize when saved.
-fn claim_before_saving(thread_id: ThreadId, record: &CompactedItem) -> Option<CheckpointClaim> {
-    let saved = serde_json::from_str(&serde_json::to_string(record).ok()?).ok()?;
-    claim(thread_id, &saved)
+fn write_generation(path: &Path, generation: &[u8; 16]) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing generation directory"))?;
+    std::fs::create_dir_all(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(generation)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(directory)?.sync_all()?;
+        if let Some(home) = directory.parent() {
+            std::fs::File::open(home)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SavedRolloutPayload {
+    #[serde(rename = "type")]
+    kind: String,
+    payload: Box<RawValue>,
+}
+
+fn read_checkpoint_payload(path: &Path) -> io::Result<Option<Box<RawValue>>> {
+    let reader = codex_rollout::open_rollout_seekable_reader(path, || false)?;
+    let mut scanner = ReverseJsonlScanner::new(reader)?;
+    while let Some(outcome) = scanner.scan_next::<SavedRolloutPayload>()? {
+        match outcome {
+            ScanOutcome::Parsed(saved) if saved.kind == "compacted" => {
+                return Ok(Some(saved.payload));
+            }
+            ScanOutcome::Parsed(_) => {}
+            // Corrupt suffix history cannot establish which checkpoint was last published.
+            ScanOutcome::Rejected(error) => return Err(io::Error::other(error)),
+        }
+    }
+    Ok(None)
 }
 
 fn latest_checkpoint(items: &[RolloutItem]) -> Option<&CompactedItem> {
@@ -71,53 +114,87 @@ impl Session {
             .get_or_init(|| GuardianCheckpointStore::platform(&codex_home))
     }
 
-    /// Call before publishing `record`, so a crash cannot leave a published checkpoint that an
-    /// older anchor appears to describe.
+    /// Advance the generation before installing or publishing any local checkpoint, including
+    /// ones with no producer proof. The thread writer serializes publication across processes.
+    pub(super) async fn reserve_guardian_checkpoint_publication(
+        &self,
+    ) -> io::Result<Option<CheckpointPublication>> {
+        let Some(live) = self.live_thread() else {
+            return Ok(None);
+        };
+        if self
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .trusted_guardian_reviewer
+        {
+            return Ok(None);
+        }
+        let store = self.guardian_checkpoint_store().await;
+        let marker = store.generation_path(self.thread_id);
+        if !(self.enabled(Feature::GuardianApproval) && store.has_backend())
+            && !tokio::fs::try_exists(&marker).await?
+        {
+            return Ok(None);
+        }
+        let Some(path) = live.local_rollout_path().await.map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let generation = *Uuid::new_v4().as_bytes();
+        tokio::task::spawn_blocking(move || write_generation(&marker, &generation)).await??;
+        Ok(Some(CheckpointPublication { path, generation }))
+    }
+
     pub(super) async fn announce_guardian_checkpoint(
         &self,
         record: &CompactedItem,
         proof: Option<CompactionCheckpointAccount>,
+        publication: &CheckpointPublication,
     ) -> Option<PendingCheckpoint> {
-        if self.live_thread().is_none() || !self.enabled(Feature::GuardianApproval) {
+        if !self.enabled(Feature::GuardianApproval) {
             return None;
         }
         let producer = proof?.durable_producer()?;
-        let claim = claim_before_saving(self.thread_id, record)?;
+        let payload = serde_json::to_vec(record).ok()?;
+        let claim = CheckpointClaim::new(
+            self.thread_id.to_string(),
+            &publication.generation,
+            &payload,
+        );
         self.guardian_checkpoint_store()
             .await
             .begin(&claim, producer)
             .await
     }
 
-    /// Commit after reading the checkpoint back from durable history. An interrupted commit is
-    /// completed on resume, so this does not hold the turn.
-    pub(super) async fn confirm_guardian_checkpoint(&self, pending: PendingCheckpoint) {
+    /// Commit only after matching the pending anchor to the raw payload read from the rollout.
+    pub(super) async fn confirm_guardian_checkpoint(
+        &self,
+        pending: PendingCheckpoint,
+        publication: CheckpointPublication,
+    ) {
         let store = self.guardian_checkpoint_store().await;
         let thread_store = Arc::clone(&self.services.thread_store);
         let thread_id = self.thread_id;
         self.services.runtime_handle.spawn(async move {
             let saved = async {
                 thread_store.flush_thread(thread_id).await.ok()?;
-                let params = LoadThreadHistoryParams {
-                    thread_id,
-                    include_archived: true,
-                };
-                // The newest context suffices and is the only reader for paginated threads.
-                let items = match thread_store.load_latest_model_context(params.clone()).await {
-                    Ok(context) => context.items,
-                    Err(ThreadStoreError::Unsupported { .. }) => {
-                        thread_store.load_history(params).await.ok()?.items
-                    }
-                    Err(_) => return None,
-                };
-                claim(thread_id, latest_checkpoint(&items)?)
+                let payload =
+                    tokio::task::spawn_blocking(move || read_checkpoint_payload(&publication.path))
+                        .await
+                        .ok()?
+                        .ok()??;
+                Some(CheckpointClaim::new(
+                    thread_id.to_string(),
+                    &publication.generation,
+                    payload.get().as_bytes(),
+                ))
             }
             .await;
-            let committed = match saved {
-                Some(saved) => store.commit(pending, &saved).await,
-                None => false,
-            };
-            if !committed {
+            if let Some(saved) = saved
+                && !store.commit(pending, &saved).await
+            {
                 tracing::debug!("Guardian checkpoint proof was not confirmed");
             }
         });
@@ -128,6 +205,7 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         items: &[RolloutItem],
+        rollout_path: Option<PathBuf>,
     ) {
         if !self.enabled(Feature::GuardianApproval) {
             return;
@@ -143,13 +221,37 @@ impl Session {
         else {
             return;
         };
-        let provider = turn_context.model_provider();
-        let credential = if provider_uses_first_party_auth_path(provider.info()) {
-            request_auth_owner(provider.as_ref()).map(CompactionCredential::Managed)
-        } else {
-            StaticGuardianCredential::capture(provider.as_ref()).map(CompactionCredential::Static)
+        let Some(rollout_path) = rollout_path else {
+            return;
         };
-        let Some(credential) = credential else {
+        let store = self.guardian_checkpoint_store().await;
+        let marker = store.generation_path(self.thread_id);
+        let Ok(generation) = tokio::fs::read(marker).await else {
+            return;
+        };
+        let Ok(generation) = <[u8; 16]>::try_from(generation) else {
+            return;
+        };
+        let Ok(Ok(Some(payload))) =
+            tokio::task::spawn_blocking(move || read_checkpoint_payload(&rollout_path)).await
+        else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<serde_json::Value>(payload.get())
+            .and_then(serde_json::from_value::<CompactedItem>)
+        else {
+            return;
+        };
+        if &saved != record {
+            return;
+        }
+        let provider = turn_context.model_provider();
+        let Some((credential, destination)) = self
+            .services
+            .model_client
+            .resolved_checkpoint_transport(&provider)
+            .await
+        else {
             return;
         };
         let proof = CompactionCheckpointAccount {
@@ -157,18 +259,17 @@ impl Session {
             provider_id: turn_context.model_provider_id(),
             provider,
             credential,
+            destination,
         };
-        let (Some(producer), Some(claim)) =
-            (proof.durable_producer(), claim(self.thread_id, record))
-        else {
+        let Some(producer) = proof.durable_producer() else {
             return;
         };
-        if self
-            .guardian_checkpoint_store()
-            .await
-            .verify(&claim, producer)
-            .await
-        {
+        let claim = CheckpointClaim::new(
+            self.thread_id.to_string(),
+            &generation,
+            payload.get().as_bytes(),
+        );
+        if store.verify(&claim, producer).await {
             // This rechecks the account and that replay kept this exact checkpoint.
             self.restore_guardian_checkpoint_account(proof).await;
         }

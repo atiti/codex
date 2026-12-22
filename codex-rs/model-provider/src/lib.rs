@@ -53,6 +53,7 @@ pub use codex_model_provider_info::RemoteCompactionSupport;
 pub use codex_protocol::account::ProviderAccount;
 pub use gateway_auth::GatewayAuthManager;
 pub use guardian_checkpoint_store::CheckpointClaim;
+pub use guardian_checkpoint_store::CheckpointDestination;
 pub use guardian_checkpoint_store::CheckpointProducer;
 pub use guardian_checkpoint_store::GuardianCheckpointStore;
 pub use guardian_checkpoint_store::PendingCheckpoint;

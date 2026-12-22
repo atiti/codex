@@ -4051,6 +4051,9 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     let mut stream = super::OpenedModelResponse {
         guardian_bridge_endpoint: None,
         checkpoint_auth_owner: None,
+        checkpoint_destination: codex_model_provider::CheckpointDestination::from_resolved(
+            &test_model_provider().api_provider().await?,
+        ),
         static_guardian_credential: None,
         wait_for_output: false,
         stream: codex_api::ResponseStream {
@@ -4339,4 +4342,88 @@ fn reasoning_update_filter_handles_unknown_custom_and_ultra_efforts() {
     let mut unknown = input.clone();
     super::filter_reasoning_updates_for_model(&mut unknown, &model);
     assert_eq!(unknown, input);
+}
+
+#[tokio::test]
+async fn guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend() {
+    use codex_login::WorkspaceRouting;
+    use codex_login::WorkspaceRoutingRequest;
+    use codex_login::WorkspaceRoutingResolver;
+
+    struct Routing(&'static str);
+    impl WorkspaceRoutingResolver for Routing {
+        fn resolve(
+            &self,
+            _request: WorkspaceRoutingRequest,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = std::io::Result<Option<WorkspaceRouting>>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(Some(WorkspaceRouting {
+                    chatgpt_account_id: "account_id".into(),
+                    backend_origin: self.0.into(),
+                    account_routing_override: "NO_CONSTRAINT".into(),
+                }))
+            })
+        }
+    }
+
+    let manager =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider = create_model_provider(
+        ModelProviderInfo::create_openai_provider(/*base_url*/ None),
+        Some(Arc::clone(&manager)),
+    );
+    let backend_a: Arc<dyn WorkspaceRoutingResolver> =
+        Arc::new(Routing("https://backend-a.example.invalid"));
+    manager.set_workspace_routing_resolver(Arc::downgrade(&backend_a));
+    let before = client
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await
+        .unwrap();
+    let owner = before.auth_owner.expect("verified issuing account");
+    assert!(
+        before
+            .api_provider
+            .base_url
+            .starts_with("https://backend-a.example.invalid/")
+    );
+    client.required_checkpoint_destination = Some(Arc::new(
+        codex_model_provider::CheckpointDestination::from_resolved(&before.api_provider),
+    ));
+    client.required_auth_owner = Some(Arc::new(super::RequiredModelAuthOwner {
+        owner,
+        replays_opaque_checkpoint: true,
+    }));
+    assert!(
+        client
+            .current_client_setup(super::ClientRouting::Workspace)
+            .await
+            .is_ok()
+    );
+
+    let backend_b: Arc<dyn WorkspaceRoutingResolver> =
+        Arc::new(Routing("https://backend-b.example.invalid"));
+    manager.set_workspace_routing_resolver(Arc::downgrade(&backend_b));
+    let resolved = client
+        .provider_client_setup(super::ClientRouting::Workspace, &client.state.provider)
+        .await
+        .unwrap();
+    assert!(
+        resolved
+            .api_provider
+            .base_url
+            .starts_with("https://backend-b.example.invalid/")
+    );
+    assert!(matches!(
+        client
+            .current_client_setup(super::ClientRouting::Workspace)
+            .await,
+        Err(error) if matches!(error.details(), CodexErrorDetails::TurnAborted)
+    ));
 }

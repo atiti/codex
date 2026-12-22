@@ -152,6 +152,7 @@ pub(crate) struct CompactionCheckpointAccount {
     pub(crate) provider_id: String,
     pub(crate) provider: codex_model_provider::SharedModelProvider,
     pub(crate) credential: CompactionCredential,
+    pub(crate) destination: codex_model_provider::CheckpointDestination,
 }
 
 impl CompactionCheckpointAccount {

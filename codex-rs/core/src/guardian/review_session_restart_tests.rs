@@ -24,6 +24,7 @@ struct SavedKeyring {
     entries: Arc<Mutex<BTreeMap<String, String>>>,
     /// Stops a commit the way a process exit does, after its checkpoint was published.
     interrupts_commits: Arc<AtomicBool>,
+    rejects_anchor_writes: Arc<AtomicBool>,
 }
 
 impl SavedKeyring {
@@ -43,7 +44,9 @@ impl KeyringStore for SavedKeyring {
     }
 
     fn save(&self, _: &str, account: &str, value: &str) -> Result<(), CredentialStoreError> {
-        if value.contains("committed") && self.interrupts_commits.load(Ordering::SeqCst) {
+        if account.starts_with("anchor|") && self.rejects_anchor_writes.load(Ordering::SeqCst)
+            || value.contains("committed") && self.interrupts_commits.load(Ordering::SeqCst)
+        {
             let error = keyring::Error::Invalid("process".into(), "exited".into());
             return Err(CredentialStoreError::new(error));
         }
@@ -261,7 +264,9 @@ enum Restart {
     ChangedDestination,
     AlteredCheckpoint,
     AlteredInstruction,
+    ReformattedCheckpoint,
     RolledBack,
+    RolledBackAfterFailedAnchor,
     LostSecureStore,
 }
 
@@ -274,7 +279,9 @@ enum Restart {
 #[test_case(Restart::ChangedDestination, false; "changed destination")]
 #[test_case(Restart::AlteredCheckpoint, false; "altered checkpoint")]
 #[test_case(Restart::AlteredInstruction, false; "altered retained instruction")]
+#[test_case(Restart::ReformattedCheckpoint, false; "equal parsed checkpoint with different saved bytes")]
 #[test_case(Restart::RolledBack, false; "rolled back to an earlier checkpoint")]
+#[test_case(Restart::RolledBackAfterFailedAnchor, false; "rollback after failed anchor write")]
 #[test_case(Restart::LostSecureStore, false; "lost secure store")]
 #[tokio::test]
 async fn restarted_session_reviews_only_its_own_verified_checkpoint(
@@ -297,16 +304,32 @@ async fn restarted_session_reviews_only_its_own_verified_checkpoint(
     running.session().flush_rollout().await.unwrap();
     let rollout = running.thread.rollout_path().unwrap();
     let after_first = std::fs::read(&rollout).unwrap();
-    running.compact(&server, "second").await;
-    let committed = async {
-        while !keyring.anchors().iter().all(|a| a.contains("committed")) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let wait_for_new_anchor = |previous: Vec<String>| {
+        let keyring = keyring.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let saved = keyring.anchors();
+                    if saved.len() == 1 && saved != previous && saved[0].contains("committed") {
+                        break saved;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a checkpoint read back from disk commits its anchor")
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(20), committed)
-        .await
-        .expect("a checkpoint read back from disk commits its anchor");
-    assert_eq!(keyring.anchors().len(), 1, "one anchor per thread");
+    let first_anchor = wait_for_new_anchor(Vec::new()).await;
+    if restart == Restart::RolledBackAfterFailedAnchor {
+        keyring.rejects_anchor_writes.store(true, Ordering::SeqCst);
+    }
+    running.compact(&server, "second").await;
+    if restart == Restart::RolledBackAfterFailedAnchor {
+        assert_eq!(keyring.anchors(), first_anchor);
+    } else {
+        wait_for_new_anchor(first_anchor).await;
+    }
     let rollout = running.close().await;
 
     let edit = |from: &str, to: &str| {
@@ -329,7 +352,20 @@ async fn restarted_session_reviews_only_its_own_verified_checkpoint(
         Restart::ChangedDestination => host.base_url = format!("{}/other/v1", server.uri()),
         Restart::AlteredCheckpoint => edit("opaque second", "opaque sec0nd"),
         Restart::AlteredInstruction => edit("Never alter", "Always alter"),
+        Restart::ReformattedCheckpoint => edit(
+            r#""type":"compacted","payload":{"message":"#,
+            r#""type":"compacted","payload":{ "message":"#,
+        ),
         Restart::RolledBack => std::fs::write(&rollout, after_first).unwrap(),
+        Restart::RolledBackAfterFailedAnchor => {
+            assert!(
+                std::fs::read_to_string(&rollout)
+                    .unwrap()
+                    .contains("opaque second")
+            );
+            std::fs::write(&rollout, after_first).unwrap();
+            keyring.rejects_anchor_writes.store(false, Ordering::SeqCst);
+        }
         Restart::LostSecureStore => host.keyring = Some(SavedKeyring::default()),
     }
 

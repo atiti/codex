@@ -172,7 +172,8 @@ pub(super) async fn rebind_classifier(
             config.guardian_policy_revision,
             startup.metrics.clone(),
             Some(Arc::new(binding.clone())),
-        ),
+        )
+        .continuing(store),
     );
     ConversationBackend::for_turn(store, turn_store)
         .filter(|cache| cache.accepts_binding(Some(binding)))

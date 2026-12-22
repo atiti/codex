@@ -29,11 +29,13 @@ use super::authorization::ScoreAuthorization;
 use super::classification::Classification;
 use super::config::GuardianV2Config;
 use super::conversation::ConversationBackend;
+use super::conversation::ThreadActions;
 use super::coverage::background_scoring_allowed;
 use super::coverage::scores_tool;
 use super::extension::GuardianV2Extension;
 use super::metrics::record_classification;
 use super::parent_compaction::requires_synchronous_review;
+use super::score::ActionState;
 use codex_protocol::openai_models::GuardianUnscoredAction as UnscoredAction;
 
 impl GuardianV2Extension {
@@ -62,6 +64,27 @@ impl GuardianV2Extension {
         let Some(guardian_config) = input.thread_store.get::<GuardianV2Config>() else {
             return;
         };
+        let is_js_execution = input.mcp_tool.is_some_and(|tool| {
+            let info = tool.tool_info();
+            is_node_repl_backed_connector(info.server_name(), info.connector_id.as_deref())
+                && if info.server_name() == "codex_apps" {
+                    info.tool
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("_codex_apps"))
+                        .and_then(|meta| meta.get("resource_uri"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|uri| uri.trim_matches('/').rsplit('/').next())
+                        == Some("js")
+                } else {
+                    info.tool.name == "js"
+                }
+        });
+        // Count execution attempts even when policy disables background scoring or no route can
+        // score them. Every attempt uses up the first-call allowance.
+        if is_js_execution && let Some(actions) = input.thread_store.get::<ThreadActions>() {
+            ActionState::observe_js_execution(&actions.0);
+        }
         let existing = ConversationBackend::for_turn(input.thread_store, input.turn_store);
         let conversation =
             if let Some(cache) = existing.filter(|cache| cache.accepts_binding(binding)) {
@@ -84,26 +107,6 @@ impl GuardianV2Extension {
             };
         let sampler = Arc::clone(&conversation.sampler);
         let score_progress = Arc::clone(&conversation.progress);
-        let is_js_execution = input.mcp_tool.is_some_and(|tool| {
-            let info = tool.tool_info();
-            is_node_repl_backed_connector(info.server_name(), info.connector_id.as_deref())
-                && if info.server_name() == "codex_apps" {
-                    info.tool
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.get("_codex_apps"))
-                        .and_then(|meta| meta.get("resource_uri"))
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|uri| uri.trim_matches('/').rsplit('/').next())
-                        == Some("js")
-                } else {
-                    info.tool.name == "js"
-                }
-        });
-        // Count execution attempts even when policy disables background scoring.
-        if is_js_execution {
-            score_progress.observe_js_execution();
-        }
         let Some(config) = input.turn_store.get::<codex_core::config::Config>() else {
             score_progress.clear_score();
             return;

@@ -83,6 +83,16 @@ pub(super) struct ActionState {
     updates: tokio::sync::watch::Sender<()>,
 }
 
+impl ActionState {
+    /// Setup/reset calls must not consume the first JS execution allowance.
+    pub(super) fn observe_js_execution(actions: &Mutex<Self>) {
+        let mut state = actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.js_executions = state.js_executions.saturating_add(/*rhs*/ 1);
+    }
+}
+
 /// A consistent view of the published score and the observations it covers.
 #[derive(Debug, PartialEq)]
 pub(super) struct CachedScore {
@@ -123,15 +133,6 @@ impl GuardianV2ScoreProgress {
         state.wrapper_lag.record(input, index);
         state.updates.send_replace(());
         index
-    }
-
-    pub(super) fn observe_js_execution(&self) {
-        // Setup/reset calls must not consume the first JS execution allowance.
-        let mut state = self
-            .actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.js_executions = state.js_executions.saturating_add(/*rhs*/ 1);
     }
 
     pub(super) fn invalidate(&self, index: usize) {

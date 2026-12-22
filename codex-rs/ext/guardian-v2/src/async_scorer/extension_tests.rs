@@ -1626,6 +1626,33 @@ async fn contributor_fails_closed_when_luna_classification_fails() -> Result<()>
     fixture.assert_fails_closed("scoring_failure").await
 }
 
+#[test]
+fn replacing_a_route_does_not_renew_the_first_computer_use_call() {
+    let store = ExtensionData::new("thread");
+    let backend = || {
+        ConversationBackend::new(
+            Arc::new(LunaSampler::new(
+                crate::async_scorer::sampler::tests::sampler_config("http://127.0.0.1:1".into()),
+            )),
+            /*revision*/ 0,
+            /*metrics*/ None,
+            Some(test_binding(&store)),
+        )
+    };
+    let first = backend();
+    let old_progress = Arc::clone(&first.progress);
+    ConversationBackend::install(&store, first);
+    crate::async_scorer::score::ActionState::observe_js_execution(&old_progress.actions);
+
+    let replacement = backend().continuing(&store);
+    let progress = Arc::clone(&replacement.progress);
+    ConversationBackend::install(&store, replacement);
+    crate::async_scorer::score::ActionState::observe_js_execution(&progress.actions);
+    let cached = progress.inspect(/*call_id*/ None);
+    assert_eq!(cached.js_executions, 2);
+    assert_eq!(cached.action_risk, None, "scores never cross routes");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -1654,7 +1681,7 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
     let old_turn = ExtensionData::new("old-turn");
     old_turn.insert_arc(store.get::<Config>().unwrap());
     let old_backend = ConversationBackend::for_turn(store, &old_turn).unwrap();
-    old_backend.progress.observe_js_execution();
+    crate::async_scorer::score::ActionState::observe_js_execution(&old_backend.progress.actions);
     let executions = old_backend.progress.inspect(/*call_id*/ None).js_executions;
     let mut config = store.get::<Config>().unwrap().as_ref().clone();
     config.guardian_policy_revision = 1;
@@ -1668,7 +1695,7 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
         new_backend.progress.inspect(/*call_id*/ None).js_executions,
         executions
     );
-    old_backend.progress.observe_js_execution();
+    crate::async_scorer::score::ActionState::observe_js_execution(&old_backend.progress.actions);
     assert_eq!(
         new_backend.progress.inspect(/*call_id*/ None).js_executions,
         executions + 1
@@ -3272,7 +3299,7 @@ async fn initial_computer_use_requires_permissions_and_the_original_backend() ->
     store.insert(model);
     let binding = test_binding(store);
     let backend = ConversationBackend::for_turn(store, &turn_store).expect("score backend");
-    backend.progress.observe_js_execution();
+    crate::async_scorer::score::ActionState::observe_js_execution(&backend.progress.actions);
     // Exercise the initial CUA exception. A normal low-risk score cannot
     // authorize this action.
     set_cached_score(
@@ -3448,7 +3475,7 @@ async fn incompatible_compaction_blocks_cached_score_and_initial_cua_allowance()
         }));
         thread_store.insert(config);
         if computer_use_only {
-            progress.observe_js_execution();
+            crate::async_scorer::score::ActionState::observe_js_execution(&progress.actions);
         }
         assert_eq!(
             cached_approval(

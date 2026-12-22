@@ -39,6 +39,7 @@ use super::sampler::LunaSamplerError;
 use super::sampler::LunaSamplingRequest;
 use super::sampler::RetainedHistory;
 use super::sampler::SampledScore;
+use super::score::ActionState;
 use super::score::GuardianV2ScoreProgress;
 use super::score::PendingScore;
 use super::transcript::CollectedTranscript;
@@ -112,6 +113,10 @@ struct ReuseKey {
     instructions: RenderedFragment,
 }
 
+/// Actions seen on this thread. They outlive any one classifier route, so switching the model,
+/// provider or account cannot renew the unreviewed first computer-use call.
+pub(super) struct ThreadActions(pub(super) Arc<Mutex<ActionState>>);
+
 impl ConversationBackend {
     pub(super) fn new(
         sampler: Arc<LunaSampler>,
@@ -129,6 +134,17 @@ impl ConversationBackend {
             active: watch::Sender::new(/*init*/ true),
             binding,
         }
+    }
+
+    /// Keep counting the thread's actions when a new route replaces its classifier.
+    pub(super) fn continuing(mut self, thread: &ExtensionData) -> Self {
+        if let Some(actions) = thread.get::<ThreadActions>() {
+            self.progress = Arc::new(GuardianV2ScoreProgress::new(
+                self.progress.metrics.clone(),
+                Arc::clone(&actions.0),
+            ));
+        }
+        self
     }
 
     /// Unknown, stale, or different provider/account generations must be synchronous.
@@ -149,6 +165,7 @@ impl ConversationBackend {
 
     pub(super) fn install(thread: &ExtensionData, backend: Self) {
         Self::retire(thread);
+        thread.insert(ThreadActions(Arc::clone(&backend.progress.actions)));
         thread.insert(Mutex::new(Arc::new(backend)));
     }
 

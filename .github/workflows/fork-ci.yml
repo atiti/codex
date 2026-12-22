@@ -171,7 +171,7 @@ jobs:
           just test --locked --target '${{ matrix.target }}' -p codex-core --test all \
             --test-threads 2 -E "$core_filter"
           just test --locked --target '${{ matrix.target }}' -p codex-app-server --test all \
-            --test-threads 2 -E 'test(/conversation_classifier_preserves_approval_matrix::(low|resume)$/) | test(guardian_v2_low_scores_require_current_authorization)'
+            --test-threads 2 -E 'test(/conversation_classifier_preserves_approval_matrix::(low|resume)$/) | test(guardian_v2_low_scores_require_current_authorization) | test(synchronous_cua_call_consumes_the_initial_call_allowance)'
       - name: Verify AgentRoute launcher override startup
         run: |
           just test --locked --target '${{ matrix.target }}' \

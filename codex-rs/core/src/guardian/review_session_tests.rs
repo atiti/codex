@@ -735,23 +735,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
     params.parent_history = parent.clone_history().await;
 
     // An idle, prewarmed reviewer is a normal manager state.
-    let (mut reviewer, tx_event, rx_sub) = test_review_session().await;
-    reviewer.reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
-        &params.spawn_config,
-        parent.inherited_instructions().await,
-        params.parent_history.history_version(),
-        GuardianContextMode::ThreadOwned,
-    )
-    .with_environments(params.parent_context.environments())
-    .with_node_repl_policy_eligibility(
-        params
-            .parent_context
-            .turn()
-            .model_info()
-            .node_repl_auto_review_required,
-    )
-    .with_node_repl_policy(&params.node_repl_policy);
-    reviewer.reuse_key.reviewer_owner = params.parent_context.model_provider_owner.clone();
+    let (reviewer, tx_event, rx_sub) = test_review_session().await;
     let reviewer_session = Arc::clone(&reviewer.session);
     let manager = prewarm_test_session(&params, reviewer).await;
     // Capture the review context, then compact the parent before the reviewer builds its prompt.
@@ -1209,7 +1193,7 @@ async fn encrypted_parent_compaction_requires_original_item_id(mode: GuardianCon
 
     let mut history = ContextManager::default();
     history.replace_annotated(vec![ResponseItemEnvelope {
-        item: item.clone(),
+        item,
         metadata: Some(CodexHarnessMetadata {
             compaction_model_hash: Some("compatible".to_owned()),
             ..Default::default()
@@ -1219,7 +1203,7 @@ async fn encrypted_parent_compaction_requires_original_item_id(mode: GuardianCon
         policy
             .parent_compaction(history.annotated_items())
             .expect("valid checkpoint"),
-        Some(item.into())
+        history.annotated_items().first().cloned()
     );
     // The latest unusable checkpoint must not fall back to the older valid one.
     let mut items = history.annotated_items().to_vec();
@@ -1443,7 +1427,7 @@ async fn run_review_on_reused_session_waits_for_submitted_turn() {
 
 #[tokio::test]
 async fn run_review_removes_trunk_when_event_stream_is_broken() {
-    let (mut review_session, tx_event, rx_sub) = test_review_session().await;
+    let (review_session, tx_event, rx_sub) = test_review_session().await;
     let mut params = test_review_params().await;
     let parent = Arc::get_mut(&mut params.parent_session).expect("unshared parent session");
     parent.services.agents_md_manager = Arc::new(AgentsMdManager::new(SessionInstructions {
@@ -1457,18 +1441,6 @@ async fn run_review_removes_trunk_when_event_stream_is_broken() {
         }),
         ..Default::default()
     }));
-    review_session.reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
-        &params.spawn_config,
-        params.parent_session.inherited_instructions().await,
-        params
-            .parent_session
-            .clone_history()
-            .await
-            .history_version(),
-        GuardianContextMode::Legacy,
-    )
-    .with_environments(params.parent_context.environments())
-    .with_node_repl_policy(&params.node_repl_policy);
     let manager = Arc::new(prewarm_test_session(&params, review_session).await);
     let manager_for_review = Arc::clone(&manager);
     let review =
@@ -1794,12 +1766,27 @@ async fn interrupt_and_drain_turn_ignores_prior_turn_completion() {
     assert!(review_session.io.rx_event.try_recv().is_err());
 }
 
-// Reuse the existing in-memory reviewer fixture through the production prewarm path.
+// Reuse the fixture through the production compatibility key and pool.
 async fn prewarm_test_session(
     params: &GuardianReviewSessionParams,
-    session: GuardianReviewSession,
+    mut session: GuardianReviewSession,
 ) -> GuardianReviewSessionManager {
-    let key = session.reuse_key.clone();
+    let context = setup::PreparedGuardianContext::prepare(
+        Arc::clone(&params.parent_session),
+        params.parent_context.clone(),
+        params.spawn_config.clone(),
+        &params.parent_history,
+        &params.node_repl_policy,
+        /*uses_root_evidence*/ false,
+        params.reviewer.as_ref(),
+        params.routed_auth_manager.clone(),
+        params.reviewer_owner.clone(),
+        params.reviewer_static_credential.clone(),
+    )
+    .await
+    .unwrap();
+    let key = context.reuse_key(/*previous*/ None);
+    session.reuse_key = key.clone();
     let session = Arc::new(Mutex::new(Some(session)));
     let pool = GuardianReviewSessionManager::new(
         Arc::new(codex_guardian_reviewer::ReviewerTasks::default()),
@@ -1808,18 +1795,6 @@ async fn prewarm_test_session(
             Box::pin(async move { Ok(session.lock().await.take().expect("one fixture spawn")) })
         },
     );
-    params.parent_session.services.thread_extension_data.insert(
-        codex_guardian_reviewer::ReviewerConfig::<Config>(
-            crate::guardian::test_host::build_reviewer_config,
-        ),
-    );
-    let context = setup::prepare_prewarm(
-        Arc::clone(&params.parent_session),
-        Arc::clone(params.parent_context.turn()),
-        ReviewRetrieval::ConversationHistory,
-    )
-    .await
-    .unwrap();
     pool.prewarm(Arc::new(context), key).await.unwrap();
     pool
 }

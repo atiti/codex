@@ -4350,7 +4350,7 @@ async fn guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend() {
     use codex_login::WorkspaceRoutingRequest;
     use codex_login::WorkspaceRoutingResolver;
 
-    struct Routing(&'static str);
+    struct Routing(std::sync::atomic::AtomicBool);
     impl WorkspaceRoutingResolver for Routing {
         fn resolve(
             &self,
@@ -4365,7 +4365,11 @@ async fn guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend() {
             Box::pin(async move {
                 Ok(Some(WorkspaceRouting {
                     chatgpt_account_id: "account_id".into(),
-                    backend_origin: self.0.into(),
+                    backend_origin: if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                        "https://backend-b.example.invalid".into()
+                    } else {
+                        "https://backend-a.example.invalid".into()
+                    },
                     account_routing_override: "NO_CONSTRAINT".into(),
                 }))
             })
@@ -4379,9 +4383,9 @@ async fn guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend() {
         ModelProviderInfo::create_openai_provider(/*base_url*/ None),
         Some(Arc::clone(&manager)),
     );
-    let backend_a: Arc<dyn WorkspaceRoutingResolver> =
-        Arc::new(Routing("https://backend-a.example.invalid"));
-    manager.set_workspace_routing_resolver(Arc::downgrade(&backend_a));
+    let routing = Arc::new(Routing(std::sync::atomic::AtomicBool::new(false)));
+    let resolver: Arc<dyn WorkspaceRoutingResolver> = routing.clone();
+    manager.set_workspace_routing_resolver(Arc::downgrade(&resolver));
     let before = client
         .current_client_setup(super::ClientRouting::Workspace)
         .await
@@ -4407,9 +4411,7 @@ async fn guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend() {
             .is_ok()
     );
 
-    let backend_b: Arc<dyn WorkspaceRoutingResolver> =
-        Arc::new(Routing("https://backend-b.example.invalid"));
-    manager.set_workspace_routing_resolver(Arc::downgrade(&backend_b));
+    routing.0.store(true, std::sync::atomic::Ordering::SeqCst);
     let resolved = client
         .provider_client_setup(super::ClientRouting::Workspace, &client.state.provider)
         .await

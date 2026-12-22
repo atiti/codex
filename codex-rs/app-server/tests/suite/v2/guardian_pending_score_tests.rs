@@ -166,8 +166,19 @@ async fn later_low_does_not_release_earlier_review() -> Result<()> {
     })
     .await?;
     start_later_action.notify_one();
+    let released = timeout(
+        TIMEOUT,
+        app_server.read_stream_until_matching_notification("later tool completion", |event| {
+            event.method == "item/completed"
+                && event
+                    .params
+                    .as_ref()
+                    .is_some_and(|params| params["item"]["id"] == "action-2")
+        }),
+    )
+    .await??;
     let released: ItemCompletedNotification =
-        timeout(TIMEOUT, app_server.read_notification("item/completed")).await??;
+        serde_json::from_value(released.params.expect("later tool completion"))?;
     let ThreadItemPayload::McpToolCall {
         id, status, result, ..
     } = released.item.payload

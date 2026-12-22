@@ -130,3 +130,69 @@ async fn only_a_local_provider_can_score_without_a_credential() {
         }
     }
 }
+
+#[tokio::test]
+async fn openai_classifier_ignores_the_catalog_approval_reviewer() {
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("login"),
+        Vec::new(),
+        |_| {},
+    )
+    .await;
+    let mut config = turn.config.as_ref().clone();
+    config.features.enable(Feature::GuardianV2).unwrap();
+    let store = &session.services.thread_extension_data;
+    let mut parent = turn.model_info().as_ref().clone();
+    parent.auto_review_model_override = Some("approval-reviewer".to_owned());
+
+    let local = create_model_provider(
+        ModelProviderInfo {
+            base_url: Some("http://127.0.0.1:12345/v1".to_owned()),
+            ..Default::default()
+        },
+        /*auth_manager*/ None,
+    );
+    for (provider_id, actor, classifier) in [
+        ("openai", turn.model_provider(), None),
+        ("local", local, Some("approval-reviewer")),
+    ] {
+        GuardianAsyncRoute::reconcile(&config, provider_id, &actor, Some(&parent), store);
+        let route = store.get::<GuardianAsyncRoute>().expect("verified route");
+        assert_eq!(route.reviewer_model(), classifier, "{provider_id}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_policy_can_enable_scoring_without_the_legacy_feature() {
+    use codex_protocol::openai_models::GuardianModelPolicy;
+    use codex_protocol::openai_models::GuardianReviewMode;
+
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("login"),
+        Vec::new(),
+        |_| {},
+    )
+    .await;
+    let mut config = turn.config.as_ref().clone();
+    config.features.disable(Feature::GuardianV2).unwrap();
+    let store = &session.services.thread_extension_data;
+    let mut parent = turn.model_info().as_ref().clone();
+    for (mode, routed) in [
+        (None, false),
+        (Some(GuardianReviewMode::Adaptive), true),
+        (Some(GuardianReviewMode::Synchronous), false),
+        (Some(GuardianReviewMode::Disabled), false),
+    ] {
+        parent.guardian = mode.map(|mode| GuardianModelPolicy {
+            computer_use: Some(mode),
+            ..Default::default()
+        });
+        let actor = turn.model_provider();
+        GuardianAsyncRoute::reconcile(&config, "openai", &actor, Some(&parent), store);
+        assert_eq!(
+            store.get::<GuardianAsyncRoute>().is_some(),
+            routed,
+            "{mode:?}"
+        );
+    }
+}

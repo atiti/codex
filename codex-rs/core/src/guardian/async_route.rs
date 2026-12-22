@@ -159,7 +159,7 @@ impl GuardianAsyncRoute {
         actor_receipt: Option<(&GuardianBridgeEndpoint, GuardianBridgeReviewBinding)>,
         store: &ExtensionData,
     ) -> Option<Self> {
-        if !config.features.enabled(Feature::GuardianV2)
+        if !scoring_can_be_enabled(config, parent_model)
             || (GuardianBridgeEndpoint::is_expected(provider_id, actor.info())
                 && actor_receipt.is_none())
         {
@@ -186,7 +186,12 @@ impl GuardianAsyncRoute {
             )
         } else {
             let info = actor.info();
+            // The catalog override names the synchronous approval reviewer. OpenAI has a separate
+            // classifier; other providers may only serve the reviewer they were configured with.
             let explicit = parent_model
+                .filter(|_| {
+                    !info.is_openai() || GuardianBridgeEndpoint::is_expected(provider_id, info)
+                })
                 .and_then(|model| model.auto_review_model_override.as_deref())
                 .or(info.approval_review_model.as_deref());
             let reviewer_model = match explicit {
@@ -397,7 +402,7 @@ impl Session {
         endpoint: &GuardianBridgeEndpoint,
         response_id: &str,
     ) {
-        if !step.turn.config.features.enabled(Feature::GuardianV2) {
+        if !scoring_can_be_enabled(&step.turn.config, Some(&step.settings.model_info)) {
             return;
         }
         let active = self.active_turn.lock().await;
@@ -487,6 +492,16 @@ impl GuardianReviewContext {
             receipt.as_ref(),
         )
     }
+}
+
+/// A model's own policy enables scoring without the legacy feature. The extension still applies
+/// managed requirements; this only decides whether a verified route is worth binding.
+fn scoring_can_be_enabled(config: &Config, parent_model: Option<&ModelInfo>) -> bool {
+    config.features.enabled(Feature::GuardianV2)
+        || config.guardian_model_provider.is_some()
+        || parent_model
+            .and_then(|model| model.guardian.as_ref())
+            .is_some_and(codex_protocol::openai_models::GuardianModelPolicy::scoring_enabled)
 }
 
 pub(super) fn verified_owner(provider: &SharedModelProvider) -> Option<AuthOwner> {

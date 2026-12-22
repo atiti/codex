@@ -233,6 +233,8 @@ pub(crate) enum TurnToolSource {
 /// truth.
 #[derive(Clone, Debug)]
 pub struct CodexResponsesMetadata {
+    /// Transport-only switch for managed Guardian requirements on the actor.
+    pub(crate) guardian_requires_credential_proof: bool,
     /// Trusted country captured for this request.
     pub(crate) request_country: RequestCountry,
     /// The private reviewer forwards recorded items through its parent's raw-event subscription.
@@ -317,6 +319,7 @@ impl CodexResponsesMetadata {
         window_id: String,
     ) -> Self {
         Self {
+            guardian_requires_credential_proof: false,
             request_country: RequestCountry::default(),
             parent_response_id: None,
             parent_routing_affinity: None,

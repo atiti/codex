@@ -137,6 +137,8 @@ async fn resumed_thread_does_not_wait_for_guardian_websocket_warmup() -> Result<
     );
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_provider_config("supports_websockets = false")
         .with_root_config("approvals_reviewer = \"auto_review\"")
         .with_extra_config("[features.guardianv2]\nenabled = true")
@@ -937,6 +939,8 @@ async fn guardian_v2_routes_scoped_tool_approvals(
         codex_protocol::openai_models::AsyncClassifierMode::Conversation => "",
     };
     let mut mock_config = MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")
@@ -2310,6 +2314,8 @@ async fn guardian_v2_trusts_invoked_user_skills_but_rejects_repository_forgery()
     let (mcp_server_url, mcp_server_handle) = start_mcp_server(/*sensitive_action*/ None).await?;
 
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")
@@ -2507,6 +2513,8 @@ async fn first_cua_review_does_not_wait_for_initial_score(
     .await?;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")
@@ -2593,6 +2601,8 @@ async fn synchronous_cua_call_consumes_the_initial_call_allowance() -> Result<()
         start_mcp_server_with_tools(&["js"], /*sensitive_action*/ None).await?;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(SYNCHRONOUS_MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")
@@ -2685,6 +2695,8 @@ async fn user_approval_skips_async_guardian_without_changing_other_modes() -> Re
         start_mcp_server_with_tools(&["js"], /*sensitive_action*/ None).await?;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")

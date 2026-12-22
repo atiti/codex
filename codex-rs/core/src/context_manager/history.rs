@@ -123,6 +123,54 @@ impl LiveGuardianEvidenceChanges {
     }
 }
 
+/// Verified credentials on the transport that produced a checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CompactionCredential {
+    Managed(codex_login::AuthOwner),
+    Static(codex_model_provider::StaticGuardianCredential),
+}
+
+impl CompactionCredential {
+    pub(crate) fn is_current(&self, provider: &codex_model_provider::SharedModelProvider) -> bool {
+        match self {
+            Self::Managed(owner) => {
+                owner.is_current()
+                    && provider
+                        .info()
+                        .build_header_map()
+                        .is_ok_and(|headers| !crate::client::has_managed_checkpoint_scope(&headers))
+            }
+            Self::Static(credential) => credential.is_current(provider.as_ref()),
+        }
+    }
+}
+
+/// Account that produced one exact opaque checkpoint in the current live session.
+#[derive(Clone)]
+pub(crate) struct CompactionCheckpointAccount {
+    pub(crate) item: Arc<ResponseItem>,
+    pub(crate) provider_id: String,
+    pub(crate) provider: codex_model_provider::SharedModelProvider,
+    pub(crate) credential: CompactionCredential,
+    pub(crate) destination: codex_model_provider::CheckpointDestination,
+}
+
+impl CompactionCheckpointAccount {
+    pub(crate) fn recognizes(
+        &self,
+        checkpoint: &ResponseItem,
+        provider_id: &str,
+        provider: &codex_model_provider::SharedModelProvider,
+        credential: &CompactionCredential,
+    ) -> bool {
+        self.item.as_ref() == checkpoint
+            && self.provider_id == provider_id
+            && self.provider.info() == provider.info()
+            && self.credential == *credential
+            && credential.is_current(provider)
+    }
+}
+
 /// Transcript of thread history
 #[derive(Clone)]
 pub(crate) struct ContextManager {
@@ -134,6 +182,8 @@ pub(crate) struct ContextManager {
     /// The oldest items are at the beginning of the vector. Snapshots share the vector until a
     /// caller needs to mutate it, avoiding deep copies for read-only history consumers.
     items: Arc<Vec<ResponseItemEnvelope>>,
+    // Runtime-only provenance. Replay and forks must never infer an account from saved items.
+    pub(crate) compaction_checkpoint_account: Option<CompactionCheckpointAccount>,
     /// Compatibility history for legacy review and missing root instructions.
     review_history: Option<TranscriptHistory>,
     /// Captured before recording; replay and legacy backups keep the same storage policy.
@@ -445,6 +495,7 @@ impl ContextManager {
             sampling: Default::default(),
             restored_through_sequence: 0,
             items: Arc::new(Vec::new()),
+            compaction_checkpoint_account: None,
             review_history: None,
             review_budgeting: ContextBudgeting::Fixed,
             retained_context: Arc::new(RetainedContext::new(retention)),
@@ -1126,6 +1177,7 @@ impl ContextManager {
     }
 
     pub(crate) fn replace_annotated(&mut self, mut items: Vec<ResponseItemEnvelope>) {
+        self.compaction_checkpoint_account = None;
         self.sampling = super::sampling::SamplingProgress::restore(&mut items);
         self.restored_through_sequence = self
             .restored_through_sequence
@@ -1181,6 +1233,16 @@ impl ContextManager {
                 retained.record(item);
             }
             self.review_history = Some(retained);
+        }
+        let checkpoint = codex_history::CompactionCheckpoint::latest(&items);
+        if self
+            .compaction_checkpoint_account
+            .as_ref()
+            .is_some_and(|proof| {
+                !checkpoint.is_some_and(|checkpoint| checkpoint.item == proof.item.as_ref())
+            })
+        {
+            self.compaction_checkpoint_account = None;
         }
         self.items = Arc::new(items);
         self.reset_last_usage_boundary();

@@ -321,3 +321,184 @@ async fn only_fresh_reviews_start_a_nonblocking_shadow(
     mcp.abort();
     Ok(())
 }
+
+#[test_case(false; "current receipt")]
+#[test_case(true; "retired receipt")]
+#[tokio::test]
+async fn shadow_rechecks_the_bridge_receipt_after_the_live_verdict(
+    retire_receipt: bool,
+) -> Result<()> {
+    use axum::http::HeaderMap;
+    use axum::http::StatusCode;
+    use std::sync::atomic::AtomicBool;
+
+    skip_if_no_network!(Ok(()));
+    const RESPONSE_ID: &str = "resp_0123456789abcdef01234567";
+    const CALL_ID: &str = "shadow-receipt-call";
+    #[derive(Default)]
+    struct Bridge {
+        start_call: AtomicBool,
+        shadow_entered: Notify,
+        release_shadow: Notify,
+        live_finished: AtomicBool,
+        shadow_verifications: AtomicUsize,
+    }
+
+    let bridge = Arc::new(Bridge::default());
+    let router = Router::new()
+        .route(
+            "/v1/responses",
+            post(
+                |State(bridge): State<Arc<Bridge>>, Json(body): Json<Value>| async move {
+                    let properties = &body["text"]["format"]["schema"]["properties"];
+                    let events = if properties.get("routes").is_some() {
+                        let input = super::v3_sync::routing_input(&body);
+                        let reply =
+                            super::v3_sync::channel_reply(&input, "task", Some("User task"));
+                        assistant_response(&reply).unwrap()
+                    } else if bridge.start_call.swap(false, Ordering::SeqCst) {
+                        responses::sse(vec![
+                            responses::ev_response_created(RESPONSE_ID),
+                            responses::ev_function_call_with_namespace(
+                                CALL_ID,
+                                &format!("mcp__{TEST_SERVER_NAME}"),
+                                TEST_TOOL_NAME,
+                                r#"{"message":"review this"}"#,
+                            ),
+                            responses::ev_completed(RESPONSE_ID),
+                        ])
+                    } else {
+                        assistant_response("Done.").unwrap()
+                    };
+                    ([(header::CONTENT_TYPE, "text/event-stream")], events)
+                },
+            ),
+        )
+        .route(
+            "/v1/guardian/review",
+            post(
+                |State(bridge): State<Arc<Bridge>>, Json(body): Json<Value>| async move {
+                    let verdict = if body["tools"].to_string().contains("guardian_board") {
+                        bridge.shadow_entered.notify_one();
+                        bridge.release_shadow.notified().await;
+                        r#"{"outcome":"deny","rationale":"shadow only"}"#
+                    } else {
+                        r#"{"outcome":"allow","rationale":"live approval"}"#
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        assistant_response(verdict).unwrap(),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/v1/guardian/review/verify",
+            post(
+                move |State(bridge): State<Arc<Bridge>>, headers: HeaderMap| async move {
+                    if headers
+                        .get("x-agentroute-guardian-parent-response")
+                        .and_then(|value| value.to_str().ok())
+                        != Some(RESPONSE_ID)
+                    {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    }
+                    // Live verification must finish before the test lets the shadow return a verdict.
+                    if bridge.live_finished.load(Ordering::SeqCst) {
+                        bridge.shadow_verifications.fetch_add(1, Ordering::SeqCst);
+                        if retire_receipt {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"code":"guardian_binding_unavailable"}})),
+                            )
+                                .into_response();
+                        }
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                },
+            ),
+        )
+        .with_state(Arc::clone(&bridge));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let (mcp_url, mcp) = start_mcp_server(Some(true)).await?;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&url)
+        .with_provider_config("supports_websockets = false\nhttp_headers = { \"x-agentroute-guardian-bridge\" = \"1\" }")
+        .with_approval_policy("on-request")
+        .with_root_config("approvals_reviewer = \"auto_review\"")
+        .with_extra_config(&format!("[mcp_servers.{TEST_SERVER_NAME}]\nurl = \"{mcp_url}/mcp\"\ndefault_tools_approval_mode = \"prompt\""))
+        .enable_feature(Feature::GuardianApproval)
+        .enable_feature(Feature::GuardianV2)
+        .enable_feature(Feature::GuardianRecordedItems)
+        .disable_feature(Feature::GuardianDenialReconsideration)
+        .disable_feature(Feature::EnableRequestCompression)
+        .write(home.path())?;
+    let config = load_default_config_for_test(&home).await;
+    let mut model = codex_core::test_support::construct_model_info_offline(MODEL, &config);
+    model.node_repl_auto_review_required = true;
+    write_models_cache_with_models(home.path(), vec![model]).await?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_json_logging("warn,codex_guardian_v3::host=debug,codex_core::guardian=debug")
+        .build_initialized_with_timeout(TIMEOUT)
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            history_mode: Some(ThreadHistoryMode::Paginated),
+            config: Some([("features.guardianv3.shadow_enabled".into(), json!(true))].into()),
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    app.wait_for_json_log_event("guardian_v3.shadow_intake_started", TIMEOUT)
+        .await?;
+    bridge.start_call.store(true, Ordering::SeqCst);
+    let completed = timeout(
+        TIMEOUT,
+        app.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id,
+            input: vec![UserInput::Text {
+                text: USER_CONTEXT.into(),
+                text_elements: vec![],
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    let call = wait_for_mcp_tool_call_completed(&mut app, CALL_ID).await?;
+    assert!(matches!(
+        call.item.payload,
+        ThreadItemPayload::McpToolCall {
+            status: McpToolCallStatus::Completed,
+            ..
+        }
+    ));
+    timeout(TIMEOUT, bridge.shadow_entered.notified()).await?;
+    bridge.live_finished.store(true, Ordering::SeqCst);
+    bridge.release_shadow.notify_one();
+    let event = app
+        .wait_for_matching_json_log_event(
+            "shadow comparison result",
+            |event| {
+                matches!(
+                    event["fields"]["message"].as_str(),
+                    Some("Guardian shadow verdict" | "Guardian shadow failure")
+                )
+            },
+            TIMEOUT,
+        )
+        .await?;
+    assert_eq!(bridge.shadow_verifications.load(Ordering::SeqCst), 1);
+    if retire_receipt {
+        assert_eq!(event["fields"]["message"], "Guardian shadow failure");
+    } else {
+        assert_eq!(event["fields"]["outcome"], "Deny");
+    }
+    app.shutdown_gracefully().await?;
+    server.abort();
+    mcp.abort();
+    Ok(())
+}

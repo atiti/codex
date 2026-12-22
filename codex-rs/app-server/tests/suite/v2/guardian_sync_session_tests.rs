@@ -39,6 +39,7 @@ const ALLOW: &str = r#"{"outcome":"allow","rationale":"completed seed assessment
 
 pub(super) fn sync_config(responses_url: &str) -> MockResponsesConfig {
     MockResponsesConfig::new(responses_url)
+        .with_provider_name("OpenAI")
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")
         .with_root_config("approvals_reviewer = \"auto_review\"\nthread_unload_delay_secs = 0")
@@ -276,6 +277,7 @@ async fn managed_reviewer_refreshes_global_instructions_before_reuse() -> Result
     let instructions_path = codex_home.path().join("AGENTS.md");
     sync_config(server.uri())
         .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .enable_feature(Feature::ContentItemKinds)
         .enable_feature(Feature::GuardianRecordedItems)
         .with_extra_config(&format!(

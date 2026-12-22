@@ -1538,6 +1538,135 @@ async fn guardian_request_model_for_auto_review(
     ))
 }
 
+#[tokio::test]
+async fn guardian_review_session_config_uses_configured_reviewer_for_routed_provider() {
+    let (session, mut turn) =
+        guardian_test_session_and_turn_with_base_url("http://localhost").await;
+    let routed_provider = ModelProviderInfo {
+        name: "routed-compatible-provider".to_string(),
+        base_url: Some("http://localhost/v1".to_string()),
+        approval_review_model: Some("routed-reviewer".to_string()),
+        requires_openai_auth: false,
+        ..Default::default()
+    };
+    let auth_manager = turn.model_provider().auth_manager();
+    Arc::get_mut(&mut turn)
+        .expect("turn should be unique")
+        .set_model_provider(
+            "routed-provider".to_string(),
+            create_model_provider(routed_provider, auth_manager),
+        );
+
+    let guardian_config = guardian_review_session_config(
+        session.as_ref(),
+        &GuardianReviewContext::from(&turn),
+        ReviewRetrieval::ConversationHistory,
+        /*reviewer*/ None,
+    )
+    .await
+    .expect("guardian config")
+    .spawn_config;
+    assert_eq!(guardian_config.model.as_deref(), Some("routed-reviewer"));
+    assert_eq!(guardian_config.model_provider_id, "routed-provider");
+    assert_eq!(
+        guardian_config.model_provider.name,
+        "routed-compatible-provider"
+    );
+}
+
+#[tokio::test]
+async fn guardian_policy_model_uses_configured_reviewer_for_routed_provider() -> anyhow::Result<()>
+{
+    let (session, turn) = guardian_test_session_and_turn_with_base_url("http://localhost").await;
+    let routed_provider = ModelProviderInfo {
+        name: "routed-compatible-provider".to_string(),
+        base_url: Some("http://localhost/v1".to_string()),
+        approval_review_model: Some("routed-reviewer".to_string()),
+        requires_openai_auth: false,
+        ..Default::default()
+    };
+    session
+        .services
+        .thread_extension_data
+        .insert(ProviderAuthContext {
+            credentials: Arc::clone(&session.services.auth_manager),
+            runtime_auth: None,
+        });
+    let (_tx_event, rx_event) = async_channel::unbounded();
+    let (thread, _rx_sub) = crate::session::tests::make_thread_for_session(
+        Arc::clone(&session),
+        turn.as_ref(),
+        rx_event,
+        codex_protocol::protocol::SessionSource::Exec,
+    )
+    .await;
+    let mut config = (*turn.config).clone();
+    config.model_provider_id = "routed-provider".to_string();
+    config.model_provider = routed_provider;
+    let parent_model = Arc::new(turn.model_info().model.as_ref().clone());
+
+    let policy_model = super::guardian_policy_model(&thread, &config, parent_model).await?;
+
+    assert_eq!(policy_model.slug, "routed-reviewer");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guardian_review_sends_configured_reviewer_to_routed_provider() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let guardian_assessment = serde_json::json!({
+        "outcome": "allow",
+    })
+    .to_string();
+    let request_log = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-guardian"),
+            ev_assistant_message("msg-guardian", &guardian_assessment),
+            ev_completed("resp-guardian"),
+        ]),
+    )
+    .await;
+
+    let (session, mut turn) = guardian_test_session_and_turn(&server).await;
+    let routed_provider = ModelProviderInfo {
+        name: "routed-compatible-provider".to_string(),
+        base_url: Some(format!("{}/v1", server.uri())),
+        approval_review_model: Some("routed-reviewer".to_string()),
+        requires_openai_auth: false,
+        ..Default::default()
+    };
+    let auth_manager = turn.model_provider().auth_manager();
+    let turn_mut = Arc::get_mut(&mut turn).expect("turn should be unique");
+    turn_mut.set_model_provider(
+        "routed-provider".to_string(),
+        create_model_provider(routed_provider, auth_manager),
+    );
+    update_turn_settings_for_test(turn_mut, |settings| {
+        Arc::make_mut(&mut settings.model_info).auto_review_model_override = None;
+    });
+    seed_guardian_parent_history(&session, &turn).await;
+
+    let (outcome, _) = run_guardian_review_session_for_test(
+        Arc::clone(&session),
+        turn,
+        guardian_exec_command_request("routed-reviewer"),
+        ApprovalRequestReasons::default(),
+        /*external_cancel*/ None,
+        /*max_attempts*/ 1,
+    )
+    .await;
+    let GuardianReviewOutcome::Completed(_) = outcome else {
+        panic!("expected guardian assessment");
+    };
+    assert_eq!(
+        request_log.single_request().body_json().get("model"),
+        Some(&serde_json::json!("routed-reviewer"))
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guardian_review_uses_model_catalog_override_when_preferred_review_model_exists()
 -> anyhow::Result<()> {
@@ -1614,6 +1743,31 @@ async fn guardian_review_uses_preferred_review_model_without_model_catalog_overr
     );
 
     Ok(())
+}
+
+#[tokio::test]
+async fn guardian_review_context_keeps_issuing_step_provider_after_switch() {
+    let (_session, turn) = crate::session::tests::make_session_and_context().await;
+    let turn = Arc::new(turn);
+    let original = turn.model_provider();
+    let original_id = turn.model_provider_id();
+    let step = crate::session::step_context::StepContext::for_test(Arc::clone(&turn));
+    let captured = GuardianReviewContext::from(&step);
+    let next = create_model_provider(
+        ModelProviderInfo {
+            name: "later-provider".to_string(),
+            base_url: Some("https://later.example.invalid/v1".to_string()),
+            ..Default::default()
+        },
+        /*auth_manager*/ None,
+    );
+    turn.set_model_provider("later".to_string(), Arc::clone(&next));
+    assert_eq!(captured.model_provider_id(), original_id);
+    assert!(Arc::ptr_eq(captured.model_provider(), &original));
+    assert!(!Arc::ptr_eq(
+        captured.model_provider(),
+        &turn.model_provider()
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2145,6 +2299,7 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
             crate::context::world_state::WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             crate::compact::CompactedHistoryMetadata {
+                checkpoint_account: None,
                 input_goal_ids: Default::default(),
                 message: String::new(),
                 window_number,

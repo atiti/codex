@@ -32,7 +32,7 @@ const INPUT_BUDGET_MESSAGE: &str =
     "the complete action and minimum review context exceed the reviewer input budget";
 
 pub struct ReviewCompletion {
-    /// `None` requests user approval after optional review exhausts its input budget.
+    /// `None` requests user approval when an optional review cannot run.
     pub decision: Option<ReviewDecision>,
     /// Absent for actions reviewed without an action-specific client report.
     pub event: Option<GuardianAssessmentEvent>,
@@ -92,9 +92,17 @@ pub fn complete_review(
         GuardianReviewOutcome::Error(error) => {
             analytics.failure_reason = Some(error.failure_reason());
             match error {
-                GuardianReviewError::InputBudgetExceeded if !require_guardian => {
-                    let rationale =
-                        format!("Automatic approval review failed: {INPUT_BUDGET_MESSAGE}");
+                GuardianReviewError::InputBudgetExceeded
+                | GuardianReviewError::ReviewerUnavailable { .. }
+                    if !require_guardian =>
+                {
+                    let message = if let GuardianReviewError::ReviewerUnavailable { reason } = error
+                    {
+                        reason
+                    } else {
+                        INPUT_BUDGET_MESSAGE
+                    };
+                    let rationale = format!("Automatic approval review failed: {message}");
                     analytics.decision = GuardianReviewDecision::Aborted;
                     analytics.terminal_status = GuardianReviewTerminalStatus::Aborted;
                     if let Some(event) = event.as_mut() {
@@ -141,12 +149,14 @@ pub fn complete_review(
                 }
                 GuardianReviewError::StaleAuthorization
                 | GuardianReviewError::InputBudgetExceeded
+                | GuardianReviewError::ReviewerUnavailable { .. }
                 | GuardianReviewError::PromptBuild { .. }
                 | GuardianReviewError::ReviewerFallbackReady { .. }
                 | GuardianReviewError::Session { .. }
                 | GuardianReviewError::Parse { .. } => {
                     let message = match &error {
                         GuardianReviewError::InputBudgetExceeded => INPUT_BUDGET_MESSAGE,
+                        GuardianReviewError::ReviewerUnavailable { reason } => reason,
                         GuardianReviewError::StaleAuthorization => {
                             "authorization changed before approval could be applied"
                         }

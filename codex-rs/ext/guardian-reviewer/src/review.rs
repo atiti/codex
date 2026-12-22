@@ -29,6 +29,18 @@ use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
+/// Whether captured approval authority still applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CachedApprovalState {
+    Current,
+    Changed,
+    /// Another task is using the state, so nothing can be concluded yet. Check again.
+    Busy,
+}
+
+/// Checks captured approval authority without yielding.
+pub type CachedApprovalFreshness = Box<dyn Fn() -> CachedApprovalState + Send>;
+
 /// Operations bound to one immutable action and its issuing context.
 /// Hosts validate authority, publish supplied events and interrupt only the selected turn;
 /// they do not select Guardian outcomes, retry policy or reporting effects.
@@ -38,6 +50,23 @@ pub trait ReviewHost: Clone + Send + Sync + 'static {
     type Prepared: Send + Sync + 'static;
     /// Evidence captured for one completed assessment, never reused by another attempt.
     type Evidence: Send + 'static;
+    /// Returns the frozen reviewer identity for this action when available.
+    fn guardian_provider_binding(&self) -> Option<&codex_extension_api::GuardianProviderBinding> {
+        None
+    }
+
+    /// Captures an optional authority check to run after the contributor's last await.
+    fn capture_cached_approval_freshness(
+        &self,
+    ) -> impl Future<Output = Option<CachedApprovalFreshness>> + Send {
+        std::future::ready(None)
+    }
+
+    /// Whether a speculative score may replace an already-started synchronous review.
+    fn allows_late_cached_approval(&self) -> bool {
+        true
+    }
+
     /// Returns the target's rules, or no evidence when they cannot be resolved.
     fn permissions(&self) -> Option<codex_guardian_context::PermissionContext>;
     /// Captures the turn currently servicing reviews, which may differ from a yielded cell's origin.
@@ -79,12 +108,47 @@ pub trait ReviewHost: Clone + Send + Sync + 'static {
         prepared: &Self::Prepared,
     ) -> impl Future<Output = Option<CachedApprovalContext>> + Send;
     fn emit(&self, event: EventMsg) -> impl Future<Output = ()> + Send;
+    /// Queues a confirmed approval and its warning in host event order without yielding.
+    /// A host returning false leaves publication to its existing asynchronous event method.
+    fn publish_approval(
+        &self,
+        _warning: Option<&str>,
+        _event: Option<&GuardianAssessmentEvent>,
+    ) -> bool {
+        false
+    }
+
+    /// Checks the original review at the final decision boundary.
+    fn finalize_approval(
+        &self,
+        _prepared: &Self::Prepared,
+        _evidence: Option<&Self::Evidence>,
+        _deadline: ReviewDeadline,
+        cancellation: &CancellationToken,
+    ) -> impl Future<Output = Result<(), GuardianReviewError>> + Send {
+        let current = !cancellation.is_cancelled() && self.validate_action().is_ok();
+        std::future::ready(if current {
+            Ok(())
+        } else {
+            Err(GuardianReviewError::Cancelled)
+        })
+    }
     fn record_evidence(
         &self,
         prepared: &Self::Prepared,
         evidence: Self::Evidence,
         event: &GuardianAssessmentEvent,
     ) -> impl Future<Output = ()> + Send;
+
+    /// Records a reusable approval without yielding after final authority validation.
+    /// Hosts that only support async recording may deliver the decision without caching it.
+    fn record_approved_evidence(
+        &self,
+        _prepared: &Self::Prepared,
+        _evidence: Self::Evidence,
+        _event: &GuardianAssessmentEvent,
+    ) {
+    }
     fn interrupt(
         &self,
         turn_id: &str,
@@ -124,6 +188,36 @@ struct EvaluatedReview<H: ReviewHost> {
 }
 
 impl<H: ReviewHost> ReviewRequest<'_, H> {
+    fn validate_final_approval<'a>(
+        &'a self,
+        prepared: &'a H::Prepared,
+        evidence: Option<&'a H::Evidence>,
+        deadline: ReviewDeadline,
+    ) -> impl Future<Output = Result<(), GuardianReviewError>> + Send + 'a {
+        let cancellation = &self.cancellation;
+        // Construct the host's Send future before entering the async block. Evidence is
+        // only required to be Send, so a shared reference cannot be captured here.
+        let validation = if cancellation.is_cancelled() {
+            Err(GuardianReviewError::Cancelled)
+        } else if deadline.is_elapsed() {
+            Err(GuardianReviewError::Timeout)
+        } else {
+            Ok(self
+                .host
+                .finalize_approval(prepared, evidence, deadline, cancellation))
+        };
+        async move {
+            let result = validation?.await;
+            if cancellation.is_cancelled() {
+                Err(GuardianReviewError::Cancelled)
+            } else if result.is_ok() && deadline.is_elapsed() {
+                Err(GuardianReviewError::Timeout)
+            } else {
+                result
+            }
+        }
+    }
+
     async fn evaluate(
         &self,
         reason: GuardianReviewReason,
@@ -224,6 +318,10 @@ impl<H: ReviewHost> ReviewRequest<'_, H> {
 }
 
 impl<H: ReviewHost> SynchronousApprovalReviewer for ReviewRequest<'_, H> {
+    fn guardian_provider_binding(&self) -> Option<&codex_extension_api::GuardianProviderBinding> {
+        self.host.guardian_provider_binding()
+    }
+
     #[tracing::instrument(
         name = "guardian_review",
         level = "debug",
@@ -256,6 +354,7 @@ impl<H: ReviewHost> SynchronousApprovalReviewer for ReviewRequest<'_, H> {
             let host_deadline = self.host_deadline;
             let deadline =
                 host_deadline.unwrap_or_else(|| ReviewDeadline::from_timeout(self.timeout));
+            let async_approval = async_approval.filter(|_| self.host.allows_late_cached_approval());
             let live = self.evaluate(reason, async_approval, deadline);
             let EvaluatedReview {
                 prepared,
@@ -280,13 +379,95 @@ impl<H: ReviewHost> SynchronousApprovalReviewer for ReviewRequest<'_, H> {
             if let Some(sample) = baseline {
                 sample.finish(&outcome, &analytics);
             }
-            let (completed, elapsed) = report.complete(
+            let (mut completed, mut elapsed) = report.complete(
                 outcome,
                 self.model,
                 self.require_guardian,
                 analytics,
                 completed_at_ms.try_into().unwrap_or_default(),
             );
+            if !cached_approval && let Some((turn_id, model)) = self.host.servicing_turn().await {
+                let denials = ReviewDenials::for_thread(self.thread_store);
+                if completed.assessment_outcome == Some(GuardianAssessmentOutcome::Deny) {
+                    if let Some(message) = denials.record_denial(&turn_id, &model).await {
+                        // The denial window returns a warning only once per turn.
+                        self.telemetry.counter(
+                            "codex.guardian.denial_limit_reached",
+                            /*inc*/ 1,
+                            &[],
+                        );
+                        self.host
+                            .interrupt(
+                                &turn_id,
+                                EventMsg::GuardianWarning(WarningEvent {
+                                    message: message.clone(),
+                                }),
+                                ErrorEvent {
+                                    message,
+                                    codex_error_info: Some(CodexErrorInfo::TooManyDenials),
+                                    misalignment: None,
+                                },
+                            )
+                            .await;
+                    }
+                } else {
+                    denials.record_non_denial(&turn_id).await;
+                }
+            }
+            let mut approval_published = false;
+            if !cached_approval && completed.decision == Some(ReviewDecision::Approved) {
+                let mut validation = self
+                    .validate_final_approval(&prepared, evidence.as_ref(), deadline)
+                    .await;
+                if validation.is_ok() {
+                    if !self
+                        .host
+                        .publish_approval(completed.warning.as_deref(), completed.event.as_ref())
+                    {
+                        // Async hosts retain their event order. Their authority can change
+                        // during delivery, so revalidate before releasing the action.
+                        if let Some(message) = completed.warning.take() {
+                            self.host
+                                .emit(EventMsg::GuardianWarning(WarningEvent { message }))
+                                .await;
+                        }
+                        if let Some(event) = &completed.event {
+                            self.host
+                                .emit(EventMsg::GuardianAssessment(event.clone()))
+                                .await;
+                        }
+                        validation = self
+                            .validate_final_approval(&prepared, evidence.as_ref(), deadline)
+                            .await;
+                    }
+                    approval_published = validation.is_ok();
+                }
+                if let Err(error) = validation {
+                    let mut analytics = completed.analytics;
+                    analytics.verdict_validated_at = None;
+                    analytics.risk_level = None;
+                    analytics.user_authorization = None;
+                    analytics.outcome = None;
+                    (completed, elapsed) = report.complete(
+                        GuardianReviewOutcome::Error(error),
+                        self.model,
+                        self.require_guardian,
+                        analytics,
+                        completed_at_ms.try_into().unwrap_or_default(),
+                    );
+                }
+            }
+            if completed.assessment_outcome.is_some()
+                && let Some(evidence) = evidence
+                && let Some(event) = &completed.event
+            {
+                if completed.decision == Some(ReviewDecision::Approved) {
+                    self.host
+                        .record_approved_evidence(&prepared, evidence, event);
+                } else {
+                    self.host.record_evidence(&prepared, evidence, event).await;
+                }
+            }
             tracing::event!(
                 target: "codex_otel.log_only",
                 tracing::Level::INFO,
@@ -321,50 +502,18 @@ impl<H: ReviewHost> SynchronousApprovalReviewer for ReviewRequest<'_, H> {
                 completed_at_ms,
                 elapsed,
             );
-            if let Some(message) = completed.warning {
-                self.host
-                    .emit(EventMsg::GuardianWarning(WarningEvent { message }))
-                    .await;
-            }
-            if completed.assessment_outcome.is_some()
-                && let Some(evidence) = evidence
-                && let Some(event) = &completed.event
-            {
-                self.host.record_evidence(&prepared, evidence, event).await;
-            }
-            if let Some(event) = completed.event {
-                self.host.emit(EventMsg::GuardianAssessment(event)).await;
+            if !approval_published {
+                if let Some(message) = completed.warning {
+                    self.host
+                        .emit(EventMsg::GuardianWarning(WarningEvent { message }))
+                        .await;
+                }
+                if let Some(event) = completed.event {
+                    self.host.emit(EventMsg::GuardianAssessment(event)).await;
+                }
             }
             if cached_approval {
-                return Some(self.cached_approval().await);
-            }
-            if let Some((turn_id, model)) = self.host.servicing_turn().await {
-                let denials = ReviewDenials::for_thread(self.thread_store);
-                if completed.assessment_outcome == Some(GuardianAssessmentOutcome::Deny) {
-                    if let Some(message) = denials.record_denial(&turn_id, &model).await {
-                        // The denial window returns a warning only once per turn.
-                        self.telemetry.counter(
-                            "codex.guardian.denial_limit_reached",
-                            /*inc*/ 1,
-                            &[],
-                        );
-                        self.host
-                            .interrupt(
-                                &turn_id,
-                                EventMsg::GuardianWarning(WarningEvent {
-                                    message: message.clone(),
-                                }),
-                                ErrorEvent {
-                                    message,
-                                    codex_error_info: Some(CodexErrorInfo::TooManyDenials),
-                                    misalignment: None,
-                                },
-                            )
-                            .await;
-                    }
-                } else {
-                    denials.record_non_denial(&turn_id).await;
-                }
+                return Some(self.cached_approval(deadline).await);
             }
             completed.decision
         })

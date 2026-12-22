@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+blake3 = { workspace = true }
 codex-utils-process = { workspace = true }
 chrono = { workspace = true }
 codex-api = { workspace = true }
@@ -32,10 +33,11 @@ codex-protocol = { workspace = true }
 codex-response-debug-context = { workspace = true }
 codex-secrets = { workspace = true }
 http = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 tracing = { workspace = true, features = ["log"] }
 url = { workspace = true }
 
@@ -44,6 +46,7 @@ base64 = { workspace = true }
 codex-utils-cargo-bin = { workspace = true }
 codex-utils-redacted-string = { workspace = true }
 codex-utils-rustls-provider = { workspace = true }
+keyring = { workspace = true }
 pretty_assertions = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }

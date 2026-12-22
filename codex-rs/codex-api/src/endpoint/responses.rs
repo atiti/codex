@@ -29,6 +29,7 @@ use tracing::instrument;
 
 pub struct ResponsesClient<T: HttpTransport> {
     session: EndpointSession<T>,
+    path: &'static str,
     sse_telemetry: Option<Arc<dyn SseTelemetry>>,
 }
 
@@ -47,8 +48,15 @@ impl<T: HttpTransport> ResponsesClient<T> {
     pub fn new(transport: T, provider: Provider, auth: SharedAuthProvider) -> Self {
         Self {
             session: EndpointSession::new(transport, provider, auth),
+            path: "/responses",
             sse_telemetry: None,
         }
+    }
+
+    /// Select a Responses-compatible API path under this client's provider base URL.
+    pub fn with_path(mut self, path: &'static str) -> Self {
+        self.path = path;
+        self
     }
 
     pub fn with_telemetry(
@@ -58,6 +66,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
     ) -> Self {
         Self {
             session: self.session.with_request_telemetry(request),
+            path: self.path,
             sse_telemetry: sse,
         }
     }
@@ -176,19 +185,13 @@ impl<T: HttpTransport> ResponsesClient<T> {
 
         let stream_response = self
             .session
-            .stream_encoded_json_with(
-                Method::POST,
-                "/responses",
-                extra_headers,
-                Some(body),
-                |req| {
-                    req.headers.insert(
-                        http::header::ACCEPT,
-                        HeaderValue::from_static("text/event-stream"),
-                    );
-                    req.compression = request_compression;
-                },
-            )
+            .stream_encoded_json_with(Method::POST, self.path, extra_headers, Some(body), |req| {
+                req.headers.insert(
+                    http::header::ACCEPT,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                req.compression = request_compression;
+            })
             .await?;
 
         Ok(spawn_response_stream(

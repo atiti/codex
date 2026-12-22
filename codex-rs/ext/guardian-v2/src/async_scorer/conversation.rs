@@ -23,9 +23,9 @@ use codex_core::CodexThread;
 use codex_core::config::Config;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionMetrics;
+use codex_extension_api::GuardianProviderBinding;
 use codex_guardian_context::ContextProfile;
 use codex_guardian_reviewer::ConversationState;
-use codex_protocol::models::ResponseItem;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
@@ -39,6 +39,7 @@ use super::sampler::LunaSamplerError;
 use super::sampler::LunaSamplingRequest;
 use super::sampler::RetainedHistory;
 use super::sampler::SampledScore;
+use super::score::ActionState;
 use super::score::GuardianV2ScoreProgress;
 use super::score::PendingScore;
 use super::transcript::CollectedTranscript;
@@ -49,10 +50,12 @@ pub(super) struct ConversationBackend {
     revision: u64,
     pub(super) progress: Arc<GuardianV2ScoreProgress>,
     history: Arc<Mutex<Option<Arc<CompletedConversation>>>>,
-    sampler: Arc<LunaSampler>,
+    pub(super) sampler: Arc<LunaSampler>,
     capacity: Arc<Mutex<Arc<Semaphore>>>,
     generation: Arc<()>,
     active: watch::Sender<bool>,
+    /// The sampler may only score the provider/account generation it was created for.
+    binding: Option<Arc<GuardianProviderBinding>>,
 }
 
 struct CompletedConversation {
@@ -70,6 +73,7 @@ pub(super) struct Reservation {
     _permit: OwnedSemaphorePermit,
     pub(super) generation: Weak<()>,
     pub(super) active: watch::Sender<bool>,
+    pub(super) binding: Option<Arc<GuardianProviderBinding>>,
 }
 
 pub(super) struct ConversationRequest {
@@ -107,14 +111,18 @@ struct ReuseKey {
     // A catalog refresh can change which entries the cursor counts without changing the parent model.
     profile: ContextProfile,
     instructions: RenderedFragment,
-    parent_compaction: Option<ResponseItem>,
 }
+
+/// Actions seen on this thread. They outlive any one classifier route, so switching the model,
+/// provider or account cannot renew the unreviewed first computer-use call.
+pub(super) struct ThreadActions(pub(super) Arc<Mutex<ActionState>>);
 
 impl ConversationBackend {
     pub(super) fn new(
         sampler: Arc<LunaSampler>,
         revision: u64,
         metrics: Option<Arc<dyn ExtensionMetrics>>,
+        binding: Option<Arc<GuardianProviderBinding>>,
     ) -> Self {
         Self {
             revision,
@@ -124,23 +132,50 @@ impl ConversationBackend {
             capacity: Arc::new(Mutex::new(Arc::new(Semaphore::new(MAX_OUTSTANDING)))),
             generation: Arc::new(()),
             active: watch::Sender::new(/*init*/ true),
+            binding,
         }
+    }
+
+    /// Keep counting the thread's actions when a new route replaces its classifier.
+    pub(super) fn continuing(mut self, thread: &ExtensionData) -> Self {
+        if let Some(actions) = thread.get::<ThreadActions>() {
+            self.progress = Arc::new(GuardianV2ScoreProgress::new(
+                self.progress.metrics.clone(),
+                Arc::clone(&actions.0),
+            ));
+        }
+        self
+    }
+
+    /// Unknown, stale, or different provider/account generations must be synchronous.
+    pub(super) fn accepts_binding(&self, binding: Option<&GuardianProviderBinding>) -> bool {
+        self.is_active()
+            && self
+                .binding
+                .as_deref()
+                .zip(binding)
+                .is_some_and(|(stored, current)| stored.is_compatible(current))
+    }
+
+    /// Retire every in-flight classification when its provider ownership changes.
+    pub(super) fn invalidate_binding(&self) {
+        self.progress.retire();
+        self.active.send_replace(/*value*/ false);
     }
 
     pub(super) fn install(thread: &ExtensionData, backend: Self) {
         Self::retire(thread);
+        thread.insert(ThreadActions(Arc::clone(&backend.progress.actions)));
         thread.insert(Mutex::new(Arc::new(backend)));
     }
 
     fn retire(thread: &ExtensionData) -> Option<watch::Sender<bool>> {
         let owner = thread.remove::<Mutex<Arc<Self>>>()?;
-        let active = owner
+        let backend = owner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .clone();
-        active.send_replace(/*value*/ false);
-        Some(active)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        backend.invalidate_binding();
+        Some(backend.active.clone())
     }
 
     pub(super) async fn stop(thread: &ExtensionData) {
@@ -163,8 +198,9 @@ impl ConversationBackend {
         let config = turn.get::<Config>()?;
         if let Some(backend) = turn.get::<Self>()
             && backend.revision == config.guardian_policy_revision
+            && backend.is_active()
         {
-            return backend.is_active().then_some(backend);
+            return Some(backend);
         }
         let owner = thread.get::<Mutex<Arc<Self>>>()?;
         let mut latest = owner
@@ -176,6 +212,7 @@ impl ConversationBackend {
         // Serialize first use so all producers and consumers of one turn share its backend.
         if let Some(backend) = turn.get::<Self>()
             && backend.revision == config.guardian_policy_revision
+            && backend.is_active()
         {
             return Some(backend);
         }
@@ -204,11 +241,16 @@ impl ConversationBackend {
             capacity: Arc::clone(&self.capacity),
             generation: Arc::new(()),
             active: self.active.clone(),
+            binding: self.binding.clone(),
         }
     }
 
     fn is_active(&self) -> bool {
         *self.active.borrow()
+            && self
+                .binding
+                .as_ref()
+                .is_none_or(|binding| binding.is_current())
     }
 
     pub(super) fn reserve(
@@ -232,6 +274,7 @@ impl ConversationBackend {
                 _permit: permit,
                 generation: Arc::downgrade(&self.generation),
                 active: self.active.clone(),
+                binding: self.binding.clone(),
             })
         })();
         (index, reservation)
@@ -239,13 +282,23 @@ impl ConversationBackend {
 }
 
 impl Reservation {
+    pub(super) fn sampler(&self) -> &Arc<LunaSampler> {
+        &self.sampler
+    }
     async fn validate_authorization(
         &self,
         authorization: &ScoreAuthorization,
         thread: &CodexThread,
         pending: &PendingScore,
     ) -> Result<(), LunaSamplerError> {
-        let active = || *self.active.borrow() && self.generation.strong_count() > 0;
+        let active = || {
+            *self.active.borrow()
+                && self.generation.strong_count() > 0
+                && self
+                    .binding
+                    .as_ref()
+                    .is_none_or(|binding| binding.is_current())
+        };
         if !active() {
             return Err(LunaSamplerError::Superseded);
         }
@@ -280,7 +333,6 @@ impl Reservation {
             authorization: request.authorization,
             profile: request.evidence.profile.clone(),
             instructions: request.sampling.instructions.clone(),
-            parent_compaction: request.sampling.parent_compaction.clone(),
         };
         let previous = self
             .history
@@ -389,15 +441,23 @@ impl PreparedConversation {
         self.sampling.usage = Some(Arc::new(super::sampler::ClassifierUsage {
             thread: Arc::clone(&self.thread),
             parent_turn_id: self.sampling.parent_turn_id.clone(),
+            model: self.reservation.sampler.model().to_owned(),
             _active: active.clone(),
         }));
         let sample = ConversationSample {
             input: self.request,
             sampling: self.sampling,
         };
+        let retired = async {
+            match &self.reservation.binding {
+                Some(binding) => binding.retired().await,
+                None => std::future::pending().await,
+            }
+        };
         let history = tokio::select! {
             biased;
             _ = active.changed() => None,
+            () = retired => None,
             () = self.pending_score.expired() => None,
             history = self.reservation.sampler.sample_retained(sample, self.ready) => history,
         };
@@ -423,9 +483,14 @@ impl PreparedConversation {
                 .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if latest
+            if self
+                .reservation
+                .binding
                 .as_ref()
-                .is_none_or(|previous| previous.index < self.reservation.index)
+                .is_none_or(|binding| binding.is_current())
+                && latest
+                    .as_ref()
+                    .is_none_or(|previous| previous.index < self.reservation.index)
             {
                 *latest = Some(Arc::new(CompletedConversation {
                     index: self.reservation.index,

@@ -217,6 +217,7 @@ async fn guardian_does_not_retry_quota_with_an_opaque_parent_checkpoint() -> any
             crate::context::world_state::WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             crate::compact::CompactedHistoryMetadata {
+                checkpoint_account: None,
                 input_goal_ids: Default::default(),
                 message: String::new(),
                 window_number,

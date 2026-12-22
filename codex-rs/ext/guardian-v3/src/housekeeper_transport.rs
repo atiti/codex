@@ -206,21 +206,30 @@ impl Transport {
             self.factory.clone(),
         )
         .await?;
-        let auth_changes = setup.auth_owner.as_ref().map(AuthOwner::changes);
         let command_auth = self.provider.info().auth.is_some();
-        let revision = if command_auth && setup.runtime_id.is_none() {
+        let (auth_changes, revision) = if command_auth && setup.runtime_id.is_none() {
             // The command can return a new token during resolution. Key the socket to the
             // credential for this request, rather than the generation before the command ran.
+            let manager = self
+                .provider
+                .auth_manager()
+                .context("missing command credential source for Guardian routing")?;
             let state = setup
                 .auth
                 .as_ref()
-                .and_then(|auth| self.provider.auth_manager()?.auth_change_state_for(auth))
+                .and_then(|auth| manager.auth_change_state_for(auth))
                 .ok_or_else(|| {
                     ApiError::Stream("provider credential changed during Guardian routing".into())
                 })?;
-            Some(state.generation)
+            (
+                Some(manager.auth_change_state_receiver()),
+                Some(state.generation),
+            )
         } else {
-            setup.auth_revision
+            (
+                setup.auth_owner.as_ref().map(AuthOwner::changes),
+                setup.auth_revision,
+            )
         };
         let resolved_owner = setup.auth_owner.clone();
         let check_owner = || {
@@ -417,3 +426,7 @@ fn retry_after(error: &ApiError) -> Option<RetryAfter> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "housekeeper_transport_tests.rs"]
+mod tests;

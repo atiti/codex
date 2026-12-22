@@ -225,6 +225,7 @@ async fn guardian_budget_rejects_both_backends_before_sending() -> Result<()> {
                 store.get::<LunaSampler>().unwrap(),
                 /*revision*/ 0,
                 Some(metrics.clone()),
+                Some(test_binding(store)),
             ),
         );
         if enabled {

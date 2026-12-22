@@ -126,6 +126,7 @@ impl ProvisionalDenial {
             | GuardianReviewSessionOutcome::InputBudgetExceeded
             | GuardianReviewSessionOutcome::SessionFailed { .. }
             | GuardianReviewSessionOutcome::StaleAuthorization
+            | GuardianReviewSessionOutcome::ReviewerUnavailable { .. }
             | GuardianReviewSessionOutcome::TimedOut
             | GuardianReviewSessionOutcome::Aborted => None,
         };
@@ -140,7 +141,8 @@ impl ProvisionalDenial {
                     | GuardianReviewSessionOutcome::PromptBuildFailed(_)
                     | GuardianReviewSessionOutcome::InputBudgetExceeded
                     | GuardianReviewSessionOutcome::SessionFailed { .. }
-                    | GuardianReviewSessionOutcome::StaleAuthorization => "failed",
+                    | GuardianReviewSessionOutcome::StaleAuthorization
+                    | GuardianReviewSessionOutcome::ReviewerUnavailable { .. } => "failed",
                 },
             };
             let tags = [("outcome", outcome)];

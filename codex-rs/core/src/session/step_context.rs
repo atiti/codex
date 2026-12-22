@@ -46,6 +46,11 @@ pub(crate) struct StepContext {
     pub(crate) native_realtime_origin: codex_extension_api::NativeRealtimeOrigin,
     /// Only tools from this V3 sampling attempt can stop its automatic follow-up.
     pub(crate) worker_self_stop: Option<Arc<WorkerSelfStop>>,
+    /// Response that issued this invocation, captured before the tool can be queued.
+    pub(crate) issuing_response: Option<Arc<crate::guardian::ParentResponse>>,
+    pub(crate) issuing_bridge_endpoint: Option<crate::client::GuardianBridgeEndpoint>,
+    /// Direct static credential used by the response issuing this tool call.
+    pub(crate) static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     /// Final serving value for this invocation; retained by its code cell across waits.
     pub(crate) serving_assessment: Option<Arc<crate::guardian::ServingAssessment>>,
     /// Existing serving review flag, retained only for shadow logging.
@@ -63,6 +68,8 @@ pub(crate) struct StepContext {
     /// Provider and account frozen under the same activation lock as the settings.
     pub(crate) model_provider: SharedModelProvider,
     pub(crate) model_provider_id: String,
+    /// Credential owner frozen alongside the issuing provider, when available.
+    pub(crate) model_provider_owner: Option<codex_login::AuthOwner>,
     /// None until the first Plan turn. Carried into replacement context during compaction.
     pub(crate) active_collaboration_mode: Option<ModeKind>,
     /// Frozen turn preferences resolved against this step's captured model.

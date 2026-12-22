@@ -1,8 +1,10 @@
 //! Verifies that confirmed Code Mode messaging invalidates cached approvals in both root and worker.
 
 use crate::async_scorer::conversation::ConversationBackend;
+use crate::async_scorer::startup::rebind_classifier;
 
 use super::*;
+use codex_core::GuardianAsyncRoute;
 use codex_core::TurnInputRequest;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses::ev_custom_tool_call;
@@ -119,7 +121,7 @@ async fn confirmed_root_delivery_invalidates_root_and_worker_cached_approvals() 
         Vec::new(),
         r#"{"path":"README.md"}"#,
         (Some(TEST_GUARDIAN_POLICY), /* extra_policy */ None),
-        "",
+        "[features.guardianv2]\nenabled = true\n",
         /*model_defaults*/ None,
         ToolCallSource::Direct,
         MessagingSetup::CodeMode(format!("{}/user-messaging", messaging_server.uri())),
@@ -207,10 +209,12 @@ async fn confirmed_root_delivery_invalidates_root_and_worker_cached_approvals() 
     tokio::time::timeout(ASYNC_TEST_TIMEOUT, pending_delivery.notified())
         .await
         .map_err(|_| anyhow::anyhow!("messaging delivery did not reach the MCP server"))?;
+    ThreadIdle::wait(&worker).await;
     let mut config = test.config.clone();
     config.features.enable(Feature::GuardianV2)?;
     let session_store = ExtensionData::new("worker-cache-session");
     worker.thread_extension_data().insert(config.clone());
+    test_binding(worker.thread_extension_data());
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -233,18 +237,29 @@ async fn confirmed_root_delivery_invalidates_root_and_worker_cached_approvals() 
         worker_before.root_review_context_revision,
         Some(root_before.review_context_revision)
     );
-    let mut score = cached_score(root_store).expect("initial Guardian score");
-    score.scores.insert("action_risk".to_owned(), 0.25);
-    set_cached_score(root_store, score);
     // Hold tool lag at zero so only the delivery can invalidate either approval.
     for (thread, before) in [(&test.codex, &root_before), (&worker, &worker_before)] {
         let store = thread.thread_extension_data();
         let turn_store = ExtensionData::new("approval-turn");
         turn_store.insert_arc(store.get::<Config>().expect("captured test config"));
-        let progress = ConversationBackend::for_turn(store, store)
-            .map(|cache| Arc::clone(&cache.progress))
-            .unwrap();
-        seed_cached_score(&progress, store, /*index*/ 1_000, before.clone());
+        // An admitted actor turn can replace the binding used for the fixture's
+        // initial classification. Seed a score under each thread's live route.
+        let route = store
+            .get::<GuardianAsyncRoute>()
+            .expect("admitted reviewer route");
+        let backend = rebind_classifier(&session_store, store, &turn_store, route.binding())
+            .await
+            .expect("bound classifier backend");
+        if let Some(mut score) = cached_score(store) {
+            score.scores.insert("action_risk".to_owned(), 0.25);
+            set_cached_score(store, score);
+        }
+        seed_cached_score(
+            &backend.progress,
+            store,
+            /*index*/ 1_000,
+            before.clone(),
+        );
         assert_eq!(
             cached_approval(
                 &registry,
@@ -307,8 +322,8 @@ async fn confirmed_root_delivery_invalidates_root_and_worker_cached_approvals() 
         );
     }
     // Missing retained root instructions must not permanently veto a matching LOW score.
+    // The worker ran its only turn and was awaited above.
     ThreadIdle::wait(&test.codex).await;
-    ThreadIdle::wait(&worker).await;
     test.codex
         .inject_response_items(
             (0..20)

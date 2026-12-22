@@ -271,6 +271,7 @@ pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
 mod guardian_checkpoint;
+mod guardian_checkpoint_provenance;
 mod handlers;
 pub(crate) mod inject;
 mod reasoning_effort;
@@ -658,6 +659,25 @@ pub(crate) fn assign_missing_item_id(
         && let Some(prefix) = item.id_prefix()
     {
         item.set_id(Some(context_ids.next_item(prefix)));
+    }
+}
+
+/// Settings that authorize one automatic approval.
+#[derive(PartialEq)]
+pub(crate) struct GuardianApprovalPolicy {
+    pub(crate) revision: u64,
+    settings: ThreadSettingsSnapshot,
+    environments: Vec<TurnEnvironmentSelection>,
+}
+
+impl GuardianApprovalPolicy {
+    fn capture(state: &SessionState) -> Self {
+        let config = &state.session_configuration;
+        Self {
+            revision: config.original_config_do_not_use.guardian_policy_revision,
+            settings: config.thread_settings_snapshot(&config.environments),
+            environments: config.environments.clone(),
+        }
     }
 }
 
@@ -1750,7 +1770,6 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn codex_home(&self) -> AbsolutePathBuf {
         let state = self.state.lock().await;
         state.session_configuration.codex_home().clone()
@@ -1971,6 +1990,14 @@ impl Session {
                 let previous_turn_settings = self
                     .apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
+                if resumed_history.conversation_id == self.thread_id {
+                    self.restore_durable_guardian_checkpoint(
+                        &turn_context,
+                        &rollout_items,
+                        resumed_history.rollout_path,
+                    )
+                    .await;
+                }
 
                 // If resuming, warn when the last recorded model differs from the current one.
                 let curr: &str = turn_context.model_info().slug.as_str();
@@ -2549,6 +2576,18 @@ impl Session {
     pub(crate) async fn configured_environment_selections(&self) -> Vec<TurnEnvironmentSelection> {
         let state = self.state.lock().await;
         state.session_configuration.environments.clone()
+    }
+
+    /// Reads the managed Guardian revision and settings together.
+    pub(crate) async fn guardian_approval_policy(&self) -> GuardianApprovalPolicy {
+        GuardianApprovalPolicy::capture(&*self.state.lock().await)
+    }
+
+    /// As above without yielding. `None` means the state is busy, not that it changed.
+    pub(crate) fn try_guardian_approval_policy(&self) -> Option<GuardianApprovalPolicy> {
+        Some(GuardianApprovalPolicy::capture(
+            &*self.state.try_lock().ok()?,
+        ))
     }
 
     pub(crate) async fn thread_settings_snapshot(&self) -> ThreadSettingsSnapshot {
@@ -4667,7 +4706,18 @@ impl Session {
                     .task
                     .as_ref()
                     .filter(|task| task.turn_context.sub_id == step_context.turn.sub_id)
-                    .map(|_| Arc::clone(&active_turn.turn_state))
+                    .map(|task| {
+                        let (provider_id, provider) = task.turn_context.model_provider_route();
+                        let settings = task.turn_context.next_step_settings.load();
+                        crate::GuardianAsyncRoute::reconcile(
+                            &task.turn_context.config,
+                            &provider_id,
+                            &provider,
+                            Some(&settings.model_info),
+                            &self.services.thread_extension_data,
+                        );
+                        Arc::clone(&active_turn.turn_state)
+                    })
             })
         };
         if let Some(turn_state) = turn_state {
@@ -4781,6 +4831,7 @@ impl Session {
             let settings = turn_context.next_step_settings.load_full();
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
+            let (model_provider_id, model_provider) = turn_context.model_provider_route();
             (
                 settings,
                 active_collaboration_mode,
@@ -4788,8 +4839,8 @@ impl Session {
                 self.features
                     .enabled(Feature::SubagentThreadEnvironments)
                     .then(|| self.services.turn_environments.configured_snapshot_now()),
-                turn_context.model_provider(),
-                turn_context.model_provider_id(),
+                model_provider,
+                model_provider_id,
             )
         };
         if self.inherits_root_service_tier(&turn_context) {
@@ -5081,6 +5132,9 @@ impl Session {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            issuing_response: None,
+            issuing_bridge_endpoint: None,
+            static_guardian_credential: None,
             serving_assessment: None,
             guardian_probe: None,
             hook_rewrote_input: false,
@@ -5091,6 +5145,7 @@ impl Session {
                 .enabled(Feature::InstantInterrupt)
                 .then(CancellationToken::new),
             realtime: self.conversation.snapshot().await,
+            model_provider_owner: codex_model_provider::request_auth_owner(model_provider.as_ref()),
             model_provider,
             model_provider_id,
             settings,
@@ -5370,7 +5425,7 @@ impl Session {
             Some(history) => history.lock().await.observation_clock.floor_ms(),
             None => None,
         };
-        let (compacted_item, world_state_baseline, started_item) = {
+        let (compacted_item, world_state_baseline, started_item, checkpoint_account) = {
             let mut state = self.state.lock().await;
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
@@ -5409,6 +5464,7 @@ impl Session {
                         items,
                         world_state_baseline,
                         metadata: CompactedHistoryMetadata {
+                            checkpoint_account: None,
                             input_goal_ids: Default::default(),
                             message: String::new(),
                             model_provider_id: turn_context.model_provider_id(),
@@ -5495,6 +5551,13 @@ impl Session {
                     reviewer_compaction_hash: metadata.reviewer_compaction_hash,
                 },
             );
+            if let Some(proof) = metadata.checkpoint_account
+                && proof.credential.is_current(&proof.provider)
+                && codex_history::CompactionCheckpoint::latest(state.history.annotated_items())
+                    .is_some_and(|checkpoint| checkpoint.item == proof.item.as_ref())
+            {
+                state.history.compaction_checkpoint_account = Some(proof);
+            }
             state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
             state
                 .history
@@ -5517,7 +5580,18 @@ impl Session {
                 latest_token_usage_record: state.latest_token_usage_record.clone(),
                 resume_metadata: Some(resume_metadata),
             };
-            (compacted_item, world_state_baseline, started_item)
+            // Later replacements can keep a checkpoint, so read the proof that survived this one.
+            let checkpoint_account = state
+                .history
+                .compaction_checkpoint_account
+                .clone()
+                .filter(|_| !state.session_configuration.trusted_guardian_reviewer);
+            (
+                compacted_item,
+                world_state_baseline,
+                started_item,
+                checkpoint_account,
+            )
         };
 
         // Use the replacement captured under the state lock, including goal edits retained
@@ -5535,15 +5609,27 @@ impl Session {
             // The prefix is now known to be valid; announce the install before checkpoint I/O.
             self.emit_turn_item_started(turn_context, item).await;
         }
-        let world_state_item = WorldStateItem::full(world_state_baseline.into_object());
-        let rollout_items = [
-            RolloutItem::Compacted(Box::new(compacted_item)),
-            RolloutItem::WorldState(world_state_item),
-            RolloutItem::TurnContext(reference_context_item),
-            // The frozen turn context must not override current settings in persisted metadata.
-            RolloutItem::EventMsg(thread_settings::applied_event(self).await),
-        ];
-        self.persist_rollout_items(&rollout_items).await;
+        let publication = self.guardian_checkpoint_publication().await;
+        if !matches!(
+            publication,
+            guardian_checkpoint_provenance::CheckpointPublication::LiveOnly
+        ) {
+            let pending_checkpoint = self
+                .announce_guardian_checkpoint(&compacted_item, checkpoint_account, &publication)
+                .await;
+            let rollout_items = [
+                RolloutItem::Compacted(Box::new(compacted_item)),
+                RolloutItem::WorldState(WorldStateItem::full(world_state_baseline.into_object())),
+                RolloutItem::TurnContext(reference_context_item),
+                // The frozen turn context must not override current settings in persisted metadata.
+                RolloutItem::EventMsg(thread_settings::applied_event(self).await),
+            ];
+            if self.persist_rollout_items(&rollout_items).await
+                && let Some(pending) = pending_checkpoint
+            {
+                self.confirm_guardian_checkpoint(pending, publication).await;
+            }
+        }
         {
             let mut state = self.state.lock().await;
             state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
@@ -6070,6 +6156,7 @@ impl Session {
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryInstallation::Complete(
                 CompactedHistoryMetadata {
+                    checkpoint_account: None,
                     input_goal_ids,
                     message: String::new(),
                     window_number,

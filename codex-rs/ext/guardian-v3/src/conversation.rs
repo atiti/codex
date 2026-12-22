@@ -7,6 +7,7 @@ use codex_analytics::GuardianReviewSessionKind;
 use codex_core::CodexThread;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
+use codex_core::guardian_review::GuardianReviewHistoryFork;
 use codex_core::guardian_review::GuardianReviewSession;
 use codex_core::guardian_review::PreparedGuardianContext;
 use codex_extension_api::ExtensionRegistryBuilder;
@@ -15,7 +16,6 @@ use codex_extension_api::SessionIsolation;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPolicy;
 use codex_guardian_reviewer::ReviewerTasks;
-use codex_history::InitialHistory;
 use codex_message_board::AgentMessageBoard;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::InternalSessionSource;
@@ -74,16 +74,17 @@ impl Conversation {
         binding: LiveRetrievalBinding,
         stop: CancellationToken,
         shadow: bool,
-        fork_history: Option<InitialHistory>,
+        fork_history: Option<GuardianReviewHistoryFork>,
     ) -> anyhow::Result<Self> {
         let key = prepared.reuse_key(/*previous*/ None);
-        let kind = if fork_history.is_some() {
+        let forked = fork_history.is_some();
+        let kind = if forked {
             GuardianReviewSessionKind::EphemeralForked
         } else {
             GuardianReviewSessionKind::TrunkNew
         };
-        let (mut options, state) = prepared.thread_options(kind, /*snapshot*/ None).await;
-        if shadow || fork_history.is_some() {
+        let (mut options, state) = prepared.attached_thread_options(kind, fork_history)?;
+        if shadow || forked {
             options.config.ephemeral = true;
         }
         if shadow {
@@ -92,7 +93,6 @@ impl Conversation {
                 .thread_extension_init
                 .insert(codex_core::guardian_review::ShadowReviewSession);
         }
-        options.initial_history = fork_history.unwrap_or(InitialHistory::New);
         let mut registry = ExtensionRegistryBuilder::<Config>::default();
         crate::install_retrieval_tools(&mut registry);
         options

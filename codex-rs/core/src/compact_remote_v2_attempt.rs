@@ -21,6 +21,7 @@ use crate::client::ModelClientSession;
 use crate::compact::CompactionAnalyticsDetails;
 use crate::compact_remote_history::trim_function_call_history_to_fit_context_window;
 use crate::context::world_state::WorldState;
+use crate::context_manager::CompactionCheckpointAccount;
 use crate::context_manager::ContextManager;
 use crate::context_manager::rejected_audio;
 use crate::context_manager::replace_unresolvable_media_files;
@@ -45,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 pub(super) struct RemoteCompactV2Attempt {
+    pub(super) checkpoint_account: Option<CompactionCheckpointAccount>,
     pub(super) rejected_audio_file_ids: BTreeSet<String>,
     pub(super) input_goal_ids: HashSet<ResponseItemId>,
     pub(super) trace_input_history: Option<Vec<ResponseItem>>,
@@ -71,6 +73,7 @@ pub(crate) struct BackgroundCompactionCandidate {
 
 pub(crate) struct BackgroundCompactionInput {
     prefix: CompactionPrefix,
+    checkpoint_account: Option<CompactionCheckpointAccount>,
     turn_state: Option<String>,
     window: (String, u64, codex_protocol::ContextWindowId),
     base_instructions: BaseInstructions,
@@ -98,6 +101,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         mut prompt_input_metadata,
         mut transport,
         captured_window,
+        parent_checkpoint_account,
     ) = match input {
         RemoteCompactV2AttemptInput::Foreground(client_session) => {
             let model_info = &step_context.settings.model_info;
@@ -155,6 +159,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                         }),
                 )
             });
+            let checkpoint_account = history.compaction_checkpoint_account.clone();
             let (mut input, metadata): (Vec<_>, Vec<_>) = history
                 .for_prompt_annotated(
                     &model_info.input_modalities,
@@ -177,6 +182,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 metadata,
                 CompactionRequestTransport::Foreground(client_session, compaction_metadata.phase()),
                 None,
+                checkpoint_account,
             )
         }
         RemoteCompactV2AttemptInput::Background(input) => (
@@ -188,6 +194,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
             input.metadata,
             CompactionRequestTransport::Background(input.turn_state, input.prefix.auth_owner),
             Some(input.window),
+            input.checkpoint_account,
         ),
     };
     let mut unavailable =
@@ -276,7 +283,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
     let mut audio_retries = 0;
     let mut retried_file = false;
     let RemoteCompactionV2Output {
-        compaction_output,
+        checkpoint_transport,
+        mut compaction_output,
         response_id,
         token_usage,
     } = loop {
@@ -392,7 +400,36 @@ pub(super) async fn run_remote_compact_v2_attempt(
     };
     let mut prompt_input = Arc::unwrap_or_clone(prompt).input;
     prompt_input.pop(); // Exclude the request-only trigger from checkpoint history.
+    sess.assign_missing_response_item_id(&mut compaction_output);
+    // A compactor can return a new item after receiving an older opaque summary.
+    // Attribute that output only if every opaque ancestor has the same live owner.
+    let checkpoint_account = checkpoint_transport
+        .filter(|(credential, destination)| {
+            compaction_output.id().is_some()
+                && prompt_input.iter().all(|item| {
+                    !matches!(
+                        item,
+                        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                    ) || parent_checkpoint_account.as_ref().is_some_and(|proof| {
+                        &proof.destination == destination
+                            && proof.recognizes(
+                                item,
+                                &step_context.model_provider_id,
+                                &step_context.model_provider,
+                                credential,
+                            )
+                    })
+                })
+        })
+        .map(|(credential, destination)| CompactionCheckpointAccount {
+            item: Arc::new(compaction_output.clone()),
+            provider_id: step_context.model_provider_id.clone(),
+            provider: Arc::clone(&step_context.model_provider),
+            credential,
+            destination,
+        });
     Ok(RemoteCompactV2Attempt {
+        checkpoint_account,
         rejected_audio_file_ids: unavailable,
         input_goal_ids,
         trace_input_history,
@@ -437,6 +474,7 @@ pub(crate) async fn capture_background_input(
     );
     snapshot.normalize_history(&step_context.settings.model_info.input_modalities);
     snapshot.project_file_audio_for_prompt();
+    let checkpoint_account = snapshot.compaction_checkpoint_account.clone();
     let (mut input, metadata): (Vec<_>, Vec<_>) = snapshot
         .into_annotated_items()
         .into_iter()
@@ -447,6 +485,7 @@ pub(crate) async fn capture_background_input(
         .attach_to_compaction_prompt(&mut input);
     BackgroundCompactionInput {
         prefix,
+        checkpoint_account,
         turn_state,
         window,
         base_instructions,

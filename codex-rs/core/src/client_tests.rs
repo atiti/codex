@@ -1,3 +1,6 @@
+#[path = "client/guardian_bridge_tests.rs"]
+mod guardian_bridge_tests;
+
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 
@@ -24,6 +27,7 @@ use crate::test_support::responses_metadata as test_responses_metadata;
 use base64::Engine;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
+use codex_api::AuthProvider;
 use codex_api::ResponseEvent;
 use codex_api::TransportError;
 use codex_features::RuntimeAuthMode;
@@ -822,7 +826,7 @@ async fn client_setup_accepts_command_credential_refresh() {
                 refreshed_revision
             ),
         );
-        assert_ne!(setup.auth_owner, client.auth_owner());
+        assert_eq!((setup.auth_owner, client.auth_owner()), (None, None));
     }
 }
 
@@ -916,6 +920,609 @@ async fn client_setup_rebuilds_chatgpt_refresh_but_rejects_account_switches() {
         }
         assert_eq!(provider.setup_calls.load(Ordering::SeqCst), expected_calls);
     }
+}
+
+#[test_case::test_case(false, false; "http keeps captured account")]
+#[test_case::test_case(false, true; "http rejects switched account")]
+#[test_case::test_case(true, false; "websocket keeps captured account")]
+#[test_case::test_case(true, true; "websocket rejects switched account")]
+#[tokio::test]
+async fn reviewer_transport_preserves_its_captured_account(
+    websocket: bool,
+    switch_account: bool,
+) -> anyhow::Result<()> {
+    use codex_extension_api::ExtensionFuture;
+    use codex_extension_api::ModelRequestContributor;
+    use codex_extension_api::ModelRequestInput;
+    use codex_extension_api::ModelResponseInterceptor;
+    use core_test_support::responses;
+    use tokio::sync::Barrier;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    #[derive(Debug)]
+    struct HoldDispatch {
+        checkpoint: usize,
+        calls: AtomicUsize,
+        gate: Barrier,
+    }
+
+    impl ModelRequestContributor for HoldDispatch {
+        fn budget_exhausted<'a>(&'a self, _thread_id: &'a str) -> ExtensionFuture<'a, bool> {
+            let hold = self.calls.fetch_add(1, Ordering::SeqCst) == self.checkpoint;
+            Box::pin(async move {
+                if hold {
+                    self.gate.wait().await;
+                    self.gate.wait().await;
+                }
+                false
+            })
+        }
+
+        fn request(&self, _: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
+            None
+        }
+    }
+
+    let events = vec![
+        responses::ev_response_created("guardian-review"),
+        responses::ev_completed("guardian-review"),
+    ];
+    let (http, socket, base_url) = if websocket {
+        let server = responses::start_websocket_server(vec![vec![events]]).await;
+        let base_url = format!("{}/v1", server.uri().replacen("ws://", "http://", 1));
+        (None, Some(server), base_url)
+    } else {
+        let server = responses::start_mock_server().await;
+        let base_url = format!("{}/v1", server.uri());
+        wiremock::Mock::given(wiremock::matchers::path("/v1/responses"))
+            .respond_with(responses::sse_response(responses::sse(events)))
+            .mount(&server)
+            .await;
+        (Some(server), None, base_url)
+    };
+    let home = TempDir::new()?;
+    let manager = AuthManager::from_auth_for_testing_with_home(
+        CodexAuth::from_api_key("reviewer-account-a"),
+        home.path().to_path_buf(),
+    );
+    let mut provider = ModelProviderInfo::create_openai_provider(Some(base_url));
+    provider.supports_websockets = websocket;
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(Arc::clone(&manager)));
+    let store = codex_extension_api::ExtensionData::new("reviewer-transport-test".to_owned());
+    store.insert(super::RequiredModelAuthOwner {
+        owner: manager.auth_owner(),
+        replays_opaque_checkpoint: false,
+    });
+    let (tx_event, _rx_event) = async_channel::unbounded();
+    client = client.with_session_context(
+        crate::PromptCacheKey::default(),
+        /*session_id_override*/ None,
+        tx_event,
+        &store,
+        crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+        /*required_cyber_access_programs*/ None,
+    );
+    let dispatch = Arc::new(HoldDispatch {
+        // WebSocket checks before connection and again before a prompt frame.
+        checkpoint: usize::from(websocket),
+        calls: AtomicUsize::new(0),
+        gate: Barrier::new(2),
+    });
+    client.request_contributors = vec![dispatch.clone()];
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("guardian-turn"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let mut session = client.new_session();
+    let prompt = Arc::new(Prompt::default());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let trace = InferenceTraceContext::disabled();
+    let generation = async {
+        let mut stream = session
+            .stream(
+                &prompt,
+                &model,
+                &telemetry,
+                /*effort*/ None,
+                codex_protocol::config_types::ReasoningSummary::None,
+                /*service_tier*/ None,
+                &metadata,
+                &trace,
+            )
+            .await?;
+        while let Some(event) = stream.next().await {
+            if matches!(event?, ResponseEvent::Completed { .. }) {
+                return Ok::<(), CodexErr>(());
+            }
+        }
+        panic!("review stream ended before completion");
+    };
+    tokio::pin!(generation);
+    tokio::select! {
+        result = &mut generation => panic!("review returned before the account check: {result:?}"),
+        gate = tokio::time::timeout(Duration::from_secs(5), dispatch.gate.wait()) => { gate?; }
+    }
+    if switch_account {
+        codex_login::login_with_api_key(
+            home.path(),
+            "reviewer-account-b",
+            codex_login::AuthCredentialsStoreMode::File,
+            codex_login::AuthKeyringBackendKind::default(),
+        )?;
+        manager.reload().await;
+    }
+    let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(generation, dispatch.gate.wait())
+    })
+    .await?;
+    if switch_account {
+        assert!(
+            matches!(&result, Err(error) if matches!(error.details(), CodexErrorDetails::TurnAborted)),
+            "{result:?}"
+        );
+    } else {
+        result?;
+    }
+    let request_count = if let Some(server) = socket {
+        let handshakes = server.handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert_eq!(
+            handshakes[0].header("authorization").as_deref(),
+            Some("Bearer reviewer-account-a")
+        );
+        let count = server.single_connection().len();
+        server.shutdown().await;
+        count
+    } else {
+        let requests = http.unwrap().received_requests().await.unwrap();
+        requests.len()
+    };
+    assert_eq!(request_count, usize::from(!switch_account));
+    Ok(())
+}
+
+#[test_case::test_case(false; "http")]
+#[test_case::test_case(true; "websocket")]
+#[tokio::test]
+async fn reviewer_transport_pins_direct_azure_credentials(websocket: bool) -> anyhow::Result<()> {
+    use core_test_support::responses;
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let events = vec![
+        responses::ev_response_created("guardian-direct-review"),
+        responses::ev_completed("guardian-direct-review"),
+    ];
+    let (http, socket, base_url) = if websocket {
+        let server = responses::start_websocket_server(vec![vec![events]]).await;
+        let base_url = format!("{}/v1", server.uri().replacen("ws://", "http://", 1));
+        (None, Some(server), base_url)
+    } else {
+        let server = responses::start_mock_server().await;
+        let base_url = format!("{}/v1", server.uri());
+        wiremock::Mock::given(wiremock::matchers::path("/v1/responses"))
+            .and(wiremock::matchers::header(
+                "api-key",
+                "direct-azure-account-a",
+            ))
+            .respond_with(responses::sse_response(responses::sse(events)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        (Some(server), None, base_url)
+    };
+    let info = ModelProviderInfo {
+        name: "Azure".into(),
+        base_url: Some(base_url),
+        http_headers: Some([("api-key".into(), "direct-azure-account-a".into())].into()),
+        supports_websockets: websocket,
+        ..Default::default()
+    };
+    let route = create_model_provider(info.clone(), /*auth_manager*/ None);
+    let expected = codex_model_provider::StaticGuardianCredential::capture(route.as_ref())
+        .expect("direct Azure route must be attributable");
+    let another_account = create_model_provider(
+        ModelProviderInfo {
+            http_headers: Some([("api-key".into(), "direct-azure-account-b".into())].into()),
+            ..info
+        },
+        /*auth_manager*/ None,
+    );
+    for (provider, allowed) in [(another_account, false), (route, true)] {
+        let mut client = test_model_client(SessionSource::Cli);
+        Arc::get_mut(&mut client.state).unwrap().provider = Arc::clone(&provider);
+        let store = codex_extension_api::ExtensionData::new("direct-azure-reviewer");
+        store.insert(super::RequiredStaticGuardianCredential(expected.clone()));
+        let (tx_event, _rx_event) = async_channel::unbounded();
+        let client = client.with_session_context(
+            crate::PromptCacheKey::default(),
+            /*session_id_override*/ None,
+            tx_event,
+            &store,
+            crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+            /*required_cyber_access_programs*/ None,
+        );
+        let metadata = test_responses_metadata_for_client(
+            &client,
+            Some("guardian-turn"),
+            format!("{}:0", client.state.thread_id),
+            /*parent_thread_id*/ None,
+            TestCodexResponsesRequestKind::Turn,
+        );
+        let mut session = client.new_session();
+        let result = session
+            .open_model_response(
+                &Arc::new(Prompt::default()),
+                &test_model_info(),
+                &test_session_telemetry(),
+                super::SamplingOptions {
+                    reasoning_effort: None,
+                    reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
+                    service_tier: None,
+                },
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await;
+        if allowed {
+            let response = result?;
+            assert_eq!(
+                response.static_guardian_credential(&provider),
+                Some(expected.clone())
+            );
+            let mut stream = response.into_raw_stream()?;
+            let mut completed = false;
+            while let Some(event) = stream.next().await {
+                if matches!(event?, ResponseEvent::Completed { .. }) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "bound reviewer must complete inference");
+        } else {
+            assert!(
+                matches!(result, Err(error) if matches!(error.details(), CodexErrorDetails::TurnAborted))
+            );
+        }
+    }
+    if let Some(server) = socket {
+        let handshakes = server.handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert_eq!(
+            handshakes[0].header("api-key").as_deref(),
+            Some("direct-azure-account-a")
+        );
+        assert_eq!(server.single_connection().len(), 1);
+        server.shutdown().await;
+    } else {
+        assert_eq!(http.unwrap().received_requests().await.unwrap().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_static_responses_can_follow_same_origin_redirect_without_proof()
+-> anyhow::Result<()> {
+    use core_test_support::responses;
+    use wiremock::Mock;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::header;
+    use wiremock::matchers::path;
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    Mock::given(path("/v1/responses"))
+        .and(header("api-key", "direct-azure-account"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/redirected", server.uri())),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(path("/redirected"))
+        .and(header("api-key", "direct-azure-account"))
+        .respond_with(responses::sse_response(responses::sse(vec![
+            responses::ev_response_created("redirected-response"),
+            responses::ev_completed("redirected-response"),
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = create_model_provider(
+        ModelProviderInfo {
+            name: "Azure".into(),
+            base_url: Some(format!("{}/v1", server.uri())),
+            http_headers: Some([("api-key".into(), "direct-azure-account".into())].into()),
+            ..Default::default()
+        },
+        /*auth_manager*/ None,
+    );
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider = Arc::clone(&provider);
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    for auto_review in [false, true] {
+        let mut metadata = metadata.clone();
+        metadata.auto_review_enabled = Some(auto_review);
+        let mut session = client.new_session();
+        let response = session
+            .open_model_response(
+                &Arc::new(Prompt::default()),
+                &test_model_info(),
+                &test_session_telemetry(),
+                super::SamplingOptions {
+                    reasoning_effort: None,
+                    reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
+                    service_tier: None,
+                },
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await;
+        if auto_review {
+            assert!(response.is_err(), "Guardian proof must reject the redirect");
+        } else {
+            let response = response?;
+            assert!(response.static_guardian_credential(&provider).is_none());
+            let mut stream = response.into_raw_stream()?;
+            let mut completed = false;
+            while let Some(event) = stream.next().await {
+                if matches!(event?, ResponseEvent::Completed { .. }) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "ordinary inference must follow the redirect");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_checkpoint_requires_authorization_applied_by_its_provider() {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("actual-key"));
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer caller-supplied"),
+    );
+    let missing = super::OwnerBoundRequestAuth {
+        owner: manager.auth_owner(),
+        inner: codex_model_provider::unauthenticated_auth_provider(),
+        protects_checkpoint: true,
+    };
+    assert!(missing.apply_auth_headers(headers.clone()).await.is_err());
+    let selected = super::OwnerBoundRequestAuth {
+        owner: manager.auth_owner(),
+        inner: Arc::new(codex_model_provider::BearerAuthProvider::new(
+            "actual-key".into(),
+        )),
+        protects_checkpoint: true,
+    };
+    let request = codex_client::Request {
+        method: http::Method::POST,
+        url: "https://example.invalid/responses".into(),
+        headers,
+        body: None,
+        compression: codex_client::RequestCompression::None,
+        timeout: None,
+        response_body_limit_bytes: None,
+    };
+    let attached = selected.apply_auth(request).await.unwrap();
+    assert_eq!(
+        attached.headers[http::header::AUTHORIZATION],
+        "Bearer actual-key"
+    );
+}
+
+#[test_case::test_case(codex_client::OPENAI_ORGANIZATION_HEADER; "organization")]
+#[test_case::test_case(codex_client::OPENAI_PROJECT_HEADER; "project")]
+#[tokio::test]
+async fn managed_checkpoint_transport_rejects_an_account_scope_added_after_capture(header: &str) {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("same-account"));
+    let auth = super::OwnerBoundRequestAuth {
+        owner: manager.auth_owner(),
+        inner: Arc::new(codex_model_provider::BearerAuthProvider::new(
+            "same-account".into(),
+        )),
+        protects_checkpoint: true,
+    };
+    let mut headers = http::HeaderMap::new();
+    let unscoped = auth.apply_auth_headers(headers.clone()).await.unwrap();
+    assert_eq!(unscoped[http::header::AUTHORIZATION], "Bearer same-account");
+    headers.insert(
+        http::HeaderName::try_from(header).unwrap(),
+        http::HeaderValue::from_static("different-account-scope"),
+    );
+    let handshake_error = auth.apply_auth_headers(headers.clone()).await.unwrap_err();
+    let request = codex_client::Request {
+        method: http::Method::POST,
+        url: "https://example.invalid/responses".into(),
+        headers,
+        body: None,
+        compression: codex_client::RequestCompression::None,
+        timeout: None,
+        response_body_limit_bytes: None,
+    };
+    for _ in 0..2 {
+        let http_error = auth.apply_auth(request.clone()).await.unwrap_err();
+        assert_eq!(http_error.to_string(), handshake_error.to_string());
+    }
+    assert!(
+        matches!(handshake_error, codex_api::AuthError::Build(message)
+        if message == "managed checkpoint request has an unverified organization or project")
+    );
+}
+
+#[test_case::test_case(false; "HTTP retries then rejects a scoped request")]
+#[test_case::test_case(true; "open websocket rejects a scoped continuation")]
+#[tokio::test]
+async fn managed_checkpoint_transport_rejects_scoped_replay(websocket: bool) -> anyhow::Result<()> {
+    use core_test_support::responses;
+    use http::HeaderMap;
+    use http::HeaderName;
+    use http::HeaderValue;
+    use wiremock::Mock;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::path;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let response = vec![
+        responses::ev_response_created("bound-review"),
+        responses::ev_completed("bound-review"),
+    ];
+    let (http, socket, base_url) = if websocket {
+        let server =
+            responses::start_websocket_server(vec![vec![response.clone(), response]]).await;
+        let base_url = format!("{}/v1", server.uri().replacen("ws://", "http://", 1));
+        (None, Some(server), base_url)
+    } else {
+        let server = responses::start_mock_server().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(responses::sse_response(responses::sse(response)))
+            .mount(&server)
+            .await;
+        let base_url = format!("{}/v1", server.uri());
+        (Some(server), None, base_url)
+    };
+
+    let login = codex_login::AuthHeaders::new(HeaderMap::from_iter([(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer managed-reviewer"),
+    )]));
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::Headers(login));
+    let mut provider = ModelProviderInfo::create_openai_provider(Some(base_url));
+    provider.supports_websockets = websocket;
+    provider.request_max_retries = Some(1);
+    // Keep this test independent of developers' OpenAI account selectors.
+    provider.env_http_headers = None;
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(Arc::clone(&manager)));
+    let attachments = codex_extension_api::ExtensionData::new("managed-checkpoint-test".to_owned());
+    attachments.insert(super::RequiredModelAuthOwner {
+        owner: manager.auth_owner(),
+        replays_opaque_checkpoint: true,
+    });
+    let (tx_event, _rx_event) = async_channel::unbounded();
+    let mut session = client
+        .with_session_context(
+            crate::PromptCacheKey::default(),
+            /*session_id_override*/ None,
+            tx_event,
+            &attachments,
+            crate::cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+            /*required_cyber_access_programs*/ None,
+        )
+        .new_session();
+    let prompt = Arc::new(Prompt {
+        input: vec![serde_json::from_value(json!({
+            "type": "compaction", "id": "cmp-reviewer", "encrypted_content": "account-bound review evidence"
+        }))?],
+        ..Default::default()
+    });
+    let metadata = test_responses_metadata_for_client(
+        &session.client,
+        Some("guarded-review"),
+        format!("{}:0", session.client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let trace = InferenceTraceContext::disabled();
+    let sampling = super::SamplingOptions {
+        reasoning_effort: None,
+        reasoning_summary: codex_protocol::config_types::ReasoningSummary::None,
+        service_tier: None,
+    };
+    let response = session
+        .open_model_response(
+            &prompt,
+            &model,
+            &telemetry,
+            sampling.clone(),
+            &metadata,
+            &trace,
+        )
+        .await?;
+    let mut stream = response.into_raw_stream()?;
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        if matches!(event?, ResponseEvent::Completed { .. }) {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
+    assert_eq!(session.websocket_session.connection.is_some(), websocket);
+
+    let selector = HeaderName::from_static(codex_client::OPENAI_PROJECT_HEADER);
+    // Host Responses headers are merged inside the endpoint and are distinct from provider headers.
+    session.client.codex_responses_headers = Some(Arc::new(crate::CodexResponsesHeaders {
+        model: model.slug.clone(),
+        headers: HeaderMap::from_iter([(
+            selector.clone(),
+            HeaderValue::from_static("different-project"),
+        )]),
+    }));
+    let rejected = session
+        .open_model_response(&prompt, &model, &telemetry, sampling, &metadata, &trace)
+        .await;
+    let error = rejected
+        .err()
+        .expect("scope change must refuse checkpoint replay");
+    assert!(
+        error
+            .to_string()
+            .contains("unverified organization or project"),
+        "{error}"
+    );
+
+    if let Some(server) = socket {
+        assert_eq!(server.single_handshake().header(selector.as_str()), None);
+        let requests = server.single_connection();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .body_json()
+                .to_string()
+                .contains("account-bound review evidence")
+        );
+        server.shutdown().await;
+    } else {
+        let requests = http.unwrap().received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "only the unscoped request and its retry reached the endpoint"
+        );
+        for request in requests {
+            assert!(!request.headers.contains_key(&selector));
+            assert!(
+                String::from_utf8_lossy(&request.body).contains("account-bound review evidence")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn test_responses_metadata_for_client(
@@ -3442,6 +4049,12 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     drop(tx_event);
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
+        guardian_bridge_endpoint: None,
+        checkpoint_auth_owner: None,
+        checkpoint_destination: codex_model_provider::CheckpointDestination::from_resolved(
+            &test_model_provider().api_provider().await?,
+        ),
+        static_guardian_credential: None,
         wait_for_output: false,
         stream: codex_api::ResponseStream {
             routing_affinity: None,
@@ -3729,4 +4342,90 @@ fn reasoning_update_filter_handles_unknown_custom_and_ultra_efforts() {
     let mut unknown = input.clone();
     super::filter_reasoning_updates_for_model(&mut unknown, &model);
     assert_eq!(unknown, input);
+}
+
+#[tokio::test]
+async fn guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend() {
+    use codex_login::WorkspaceRouting;
+    use codex_login::WorkspaceRoutingRequest;
+    use codex_login::WorkspaceRoutingResolver;
+
+    struct Routing(std::sync::atomic::AtomicBool);
+    impl WorkspaceRoutingResolver for Routing {
+        fn resolve(
+            &self,
+            _request: WorkspaceRoutingRequest,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = std::io::Result<Option<WorkspaceRouting>>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(Some(WorkspaceRouting {
+                    chatgpt_account_id: "account_id".into(),
+                    backend_origin: if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                        "https://backend-b.example.invalid".into()
+                    } else {
+                        "https://backend-a.example.invalid".into()
+                    },
+                    account_routing_override: "NO_CONSTRAINT".into(),
+                }))
+            })
+        }
+    }
+
+    let manager =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider = create_model_provider(
+        ModelProviderInfo::create_openai_provider(/*base_url*/ None),
+        Some(Arc::clone(&manager)),
+    );
+    let routing = Arc::new(Routing(std::sync::atomic::AtomicBool::new(false)));
+    let resolver: Arc<dyn WorkspaceRoutingResolver> = routing.clone();
+    manager.set_workspace_routing_resolver(Arc::downgrade(&resolver));
+    let before = client
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await
+        .unwrap();
+    let owner = before.auth_owner.expect("verified issuing account");
+    assert!(
+        before
+            .api_provider
+            .base_url
+            .starts_with("https://backend-a.example.invalid/")
+    );
+    client.required_checkpoint_destination = Some(Arc::new(
+        codex_model_provider::CheckpointDestination::from_resolved(&before.api_provider),
+    ));
+    client.required_auth_owner = Some(Arc::new(super::RequiredModelAuthOwner {
+        owner,
+        replays_opaque_checkpoint: true,
+    }));
+    assert!(
+        client
+            .current_client_setup(super::ClientRouting::Workspace)
+            .await
+            .is_ok()
+    );
+
+    routing.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let resolved = client
+        .provider_client_setup(super::ClientRouting::Workspace, &client.state.provider)
+        .await
+        .unwrap();
+    assert!(
+        resolved
+            .api_provider
+            .base_url
+            .starts_with("https://backend-b.example.invalid/")
+    );
+    assert!(matches!(
+        client
+            .current_client_setup(super::ClientRouting::Workspace)
+            .await,
+        Err(error) if matches!(error.details(), CodexErrorDetails::TurnAborted)
+    ));
 }

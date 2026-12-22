@@ -72,8 +72,10 @@ pub(super) enum DecisionsError {
 
 pub(super) enum DecisionsCredential {
     ApiKey(String),
-    SavedLogin(Arc<AuthManager>),
-    RuntimeLogin(Arc<AuthManager>, u64),
+    ManagedLogin {
+        manager: Arc<AuthManager>,
+        source_generation: u64,
+    },
 }
 
 impl From<&str> for DecisionsCredential {
@@ -83,27 +85,18 @@ impl From<&str> for DecisionsCredential {
 }
 
 impl DecisionsCredential {
-    fn source_generation(&self) -> Option<u64> {
-        match self {
-            Self::ApiKey(_) => None,
-            Self::RuntimeLogin(_, source) => Some(*source),
-            Self::SavedLogin(manager) => {
-                let changes = manager.auth_change_state_receiver();
-                Some(changes.borrow().source_generation)
-            }
-        }
-    }
-
-    fn resolve(&self, source_generation: Option<u64>) -> Option<CodexAuth> {
+    fn resolve(&self) -> Option<CodexAuth> {
         match self {
             Self::ApiKey(key) => Some(CodexAuth::from_api_key(key)),
-            Self::SavedLogin(manager) | Self::RuntimeLogin(manager, _) => {
+            Self::ManagedLogin {
+                manager,
+                source_generation,
+            } => {
                 let auth = manager.auth_cached()?;
                 let source = manager.auth_change_state_for(&auth)?.source_generation;
                 let key = auth.api_key()?;
-                (Some(source) == source_generation
-                    && super::startup::valid_implicit_decisions_key(key))
-                .then_some(auth)
+                (source == *source_generation && super::startup::valid_implicit_decisions_key(key))
+                    .then_some(auth)
             }
         }
     }
@@ -167,8 +160,7 @@ impl DecisionsSampler {
                 DecisionsCredential::ApiKey(key) => {
                     runtime.bind_api_key(key, &context.credentials.runtime_config())
                 }
-                DecisionsCredential::SavedLogin(manager)
-                | DecisionsCredential::RuntimeLogin(manager, _) => {
+                DecisionsCredential::ManagedLogin { manager, .. } => {
                     runtime.bind(Arc::clone(manager))
                 }
             };
@@ -199,7 +191,6 @@ impl DecisionsSampler {
         input: &[ResponseItemEnvelope],
     ) -> DecisionsTask {
         let started = Instant::now();
-        let source_generation = self.credential.source_generation();
         let body = (|| {
             let [tools, instructions, evidence @ ..] = input else {
                 return Err(DecisionsError::UnexpectedRequestSetup);
@@ -222,14 +213,13 @@ impl DecisionsSampler {
             }
             request_body(rubric, evidence.iter().map(|item| &item.item))
         })();
-        self.spawn_request(body, started, source_generation)
+        self.spawn_request(body, started)
     }
 
     fn spawn_request(
         self: &Arc<Self>,
         body: Result<Value, DecisionsError>,
         started: Instant,
-        source_generation: Option<u64>,
     ) -> DecisionsTask {
         let body = match body {
             Ok(body) => body,
@@ -255,7 +245,7 @@ impl DecisionsSampler {
             let Ok(_permit) = sampler.slots.acquire().await else {
                 return (Err(DecisionsError::Transport), started.elapsed());
             };
-            let result = tokio::time::timeout(DEADLINE, sampler.request(body, source_generation))
+            let result = tokio::time::timeout(DEADLINE, sampler.request(body))
                 .await
                 .unwrap_or(Err(DecisionsError::Timeout));
             (result, started.elapsed())
@@ -267,14 +257,10 @@ impl DecisionsSampler {
         }
     }
 
-    async fn request(
-        &self,
-        body: Value,
-        source_generation: Option<u64>,
-    ) -> Result<&'static str, DecisionsError> {
+    async fn request(&self, body: Value) -> Result<&'static str, DecisionsError> {
         let auth = self
             .credential
-            .resolve(source_generation)
+            .resolve()
             .ok_or(DecisionsError::Credentials)?;
         let headers = http::HeaderMap::new();
         let resolved = match &self.runtime_auth {
@@ -304,6 +290,18 @@ impl DecisionsSampler {
             .apply_auth_headers(http::HeaderMap::new())
             .await
             .map_err(|_| DecisionsError::Credentials)?;
+        if let DecisionsCredential::ManagedLogin {
+            manager,
+            source_generation,
+        } = &self.credential
+            && manager
+                .auth_change_state_receiver()
+                .borrow()
+                .source_generation
+                != *source_generation
+        {
+            return Err(DecisionsError::Credentials);
+        }
         let request = client.post(&self.url).headers(headers).json(&body);
         drop(body);
         let mut response = request

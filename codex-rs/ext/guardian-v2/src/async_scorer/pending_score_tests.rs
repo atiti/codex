@@ -27,7 +27,12 @@ async fn install_sampler(
     store.remove::<ConversationBackend>();
     ConversationBackend::install(
         store,
-        ConversationBackend::new(sampler, /*revision*/ 0, /*metrics*/ None),
+        ConversationBackend::new(
+            sampler,
+            /*revision*/ 0,
+            /*metrics*/ None,
+            Some(test_binding(store)),
+        ),
     );
     Ok(metrics)
 }

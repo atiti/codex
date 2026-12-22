@@ -27,7 +27,9 @@ mod turn_lifecycle;
 mod world_state;
 
 pub use approval_review::ApprovalDecision;
+pub use approval_review::ApprovalDecisionFreshness;
 pub use approval_review::ApprovalDecisionInput;
+pub use approval_review::GuardianProviderBinding;
 pub use approval_review::GuardianV2Enabled;
 pub use approval_review::SynchronousApprovalReviewer;
 pub use context::TurnContextContributionInput;
@@ -475,6 +477,16 @@ pub trait ToolLifecycleContributor: Send + Sync {
         Box::pin(std::future::ready(()))
     }
 
+    /// Supplies a verified reviewer identity captured for this invocation, when available.
+    /// Existing lifecycle contributors continue to receive the same tool input.
+    fn on_tool_start_bound<'a>(
+        &'a self,
+        input: ToolStartInput<'a>,
+        _binding: Option<&'a crate::GuardianProviderBinding>,
+    ) -> ToolLifecycleFuture<'a> {
+        self.on_tool_start(input)
+    }
+
     /// Called for a resolved builtin command before attribution and execution.
     ///
     /// This includes commands issued by code mode. It does not imply that
@@ -546,6 +558,15 @@ pub trait ApprovalReviewContributor: Send + Sync {
         _input: &'a ApprovalDecisionInput<'_>,
     ) -> ExtensionFuture<'a, Option<ApprovalDecision>> {
         Box::pin(std::future::ready(None))
+    }
+
+    /// Claims one request and optionally supplies a final check for delegated authority.
+    fn decide_with_freshness<'a>(
+        &'a self,
+        input: &'a ApprovalDecisionInput<'_>,
+    ) -> ExtensionFuture<'a, Option<(ApprovalDecision, Option<ApprovalDecisionFreshness>)>> {
+        let decision = self.decide(input);
+        Box::pin(async move { decision.await.map(|decision| (decision, None)) })
     }
 }
 

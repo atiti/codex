@@ -34,7 +34,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+mod guardian_bridge;
 mod response_delivery;
+use guardian_bridge::BoundGuardianBridgeReview;
+pub(crate) use guardian_bridge::ExternalGuardianActorBridge;
+use guardian_bridge::GUARDIAN_BRIDGE_REVIEW_PATH;
+use guardian_bridge::GUARDIAN_BRIDGE_VERIFY_PATH;
+pub(crate) use guardian_bridge::GuardianBridgeEndpoint;
+pub(crate) use guardian_bridge::GuardianBridgeReviewBinding;
+pub(crate) use guardian_bridge::GuardianBridgeReviewUnavailable;
+use guardian_bridge::direct_bridge_transport;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 #[path = "client_tool_namespaces.rs"]
@@ -49,7 +58,12 @@ use crate::tools::ExecutedToolCalls;
 use async_channel::Sender;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
+use codex_api::AuthError;
+use codex_api::AuthHeaderTelemetry;
+use codex_api::AuthHeadersFuture;
 use codex_api::AuthProvider;
+use codex_api::AuthProviderFuture;
+use codex_api::AuthRefreshFuture;
 use codex_api::Compression;
 use codex_api::MemoriesClient as ApiMemoriesClient;
 use codex_api::MemorySummarizeInput as ApiMemorySummarizeInput;
@@ -80,10 +94,12 @@ use codex_api::build_session_headers;
 use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::HttpTransport;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::RefreshTokenError;
 use codex_login::UnauthorizedRecovery;
+use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::add_originator_header;
 use codex_otel::SessionTelemetry;
 use codex_otel::WEBSOCKET_CONTINUATION_COUNT_METRIC;
@@ -368,6 +384,11 @@ pub(crate) struct QuoteGuardianReplies;
 /// call site.
 #[derive(Debug, Clone)]
 pub struct ModelClient {
+    required_auth_owner: Option<Arc<RequiredModelAuthOwner>>,
+    required_checkpoint_destination: Option<Arc<codex_model_provider::CheckpointDestination>>,
+    required_static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
+    guardian_bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
+    external_guardian_actor_bridge: Option<Arc<ExternalGuardianActorBridge>>,
     quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
@@ -385,6 +406,115 @@ pub struct ModelClient {
     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
     pub(crate) prediction_source: Option<Arc<PredictionSource>>,
+}
+
+/// Startup binding for internal reviewer threads whose history belongs to one account.
+#[derive(Debug)]
+pub(crate) struct RequiredModelAuthOwner {
+    pub(crate) owner: AuthOwner,
+    pub(crate) replays_opaque_checkpoint: bool,
+}
+
+/// Startup binding for reviewer sessions using a directly configured credential.
+pub(crate) struct RequiredStaticGuardianCredential(
+    pub(crate) codex_model_provider::StaticGuardianCredential,
+);
+
+/// Recheck the bound account whenever a request attempt applies its resolved credentials.
+struct OwnerBoundRequestAuth {
+    owner: AuthOwner,
+    inner: SharedAuthProvider,
+    protects_checkpoint: bool,
+}
+
+fn is_managed_checkpoint_scope_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case(codex_client::OPENAI_ORGANIZATION_HEADER)
+        || name.eq_ignore_ascii_case(codex_client::OPENAI_PROJECT_HEADER)
+}
+
+pub(crate) fn has_managed_checkpoint_scope(headers: &ApiHeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|name| is_managed_checkpoint_scope_header(name.as_str()))
+}
+
+impl OwnerBoundRequestAuth {
+    fn ensure_current(&self) -> std::result::Result<(), AuthError> {
+        if self.owner.is_current() {
+            Ok(())
+        } else {
+            Err(AuthError::Build("model request account changed".to_owned()))
+        }
+    }
+
+    fn before_auth(&self, headers: &mut ApiHeaderMap) -> std::result::Result<(), AuthError> {
+        self.ensure_current()?;
+        if self.protects_checkpoint {
+            headers.remove(http::header::AUTHORIZATION);
+        }
+        Ok(())
+    }
+
+    fn after_auth(&self, headers: &ApiHeaderMap) -> std::result::Result<(), AuthError> {
+        self.ensure_current()?;
+        if self.protects_checkpoint {
+            if headers
+                .get(http::header::AUTHORIZATION)
+                .is_none_or(HeaderValue::is_empty)
+            {
+                return Err(AuthError::Build(
+                    "managed checkpoint request is missing authorization".into(),
+                ));
+            }
+            if has_managed_checkpoint_scope(headers) {
+                return Err(AuthError::Build(
+                    "managed checkpoint request has an unverified organization or project".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AuthProvider for OwnerBoundRequestAuth {
+    fn add_auth_headers(&self, headers: &mut ApiHeaderMap) -> std::result::Result<(), AuthError> {
+        self.before_auth(headers)?;
+        self.inner.add_auth_headers(headers)?;
+        self.after_auth(headers)
+    }
+
+    fn auth_header_telemetry(&self) -> std::result::Result<AuthHeaderTelemetry, AuthError> {
+        self.inner.auth_header_telemetry()
+    }
+
+    fn apply_auth_headers(&self, mut headers: ApiHeaderMap) -> AuthHeadersFuture<'_> {
+        Box::pin(async move {
+            self.before_auth(&mut headers)?;
+            let headers = self.inner.apply_auth_headers(headers).await?;
+            self.after_auth(&headers)?;
+            Ok(headers)
+        })
+    }
+
+    fn apply_auth(&self, mut request: codex_client::Request) -> AuthProviderFuture<'_> {
+        Box::pin(async move {
+            self.before_auth(&mut request.headers)?;
+            let request = self.inner.apply_auth(request).await?;
+            self.after_auth(&request.headers)?;
+            Ok(request)
+        })
+    }
+
+    fn refresh_after_unauthorized(&self, rejected_headers: ApiHeaderMap) -> AuthRefreshFuture<'_> {
+        Box::pin(async move {
+            self.owner.is_current()
+                && self
+                    .inner
+                    .refresh_after_unauthorized(rejected_headers)
+                    .await
+                && self.owner.is_current()
+        })
+    }
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -451,6 +581,8 @@ struct WebsocketSession {
     runtime_id: Option<String>,
     /// Owner of the cached state, including before a connection is opened.
     auth_owner: Option<AuthOwner>,
+    checkpoint_auth_owner: Option<AuthOwner>,
+    static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     connection_key: Option<ResponsesConnectionKey>,
     last_request: Option<Arc<ResponsesApiRequest>>,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
@@ -960,6 +1092,11 @@ impl ModelClient {
             && !crate::guardian::is_basic_session_source(&session_source)
             && !memory_consolidation;
         Self {
+            required_auth_owner: None,
+            required_checkpoint_destination: None,
+            required_static_guardian_credential: None,
+            guardian_bridge_review: None,
+            external_guardian_actor_bridge: None,
             quote_guardian_replies: false,
             state: Arc::new(ModelClientState {
                 thread_id,
@@ -1041,6 +1178,22 @@ impl ModelClient {
         self.session_id_override = session_id_override;
         self.event_sender = Some(event_sender);
         self.codex_responses_headers = thread_extension_data.get::<CodexResponsesHeaders>();
+        self.required_auth_owner = thread_extension_data.remove::<RequiredModelAuthOwner>();
+        self.required_checkpoint_destination =
+            thread_extension_data.remove::<codex_model_provider::CheckpointDestination>();
+        self.required_static_guardian_credential = thread_extension_data
+            .remove::<RequiredStaticGuardianCredential>()
+            .map(|owner| owner.0.clone());
+        self.guardian_bridge_review = thread_extension_data
+            .remove::<GuardianBridgeReviewBinding>()
+            .map(|binding| {
+                Arc::new(BoundGuardianBridgeReview {
+                    binding,
+                    unavailable: AtomicBool::new(false),
+                })
+            });
+        self.external_guardian_actor_bridge =
+            thread_extension_data.remove::<ExternalGuardianActorBridge>();
         self.usage_attribution_policy = thread_extension_data
             .get::<UsageAttributionPolicy>()
             .map(|policy| *policy)
@@ -1051,6 +1204,92 @@ impl ModelClient {
         // by a later change to that parent's active model.
         self.prediction_source = thread_extension_data.remove();
         self
+    }
+
+    pub(crate) fn has_bridge_review_binding(&self) -> bool {
+        self.guardian_bridge_review.is_some() || self.external_guardian_actor_bridge.is_some()
+    }
+
+    pub(crate) fn bridge_review_unavailable(&self) -> bool {
+        self.guardian_bridge_review
+            .as_ref()
+            .is_some_and(|review| review.unavailable.load(Ordering::Acquire))
+            || self
+                .external_guardian_actor_bridge
+                .as_ref()
+                .is_some_and(|actor| actor.unavailable.load(Ordering::Acquire))
+    }
+
+    /// Revalidate the issuing account before the caller accepts an automatic verdict.
+    pub(crate) async fn verify_bridge_review_binding(
+        &self,
+        deadline: codex_guardian_reviewer::ReviewDeadline,
+        cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<(), codex_guardian_reviewer::GuardianReviewSessionOutcome> {
+        use codex_guardian_reviewer::GuardianReviewSessionOutcome;
+
+        if let Some(actor) = &self.external_guardian_actor_bridge {
+            return codex_guardian_reviewer::run_before_review_deadline(deadline, cancellation, async {
+                actor
+                    .verify()
+                    .await
+                    .map_err(|_| GuardianReviewSessionOutcome::ReviewerUnavailable {
+                        reason: "the configured Claude bridge could not verify the reviewer account",
+                    })
+            })
+            .await?;
+        }
+        let Some(review) = self.guardian_bridge_review.as_ref() else {
+            return Ok(());
+        };
+        codex_guardian_reviewer::run_before_review_deadline(deadline, cancellation, async {
+            if self.bridge_review_unavailable() {
+                return Err(GuardianReviewSessionOutcome::Aborted);
+            }
+            let setup = self
+                .current_client_setup(ClientRouting::Workspace)
+                .await
+                .map_err(|_| GuardianReviewSessionOutcome::Aborted)?;
+            if GuardianBridgeEndpoint::from_provider(self.state.provider.info()).as_ref()
+                != Some(&review.binding.endpoint)
+                || !review
+                    .binding
+                    .endpoint
+                    .matches_resolved_provider(&setup.api_provider)
+            {
+                return Err(GuardianReviewSessionOutcome::Aborted);
+            }
+            let mut request = setup
+                .api_provider
+                .build_request(http::Method::POST, GUARDIAN_BRIDGE_VERIFY_PATH);
+            request.response_body_limit_bytes = Some(1024);
+            review.binding.insert_headers(&mut request.headers);
+            request.headers.insert(
+                X_OPENAI_SUBAGENT_HEADER,
+                HeaderValue::from_static("guardian"),
+            );
+            match direct_bridge_transport(&setup.http_client_factory)
+                .execute(request)
+                .await
+            {
+                Ok(response) if response.status == StatusCode::NO_CONTENT => Ok(()),
+                Err(TransportError::Http {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => Err(GuardianReviewSessionOutcome::ReviewerUnavailable {
+                    reason: "the configured Claude bridge does not support receipt verification",
+                }),
+                Err(TransportError::Http {
+                    status: StatusCode::BAD_REQUEST,
+                    body: Some(body),
+                    ..
+                }) if guardian_bridge::has_binding_unavailable_code(&body) => {
+                    Err(GuardianReviewSessionOutcome::StaleAuthorization)
+                }
+                _ => Err(GuardianReviewSessionOutcome::Aborted),
+            }
+        })
+        .await?
     }
 
     pub(crate) fn validate_required_cyber_access_program(
@@ -1151,6 +1390,11 @@ impl ModelClient {
             collect_auth_env_telemetry(provider.info(), codex_api_key_env_enabled);
         let include_attestation = provider.supports_attestation();
         let client = Self {
+            required_auth_owner: self.required_auth_owner.clone(),
+            required_checkpoint_destination: self.required_checkpoint_destination.clone(),
+            required_static_guardian_credential: self.required_static_guardian_credential.clone(),
+            guardian_bridge_review: self.guardian_bridge_review.clone(),
+            external_guardian_actor_bridge: self.external_guardian_actor_bridge.clone(),
             quote_guardian_replies: self.quote_guardian_replies,
             usage_attribution_policy: self.usage_attribution_policy.clone(),
             prediction_source: self.prediction_source.clone(),
@@ -1212,6 +1456,12 @@ impl ModelClient {
 
     pub(crate) fn auth_owner(&self) -> Option<AuthOwner> {
         codex_model_provider::request_auth_owner(self.state.provider.as_ref())
+    }
+
+    pub(crate) fn static_guardian_credential_is_current(&self) -> bool {
+        self.required_static_guardian_credential
+            .as_ref()
+            .is_none_or(|credential| credential.is_current(self.state.provider.as_ref()))
     }
 
     fn take_cached_websocket_session(&self) -> WebsocketSession {
@@ -1824,6 +2074,7 @@ impl ModelClient {
     /// WebSocket use is controlled by provider capability and session-scoped fallback state.
     pub fn responses_websocket_enabled(&self) -> bool {
         if !self.state.provider.info().supports_websockets
+            || self.guardian_bridge_review.is_some()
             || self.state.disable_websockets.load(Ordering::Relaxed)
         {
             return false;
@@ -1837,8 +2088,141 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self, routing: ClientRouting) -> Result<CurrentClientSetup> {
-        self.provider_client_setup(routing, &self.state.provider)
+        self.check_required_auth_owner(
+            self.required_auth_owner
+                .as_ref()
+                .map(|binding| &binding.owner),
+        )?;
+        let mut setup = self
+            .provider_client_setup(routing, &self.state.provider)
+            .await?;
+        self.check_required_auth_owner(setup.auth_owner.as_ref())?;
+        if let Some(expected) = &self.required_checkpoint_destination {
+            if expected.as_ref()
+                != &codex_model_provider::CheckpointDestination::from_resolved(&setup.api_provider)
+            {
+                return Err(CodexErr::TurnAborted);
+            }
+            setup.redirect_policy = ClientRedirectPolicy::Reject;
+        }
+        if let Some(binding) = &self.required_auth_owner {
+            setup.api_auth = Arc::new(OwnerBoundRequestAuth {
+                owner: binding.owner.clone(),
+                inner: setup.api_auth,
+                protects_checkpoint: binding.replays_opaque_checkpoint,
+            });
+            if binding.replays_opaque_checkpoint {
+                setup.redirect_policy = ClientRedirectPolicy::Reject;
+            }
+        }
+        let provider = self.state.provider.as_ref();
+        if let Some(credential) = &self.required_static_guardian_credential {
+            setup.require_static_guardian_credential(provider, credential)?;
+        }
+        if self.external_guardian_actor_bridge.is_some() {
+            setup.redirect_policy = ClientRedirectPolicy::Reject;
+        }
+        Ok(setup)
+    }
+
+    fn pin_guardian_request_credentials(
+        &self,
+        setup: &mut CurrentClientSetup,
+        metadata: &CodexResponsesMetadata,
+    ) -> Result<(
+        Option<codex_model_provider::StaticGuardianCredential>,
+        Option<AuthOwner>,
+    )> {
+        let provider = self.state.provider.as_ref();
+        let compaction = matches!(
+            metadata.request_kind,
+            Some(CodexResponsesRequestKind::Compaction(_))
+        );
+        let static_credential = if let Some(required) = &self.required_static_guardian_credential {
+            // current_client_setup already pinned this reviewer's auth.
+            Some(required.clone())
+        } else if (compaction
+            || metadata.auto_review_enabled == Some(true)
+            || metadata.guardian_requires_credential_proof
+            || metadata.node_repl_auto_review_required == Some(true))
+            && let Some(credential) = setup.static_guardian_credential(provider)
+        {
+            setup.require_static_guardian_credential(provider, &credential)?;
+            Some(credential)
+        } else {
+            None
+        };
+        let info = provider.info();
+        // The built-in OpenAI provider declares these selectors even when neither is set.
+        // Only the managed login may select the account for a checkpoint we can replay.
+        let checkpoint_owner = if compaction
+            && codex_model_provider::provider_uses_first_party_auth_path(info)
+            && info.gateway_oauth.is_none()
+            && info.env_http_headers.as_ref().is_none_or(|headers| {
+                headers
+                    .keys()
+                    .all(|name| is_managed_checkpoint_scope_header(name))
+            })
+            && !has_managed_checkpoint_scope(&setup.api_provider.headers)
+            && self
+                .codex_responses_headers
+                .as_ref()
+                .is_none_or(|config| !has_managed_checkpoint_scope(&config.headers))
+            && !setup
+                .api_auth
+                .to_auth_headers()
+                .is_ok_and(|headers| has_managed_checkpoint_scope(&headers))
+            && let Some(owner) = setup.auth_owner.as_ref().filter(|owner| owner.is_current())
+            && setup
+                .api_auth
+                .auth_header_telemetry()
+                .is_ok_and(|auth| auth.attached && auth.name == Some("authorization"))
+        {
+            setup.api_auth = Arc::new(OwnerBoundRequestAuth {
+                owner: owner.clone(),
+                inner: Arc::clone(&setup.api_auth),
+                protects_checkpoint: true,
+            });
+            setup.redirect_policy = ClientRedirectPolicy::Reject;
+            Some(owner.clone())
+        } else {
+            None
+        };
+        Ok((static_credential, checkpoint_owner))
+    }
+
+    fn check_required_auth_owner(&self, actual: Option<&AuthOwner>) -> Result<()> {
+        if self
+            .required_auth_owner
+            .as_ref()
+            .is_some_and(|binding| Some(&binding.owner) != actual || !binding.owner.is_current())
+        {
+            return Err(CodexErr::TurnAborted);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn resolved_checkpoint_transport(
+        &self,
+        provider: &SharedModelProvider,
+    ) -> Option<(
+        crate::context_manager::CompactionCredential,
+        codex_model_provider::CheckpointDestination,
+    )> {
+        use crate::context_manager::CompactionCredential;
+        let setup = self
+            .provider_client_setup(ClientRouting::Workspace, provider)
             .await
+            .ok()?;
+        let credential = if let Some(owner) = setup.auth_owner.as_ref() {
+            CompactionCredential::Managed(owner.clone())
+        } else {
+            CompactionCredential::Static(setup.static_guardian_credential(provider.as_ref())?)
+        };
+        Some((
+            credential,
+            codex_model_provider::CheckpointDestination::from_resolved(&setup.api_provider),
+        ))
     }
 
     async fn provider_client_setup(
@@ -2435,10 +2819,13 @@ impl ModelClientSession {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            let (static_guardian_credential, checkpoint_auth_owner) = self
+                .client
+                .pin_guardian_request_credentials(&mut client_setup, responses_metadata)?;
             let auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2466,6 +2853,8 @@ impl ModelClientSession {
                     api_auth: client_setup.api_auth,
                     http_client_factory: client_setup.http_client_factory,
                     auth_owner: client_setup.auth_owner,
+                    checkpoint_auth_owner,
+                    static_guardian_credential,
                     responses_metadata: &websocket_metadata,
                     auth_context,
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint("/responses"),
@@ -2529,6 +2918,8 @@ impl ModelClientSession {
             api_auth,
             http_client_factory,
             auth_owner,
+            checkpoint_auth_owner,
+            static_guardian_credential,
             responses_metadata,
             auth_context,
             request_route_telemetry,
@@ -2557,7 +2948,9 @@ impl ModelClientSession {
         let needs_new = self.websocket_session.connection.is_none() || reset_reason.is_some();
         // Resolving an external auth provider can change ownership during client setup.
         let owner_changed = self.websocket_session.auth_owner != auth_owner
-            || auth_owner.as_ref().is_some_and(|owner| !owner.is_current());
+            || auth_owner.as_ref().is_some_and(|owner| !owner.is_current())
+            || self.websocket_session.checkpoint_auth_owner != checkpoint_auth_owner
+            || self.websocket_session.static_guardian_credential != static_guardian_credential;
         if owner_changed {
             self.turn_state = Arc::new(OnceLock::new());
         }
@@ -2593,6 +2986,8 @@ impl ModelClientSession {
             self.websocket_session.responses_headers = responses_headers.clone();
             self.websocket_session.runtime_id = runtime_id;
             self.websocket_session.auth_owner = auth_owner;
+            self.websocket_session.checkpoint_auth_owner = checkpoint_auth_owner;
+            self.websocket_session.static_guardian_credential = static_guardian_credential;
             self.websocket_session.connection_key = Some(connection_key);
             self.websocket_session
                 .set_connection_reused(/*connection_reused*/ false);
@@ -2653,6 +3048,16 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        // Bridge parent identity travels exclusively in the private HTTP headers.
+        let bridge_metadata = self.client.guardian_bridge_review.as_ref().map(|_| {
+            let mut metadata = responses_metadata.clone();
+            metadata.parent_thread_id = None;
+            metadata.forked_from_thread_id = None;
+            metadata.parent_response_id = None;
+            metadata.parent_routing_affinity = None;
+            metadata
+        });
+        let responses_metadata = bridge_metadata.as_ref().unwrap_or(responses_metadata);
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -2660,10 +3065,32 @@ impl ResponsesHttpExecutor<'_> {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            let (static_guardian_credential, checkpoint_auth_owner) = self
+                .client
+                .pin_guardian_request_credentials(&mut client_setup, responses_metadata)?;
+            let bridge_endpoint = GuardianBridgeEndpoint::from_provider(
+                self.client.state.provider.info(),
+            )
+            .filter(|endpoint| endpoint.matches_resolved_provider(&client_setup.api_provider));
+            let bridge_review = self.client.guardian_bridge_review.as_ref();
+            if let Some(review) = bridge_review
+                && (bridge_endpoint.as_ref() != Some(&review.binding.endpoint)
+                    || self.client.bridge_review_unavailable())
+            {
+                review.unavailable.store(true, Ordering::Release);
+                return Err(CodexErr::InvalidRequest(
+                    GuardianBridgeReviewUnavailable.to_string(),
+                ));
+            }
+            let responses_path = if bridge_review.is_some() {
+                GUARDIAN_BRIDGE_REVIEW_PATH
+            } else {
+                RESPONSES_PATH
+            };
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
@@ -2689,8 +3116,12 @@ impl ResponsesHttpExecutor<'_> {
                 include_internal && self.client.captures_result_bodies(),
                 &responses_headers,
             );
-            tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
+            tracing::Span::current().record("api.path", responses_path);
+            let transport = if bridge_endpoint.is_some() {
+                direct_bridge_transport(&client_setup.http_client_factory)
+            } else {
+                client_setup.http_transport(responses_path)?
+            };
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2702,8 +3133,9 @@ impl ResponsesHttpExecutor<'_> {
             let (request_telemetry, sse_telemetry) = ModelClientSession::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
-                RequestRouteTelemetry::for_endpoint("/responses"),
+                RequestRouteTelemetry::for_endpoint(responses_path),
                 self.client.state.auth_env_telemetry.clone(),
+                bridge_review.cloned(),
             );
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
             let mut options = self
@@ -2735,6 +3167,19 @@ impl ResponsesHttpExecutor<'_> {
             );
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
+                if bridge_review.is_none()
+                    && GuardianBridgeEndpoint::is_expected(
+                        prompt.model_provider_id.as_deref().unwrap_or_default(),
+                        self.client.state.provider.info(),
+                    )
+                {
+                    return Err(CodexErr::InvalidRequest(
+                        GuardianBridgeReviewUnavailable.to_string(),
+                    ));
+                }
+            }
+            if bridge_review.is_some() {
+                request.prompt_cache_key = None;
             }
             if let Some(header_value) = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
@@ -2773,6 +3218,9 @@ impl ResponsesHttpExecutor<'_> {
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
             options.extra_headers.extend(responses_headers);
+            if let Some(review) = bridge_review {
+                review.binding.insert_headers(&mut options.extra_headers);
+            }
             if include_installation_id {
                 add_responses_installation_id(
                     &mut options.extra_headers,
@@ -2819,17 +3267,28 @@ impl ResponsesHttpExecutor<'_> {
                     )
                     .await?;
             }
+            let checkpoint_destination = codex_model_provider::CheckpointDestination::from_resolved(
+                &client_setup.api_provider,
+            );
+            let reviewer_auth = client_setup.api_auth;
+            let reviewer_auth = match &self.client.external_guardian_actor_bridge {
+                Some(actor) => actor.guard_http_auth(reviewer_auth),
+                None => reviewer_auth,
+            };
             let client = ApiResponsesClient::new(
                 transport,
                 with_default_stream_exclusions(client_setup.api_provider),
-                client_setup.api_auth,
+                reviewer_auth,
             )
+            .with_path(responses_path)
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
             options.tool_results = self.client.sampling_result_bodies(
                 responses_metadata,
                 result_body_destination.as_ref(),
                 &request.input,
             );
+            self.client
+                .check_required_auth_owner(client_setup.auth_owner.as_ref())?;
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
                     inference_trace_attempt.record_started(
@@ -2846,6 +3305,10 @@ impl ResponsesHttpExecutor<'_> {
                 Ok(stream) => {
                     return Ok(OpenedModelResponse {
                         stream,
+                        guardian_bridge_endpoint: bridge_endpoint,
+                        checkpoint_auth_owner,
+                        checkpoint_destination,
+                        static_guardian_credential,
                         wait_for_output: false,
                         telemetry: request_session_telemetry,
                         trace: inference_trace_attempt,
@@ -2884,6 +3347,11 @@ impl ResponsesHttpExecutor<'_> {
                     continue;
                 }
                 Err(err) => {
+                    if let Some(review) = bridge_review
+                        && guardian_bridge::is_binding_unavailable(&err)
+                    {
+                        review.unavailable.store(true, Ordering::Release);
+                    }
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
                     let err = crate::quota_recovery::tag_error(
@@ -2947,10 +3415,13 @@ impl ModelClientSession {
         loop {
             crate::model_request::check_budget(&self.client.request_contributors, &thread_id, kind)
                 .await?;
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            let (static_guardian_credential, checkpoint_auth_owner) = self
+                .client
+                .pin_guardian_request_credentials(&mut client_setup, responses_metadata)?;
             let quota_account = crate::quota_recovery::check_request_auth(
                 client_setup.auth.as_ref(),
                 client_setup.agent_identity_telemetry.is_none()
@@ -3020,6 +3491,9 @@ impl ModelClientSession {
             } else {
                 session_telemetry_for_request(session_telemetry, &request)
             };
+            let checkpoint_destination = codex_model_provider::CheckpointDestination::from_resolved(
+                &client_setup.api_provider,
+            );
             match self
                 .websocket_connection(WebsocketConnectParams {
                     session_telemetry,
@@ -3028,6 +3502,8 @@ impl ModelClientSession {
                     api_auth: client_setup.api_auth,
                     http_client_factory: client_setup.http_client_factory,
                     auth_owner: client_setup.auth_owner,
+                    checkpoint_auth_owner,
+                    static_guardian_credential,
                     runtime_id: client_setup.runtime_id,
                     responses_metadata: &websocket_metadata,
                     auth_context: request_auth_context,
@@ -3283,6 +3759,30 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            if let Some(actor) = &self.client.external_guardian_actor_bridge {
+                actor
+                    .verify()
+                    .await
+                    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+            }
+            self.client
+                .check_required_auth_owner(self.websocket_session.auth_owner.as_ref())?;
+            if self
+                .websocket_session
+                .checkpoint_auth_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.is_current())
+            {
+                return Err(CodexErr::TurnAborted);
+            }
+            if self
+                .websocket_session
+                .static_guardian_credential
+                .as_ref()
+                .is_some_and(|credential| !credential.is_current(provider.as_ref()))
+            {
+                return Err(CodexErr::TurnAborted);
+            }
             let stream_result = websocket_connection
                 .stream_request_with_observer(
                     ws_request,
@@ -3340,6 +3840,13 @@ impl ModelClientSession {
             let (last_response_tx, last_response_rx) = oneshot::channel();
             let stream = OpenedModelResponse {
                 stream: stream_result,
+                guardian_bridge_endpoint: None,
+                checkpoint_auth_owner: self.websocket_session.checkpoint_auth_owner.clone(),
+                checkpoint_destination,
+                static_guardian_credential: self
+                    .websocket_session
+                    .static_guardian_credential
+                    .clone(),
                 wait_for_output: false,
                 telemetry: request_session_telemetry,
                 trace: inference_trace_attempt,
@@ -3359,13 +3866,16 @@ impl ModelClientSession {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
+        bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     ) -> (Arc<dyn RequestTelemetry>, Arc<dyn SseTelemetry>) {
-        let telemetry = Arc::new(ApiTelemetry::new(
+        let mut telemetry = ApiTelemetry::new(
             session_telemetry.clone(),
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
-        ));
+        );
+        telemetry.bridge_review = bridge_review;
+        let telemetry = Arc::new(telemetry);
         let request_telemetry: Arc<dyn RequestTelemetry> = telemetry.clone();
         let sse_telemetry: Arc<dyn SseTelemetry> = telemetry;
         (request_telemetry, sse_telemetry)
@@ -3694,6 +4204,10 @@ const STREAM_DROPPED_REASON: &str = "response stream dropped before provider ter
 /// a synchronous post-hook must finish before Core can use the response.
 pub(crate) struct OpenedModelResponse {
     stream: codex_api::ResponseStream,
+    guardian_bridge_endpoint: Option<GuardianBridgeEndpoint>,
+    checkpoint_auth_owner: Option<AuthOwner>,
+    checkpoint_destination: codex_model_provider::CheckpointDestination,
+    static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     /// Defer provisional events until this attempt has output to publish.
     pub(crate) wait_for_output: bool,
     telemetry: SessionTelemetry,
@@ -3705,6 +4219,50 @@ pub(crate) struct OpenedModelResponse {
 }
 
 impl OpenedModelResponse {
+    /// Return the verified static account used by this transport's exact provider.
+    pub(crate) fn static_guardian_credential(
+        &self,
+        provider: &SharedModelProvider,
+    ) -> Option<codex_model_provider::StaticGuardianCredential> {
+        if !Arc::ptr_eq(&self.client.provider, provider) {
+            return None;
+        }
+        self.static_guardian_credential
+            .as_ref()
+            .filter(|credential| credential.is_current(provider.as_ref()))
+            .cloned()
+    }
+
+    /// Return the account resolved by the successful transport attempt, if tracked.
+    pub(crate) fn checkpoint_transport(
+        &self,
+        provider: &SharedModelProvider,
+    ) -> Option<(
+        crate::context_manager::CompactionCredential,
+        codex_model_provider::CheckpointDestination,
+    )> {
+        use crate::context_manager::CompactionCredential;
+        if !Arc::ptr_eq(&self.client.provider, provider) {
+            return None;
+        }
+        if let Some(owner) = self
+            .checkpoint_auth_owner
+            .as_ref()
+            .filter(|owner| owner.is_current())
+        {
+            return Some((
+                CompactionCredential::Managed(owner.clone()),
+                self.checkpoint_destination.clone(),
+            ));
+        }
+        self.static_guardian_credential(provider).map(|credential| {
+            (
+                CompactionCredential::Static(credential),
+                self.checkpoint_destination.clone(),
+            )
+        })
+    }
+
     fn into_raw_stream(self) -> Result<ResponseStream> {
         self.deliver(
             &mut None, /*sampling_turn*/ None, /*settlement*/ None,
@@ -3749,6 +4307,8 @@ impl OpenedModelResponse {
         );
         stream.interrupt = interrupt;
         stream.routing_affinity = routing_affinity;
+        stream.guardian_bridge_endpoint = self.guardian_bridge_endpoint;
+        stream.static_guardian_credential = self.static_guardian_credential;
         Ok(stream)
     }
 }
@@ -3946,6 +4506,8 @@ where
     SamplingStream {
         upstream_request_id: request_id,
         routing_affinity: None,
+        guardian_bridge_endpoint: None,
+        static_guardian_credential: None,
         rx_event,
         interrupt: None,
         consumer_dropped: consumer_dropped_for_stream,
@@ -4032,6 +4594,8 @@ struct WebsocketConnectParams<'a> {
     api_auth: SharedAuthProvider,
     http_client_factory: HttpClientFactory,
     auth_owner: Option<AuthOwner>,
+    checkpoint_auth_owner: Option<AuthOwner>,
+    static_guardian_credential: Option<codex_model_provider::StaticGuardianCredential>,
     responses_metadata: &'a CodexResponsesMetadata,
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
@@ -4230,6 +4794,7 @@ fn api_error_http_status(error: &ApiError) -> Option<u16> {
 }
 
 struct ApiTelemetry {
+    bridge_review: Option<Arc<BoundGuardianBridgeReview>>,
     session_telemetry: SessionTelemetry,
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
@@ -4244,6 +4809,7 @@ impl ApiTelemetry {
         auth_env_telemetry: AuthEnvTelemetry,
     ) -> Self {
         Self {
+            bridge_review: None,
             session_telemetry,
             auth_context,
             request_route_telemetry,
@@ -4320,6 +4886,12 @@ impl SseTelemetry for ApiTelemetry {
         >,
         duration: Duration,
     ) {
+        if let Some(review) = &self.bridge_review
+            && let Ok(Some(Ok(event))) = result
+            && guardian_bridge::sse_binding_unavailable(&event.data)
+        {
+            review.unavailable.store(true, Ordering::Release);
+        }
         self.session_telemetry.log_sse_event(result, duration);
     }
 }

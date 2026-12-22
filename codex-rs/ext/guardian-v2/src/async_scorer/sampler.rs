@@ -47,6 +47,9 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// Host-owned provider, authentication, and attribution for one Luna connection.
 pub struct LunaSamplerConfig {
+    pub classifier_model: String,
+    pub static_credential: Option<codex_model_provider::StaticGuardianCredential>,
+    pub bridge: Option<codex_core::GuardianAsyncBridge>,
     pub quote_guardian_replies: bool,
     /// Provider and credentials selected for the owning thread.
     pub provider: SharedModelProvider,
@@ -72,8 +75,6 @@ pub struct LunaSamplerConfig {
     pub service_tier: Option<String>,
     /// Host-selected catalog, initialized when scoring needs Luna metadata.
     pub(super) guardian_catalog: Option<SharedModelsManager>,
-    /// Luna model's host-resolved encrypted-compaction compatibility hash.
-    pub luna_compaction_hash: Option<String>,
     /// Complete input allowance resolved for the classifier model.
     pub max_input_tokens: usize,
     /// Host-provided metrics capability with the owning session's attribution.
@@ -84,6 +85,7 @@ pub struct LunaSamplerConfig {
 pub(super) struct ClassifierUsage {
     pub(super) thread: Arc<codex_core::CodexThread>,
     pub(super) parent_turn_id: String,
+    pub(super) model: String,
     pub(super) _active: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -101,7 +103,6 @@ pub struct LunaSamplingRequest {
     #[cfg(test)]
     pub input: Vec<ResponseItem>,
     /// Opaque parent compaction to reuse only for compatible model configurations.
-    pub parent_compaction: Option<ResponseItem>,
     /// Reasoning budget explicitly selected for this request.
     pub reasoning_effort: ReasoningEffort,
     /// Owning turn that initiated this classification, not the classifier turn.
@@ -149,6 +150,8 @@ pub enum LunaSamplerError {
     /// The classification expired, lost its owning generation, or was replaced at capacity.
     #[error("Luna request was superseded by a newer classification")]
     Superseded,
+    #[error("the issuing Claude account receipt is no longer current")]
+    IssuerReceiptStale,
     /// Root evidence could not be checked for this classification.
     #[error("Guardian root evidence unavailable")]
     RootEvidenceUnavailable,
@@ -163,25 +166,26 @@ pub enum LunaSamplerError {
 /// Runs bounded Luna classifications over pooled WebSockets or HTTP.
 pub struct LunaSampler {
     config: Arc<LunaSamplerConfig>,
+    expected_owner: Option<AuthOwner>,
     connections: Arc<ConnectionPool>,
     catalog_initialization_lock: Arc<Mutex<()>>,
 }
 
 impl LunaSampler {
-    /// A checkpoint is reusable only when both models declare the same nonempty hash.
-    pub(super) fn supports_parent_compaction(&self, parent_hash: Option<&str>) -> bool {
-        parent_hash
-            .zip(self.config.luna_compaction_hash.as_deref())
-            .is_some_and(|(parent_hash, luna_hash)| {
-                !parent_hash.is_empty() && parent_hash == luna_hash
-            })
+    #[cfg(test)]
+    pub(super) fn new(config: LunaSamplerConfig) -> Self {
+        Self::with_expected_owner(config, /*expected_owner*/ None)
     }
 
-    pub(super) fn new(config: LunaSamplerConfig) -> Self {
+    pub(super) fn with_expected_owner(
+        config: LunaSamplerConfig,
+        expected_owner: Option<AuthOwner>,
+    ) -> Self {
         let config = Arc::new(config);
         Self {
-            connections: ConnectionPool::new(Arc::clone(&config)),
+            connections: ConnectionPool::new(Arc::clone(&config), expected_owner.clone()),
             config,
+            expected_owner,
             catalog_initialization_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -212,6 +216,21 @@ impl LunaSampler {
         }))
     }
 
+    pub(super) async fn verify_issuing_bridge(&self) -> bool {
+        match self.config.bridge.as_ref() {
+            Some(bridge) => bridge.verify().await,
+            None => true,
+        }
+    }
+
+    pub(super) fn has_bridge_receipt(&self) -> bool {
+        self.config.bridge.is_some()
+    }
+
+    pub(super) fn model(&self) -> &str {
+        &self.config.classifier_model
+    }
+
     pub(super) fn max_input_tokens(&self) -> usize {
         self.config.max_input_tokens
     }
@@ -220,6 +239,7 @@ impl LunaSampler {
         self.connections.prewarm().await;
     }
 
+    #[cfg(test)]
     fn auth_owner(&self) -> Option<AuthOwner> {
         let provider = &self.config.provider;
         if provider.info().auth.is_none() {
@@ -239,12 +259,6 @@ impl LunaSampler {
             }),
             ResponseItemEnvelope::new(ResponseItem::from(request.instructions.clone())),
         ];
-        input.extend(
-            request
-                .parent_compaction
-                .clone()
-                .map(ResponseItemEnvelope::new),
-        );
         Self::assign_item_ids(request, &mut input);
         input
     }
@@ -283,7 +297,7 @@ impl LunaSampler {
     ) -> execution::SamplingExecution {
         let api_request = ResponsesApiRequest {
             request_country: Default::default(),
-            model: MODEL.to_owned(),
+            model: self.config.classifier_model.clone(),
             input,
             tools: None,
             tool_choice: "none".to_owned(),
@@ -332,7 +346,20 @@ impl LunaSampler {
             input: review_request,
             sampling,
         } = sample;
-        let auth_owner = self.auth_owner();
+        let auth_owner = self.expected_owner.clone().or_else(|| {
+            // Direct sampler tests can exercise unbound transport and credential refresh.
+            #[cfg(test)]
+            return (self.config.static_credential.is_none()
+                && !self
+                    .config
+                    .bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.reviews_on_bridge()))
+            .then(|| self.auth_owner())
+            .flatten();
+            #[cfg(not(test))]
+            None
+        });
         let mut completion = execution::RetainedCompletion {
             ready: Some(ready),
             output: Some(Vec::new()),

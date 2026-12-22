@@ -1028,8 +1028,10 @@ async fn review_guardian_mcp_elicitation(
             _ => meta.get("callId"),
         })
         .and_then(Value::as_str);
-    let approval_context = call_id
-        .and_then(|call_id| session.mcp_tool_approval_metadata(&request.server_key, call_id));
+    let approval_context = match call_id {
+        Some(call_id) => session.mcp_tool_approval_metadata(&request.server_key, call_id),
+        None => session.sole_mcp_tool_approval_metadata(&request.server_key),
+    };
     let step_settings = turn_context.next_step_settings.load_full();
     let reviewer = approval_context.as_ref().map_or_else(
         || step_settings.approvals_reviewer(),
@@ -1040,8 +1042,13 @@ async fn review_guardian_mcp_elicitation(
         metadata_str(meta, MCP_ELICITATION_TOOL_NAME_KEY) == Some("js")
             && metadata_str(meta, MCP_ELICITATION_CONNECTOR_ID_KEY) == Some("node_repl")
     });
+    if is_js_preflight && approval_context.is_none() {
+        // Let the elicitation router ask for approval when the preflight cannot be attributed.
+        return Ok(None);
+    }
     // User approval skips ordinary CUA checks, not separate sensitive requests.
-    let user_cua_execution = reviewer == ApprovalsReviewer::User
+    let user_cua_execution = approval_context.is_some()
+        && reviewer == ApprovalsReviewer::User
         && is_node_repl_backed_server(&request.server_name)
         && is_js_preflight
         && request.elicitation.meta().is_some_and(|meta| {
@@ -1124,7 +1131,8 @@ async fn review_guardian_mcp_elicitation(
         )
     };
 
-    let require_synchronous_review = approval_context.is_none()
+    let require_synchronous_review = call_id.is_none()
+        || approval_context.is_none()
         || matches!(
             request
                 .elicitation

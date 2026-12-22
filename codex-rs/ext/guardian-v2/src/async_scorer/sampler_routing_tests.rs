@@ -136,7 +136,9 @@ async fn classification_retries_refreshes_but_never_switches_accounts() -> Resul
         auth.set_workspace_routing_resolver(Arc::downgrade(&resolver));
         let mut config = sampler_config(format!("{}/backend-api/codex", server.uri()));
         config.provider = create_model_provider(config.provider.info().clone(), Some(auth));
-        let sampler = super::LunaSampler::new(config);
+        let owner = codex_model_provider::request_auth_owner(config.provider.as_ref())
+            .expect("test provider owns the account at startup");
+        let sampler = super::LunaSampler::with_expected_owner(config, Some(owner));
         let result = sampler.sample(sample_request("turn-1")).await;
         if account == "workspace-a" {
             assert_eq!(result?, "low");
@@ -152,7 +154,11 @@ async fn classification_retries_refreshes_but_never_switches_accounts() -> Resul
                 ),
             );
         } else {
-            assert!(result.unwrap_err().to_string().contains("account changed"));
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, super::LunaSamplerError::Superseded)
+                    || error.to_string().contains("account changed")
+            );
             assert!(
                 response.requests().is_empty(),
                 "evidence must not reach the new account"
@@ -218,7 +224,7 @@ async fn idle_classifier_retains_the_owning_threads_workspace_binding() -> Resul
         .thread_store
         .get::<codex_model_provider::WorkspaceRoutingContext>()
         .expect("Core seeds the owning thread's routing context before extensions start");
-    let classifier = crate::async_scorer::startup::sampler_config(&input).await?;
+    let classifier = crate::async_scorer::startup::sampler_config(&input, /*route*/ None).await?;
     classifier
         .provider
         .responses_api_provider(&owning_context)
@@ -274,7 +280,7 @@ async fn host_guardian_classification_uses_its_own_access_program_policy() -> Re
         session_store: &session_store,
         thread_store: test.codex.thread_extension_data(),
     };
-    let classifier = crate::async_scorer::startup::sampler_config(&input).await?;
+    let classifier = crate::async_scorer::startup::sampler_config(&input, /*route*/ None).await?;
     let sampler = super::LunaSampler::new(classifier);
     let mut request = sample_request("parent");
     request.cyber_access_program = Some(CyberAccessProgram::DaybreakRed);

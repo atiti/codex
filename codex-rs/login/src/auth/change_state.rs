@@ -27,6 +27,52 @@ impl AuthOwner {
     pub fn is_current(&self) -> bool {
         self.changes().borrow().owner_generation == self.generation
     }
+
+    /// Identity of this owner that means the same account after a process restart.
+    ///
+    /// Only a stored ChatGPT login, whose user, workspace and login survive a token refresh, and
+    /// a plain API key qualify. External, delegated and incomplete credentials return `None`.
+    pub fn durable_identity(&self) -> Option<DurableAuthIdentity> {
+        if self.manager.has_external_auth() || self.manager.is_workload_identity_selected() {
+            return None;
+        }
+        let auth = self.manager.auth_cached()?;
+        let fields = match &auth {
+            CodexAuth::ApiKey(_) if auth.api_workload_identity().is_none() => {
+                vec!["api-key".to_owned(), auth.api_key()?.to_owned()]
+            }
+            CodexAuth::Chatgpt(_) => vec![
+                "chatgpt".to_owned(),
+                auth.get_chatgpt_user_id()?,
+                auth.get_account_id()?,
+                // A new login to the same account is a new owner, as it is within one process.
+                login_owner_id(Some(&auth)).unwrap_or_else(|| "unrecorded".to_owned()),
+            ],
+            _ => return None,
+        };
+        // Read the credential first, then prove that it still belongs to this owner.
+        (fields.iter().all(|field| !field.trim().is_empty())
+            && self.manager.auth_owner_for(&auth).as_ref() == Some(self))
+        .then_some(DurableAuthIdentity(fields))
+    }
+}
+
+/// Account identity fields for a keyed digest. They can contain an API key, so never store or
+/// log them directly.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DurableAuthIdentity(Vec<String>);
+
+impl DurableAuthIdentity {
+    pub fn fields(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().map(String::as_bytes)
+    }
+}
+
+impl std::fmt::Debug for DurableAuthIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableAuthIdentity")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for AuthOwner {

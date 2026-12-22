@@ -299,6 +299,10 @@ async fn run_remote_compact_task_inner(
 }
 
 struct RemoteCompactionV2Output {
+    checkpoint_transport: Option<(
+        crate::context_manager::CompactionCredential,
+        codex_model_provider::CheckpointDestination,
+    )>,
     compaction_output: ResponseItem,
     response_id: String,
     token_usage: Option<TokenUsage>,
@@ -347,12 +351,17 @@ async fn run_remote_compaction_request_v2(
                 responses_metadata,
                 &trace,
             );
+            let mut checkpoint_transport = None;
             let stream = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
-                stream = request.open(sess, step_context, &settings.model_info.slug, &cancellation, send) => stream?,
+                stream = request.open(sess, step_context, &settings.model_info.slug, &cancellation, async {
+                    let opened = send.await?;
+                    checkpoint_transport = opened.checkpoint_transport(&step_context.model_provider);
+                    Ok(opened)
+                }) => stream?,
             };
-            return collect_compaction_output(
+            let mut output = collect_compaction_output(
                 sess,
                 turn_context,
                 stream,
@@ -361,7 +370,9 @@ async fn run_remote_compaction_request_v2(
                     model: &settings.model_info.slug,
                 },
             )
-            .await;
+            .await?;
+            output.checkpoint_transport = checkpoint_transport;
+            return Ok(output);
         }
         CompactionRequestTransport::Foreground(client_session, phase) => (client_session, *phase),
     };
@@ -390,6 +401,7 @@ async fn run_remote_compaction_request_v2(
             responses_metadata,
             &trace,
         );
+        let mut checkpoint_transport = None;
         let result = match request
             .open(
                 sess,
@@ -400,21 +412,26 @@ async fn run_remote_compaction_request_v2(
                     if interrupt_at_boundary {
                         SamplingInterrupt::register(sess, turn_context, &interrupt_request).await?;
                     }
-                    send.await
+                    let opened = send.await?;
+                    checkpoint_transport =
+                        opened.checkpoint_transport(&step_context.model_provider);
+                    Ok(opened)
                 },
             )
             .or_cancel(cancellation)
             .await?
         {
-            Ok(stream) => {
-                collect_compaction_output(
-                    sess,
-                    turn_context,
-                    stream,
-                    CompactionRequestKind::Foreground(cancellation),
-                )
-                .await
-            }
+            Ok(stream) => collect_compaction_output(
+                sess,
+                turn_context,
+                stream,
+                CompactionRequestKind::Foreground(cancellation),
+            )
+            .await
+            .map(|mut output| {
+                output.checkpoint_transport = checkpoint_transport;
+                output
+            }),
             Err(err) => Err(err),
         };
         if result.is_err()
@@ -587,6 +604,7 @@ async fn collect_compaction_output(
         unreachable!("compaction output must exist when count is exactly one");
     };
     Ok(RemoteCompactionV2Output {
+        checkpoint_transport: None,
         compaction_output,
         response_id,
         token_usage: completed_token_usage,
@@ -1102,6 +1120,8 @@ mod tests {
         SamplingStream {
             upstream_request_id: None,
             routing_affinity: None,
+            guardian_bridge_endpoint: None,
+            static_guardian_credential: None,
             rx_event,
             interrupt: None,
             consumer_dropped: CancellationToken::new(),

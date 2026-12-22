@@ -25,7 +25,6 @@ use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionMetrics;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::McpToolContext;
-use codex_extension_api::ResponseItem;
 use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::ContextTarget;
 use codex_guardian_context::PlannedAction;
@@ -79,7 +78,6 @@ pub(super) struct Classification {
     pub(super) thread: Arc<CodexThread>,
     pub(super) config: Arc<Config>,
     pub(super) context_mode: GuardianContextMode,
-    pub(super) parent_compaction: Option<ResponseItem>,
     pub(super) max_input_tokens: usize,
     pub(super) call_id: String,
     pub(super) mcp_tool: Option<McpToolContext>,
@@ -135,7 +133,6 @@ impl Classification {
             thread,
             config,
             context_mode,
-            parent_compaction,
             max_input_tokens,
             call_id,
             mcp_tool,
@@ -148,8 +145,10 @@ impl Classification {
             root_snapshot,
             score_authorization,
         } = self;
+        let sampler = Arc::clone(reservation.sampler());
         let generation = reservation.generation.clone();
         let active = reservation.active.clone();
+        let binding = reservation.binding.clone();
         let pending_score = PendingScore {
             progress: Arc::clone(&score_progress),
             index: tool_call_index,
@@ -328,15 +327,26 @@ impl Classification {
         let mut classification_finished_at = None;
         let mut classifier_turn_id = None;
         let result: Result<ClassificationOutcome, String> = async {
-            let review_model = if (config.guardian_model_provider.is_some()
-                || config.guardian_policy_config.is_none())
-                && let Some(parent_model) = parent_model.as_ref()
-            {
-                Some(codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model)).await.map_err(|error| error.to_string())?)
+            // The classifier's model settings are resolved separately. The
+            // hosted approval policy belongs to the configured reviewer.
+            let hosted = config.guardian_model_provider.is_some();
+            let use_catalog_policy = if hosted {
+                config.config_layer_stack.requirements_toml().guardian_policy_config.is_none()
             } else {
-                None
+                config.guardian_policy_config.is_none()
             };
-            let model_messages = review_model
+            let policy_model = match parent_model.as_ref() {
+                Some(parent_model) if use_catalog_policy => Some(
+                    codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model))
+                        .await
+                        .map_err(|error| error.to_string())?,
+                ),
+                None if hosted && use_catalog_policy => {
+                    return Err("Guardian cannot resolve the hosted reviewer's policy without parent model metadata".to_owned());
+                }
+                _ => None,
+            };
+            let model_messages = policy_model
                 .as_deref()
                 .map(ResolvedModelMessages::from_model)
                 .unwrap_or_else(ResolvedModelMessages::bundled);
@@ -352,7 +362,6 @@ impl Classification {
                 instructions,
                 #[cfg(test)]
                 input: Vec::new(),
-                parent_compaction,
                 reasoning_effort: guardian_config.reasoning_effort.clone(),
                 parent_turn_id: turn_id.clone(),
                 usage: None,
@@ -375,8 +384,11 @@ impl Classification {
             };
             let mut sampling_started = None;
             if let Some(prepared) = reservation.prepare(request).await {
+                if binding.as_ref().is_some_and(|binding| !binding.is_current()) {
+                    return Ok(ClassificationOutcome::Superseded);
+                }
                 classifier_turn_id = Some(request_turn_id.to_string());
-                if let Some(decisions_sampler) = decisions_sampler.as_ref() {
+                if let Some(decisions_sampler) = decisions_sampler.as_ref().filter(|_| !sampler.has_bridge_receipt()) {
                     decisions_task = Some(
                         decisions_sampler.start_conversation_comparison(&prepared.request.input),
                     );
@@ -411,6 +423,12 @@ impl Classification {
 
             let output = match result {
                 Ok(output) => output,
+                Err(LunaSamplerError::IssuerReceiptStale) => {
+                    if let Some(binding) = &binding {
+                        binding.retire();
+                    }
+                    return Ok(ClassificationOutcome::Superseded);
+                }
                 Err(LunaSamplerError::Superseded) => {
                     return Ok(ClassificationOutcome::Superseded);
                 }
@@ -437,6 +455,7 @@ impl Classification {
             let current = score_authorization.is_current(&thread).await;
             if !*active.borrow()
                 || generation.strong_count() == 0
+                || binding.as_ref().is_some_and(|binding| !binding.is_current())
                 || matches!(current, Ok(false))
             {
                 return Ok(ClassificationOutcome::Superseded);
@@ -444,6 +463,21 @@ impl Classification {
             if current.is_err() {
                 failure_reason = "root_evidence_unavailable";
                 return Err(LunaSamplerError::RootEvidenceUnavailable.to_string());
+            }
+            // The bridge validates the actor account again after the classifier output.
+            // A stale receipt cannot publish scores under the replacement profile.
+            if !sampler.verify_issuing_bridge().await {
+                if let Some(binding) = &binding {
+                    binding.retire();
+                }
+                return Ok(ClassificationOutcome::Superseded);
+            }
+            if !*active.borrow()
+                || generation.strong_count() == 0
+                || binding.as_ref().is_some_and(|binding| !binding.is_current())
+                || pending_score.is_expired()
+            {
+                return Ok(ClassificationOutcome::Superseded);
             }
             let accepted =
                 score_progress.publish(score.clone(), score_authorization, tool_call_index);

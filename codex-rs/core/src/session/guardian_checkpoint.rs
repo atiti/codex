@@ -2,6 +2,7 @@
 //! Both operate on live state. Transcript durability remains part of turn completion.
 
 use super::session::Session;
+use crate::context_manager::CompactionCheckpointAccount;
 use crate::state::SessionState;
 use codex_history::CompactedItem;
 use codex_history::GuardianHistoryCheckpoint;
@@ -10,6 +11,12 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::TokenCountEvent;
+
+pub(crate) struct GuardianForkHistory {
+    pub(crate) items: Vec<RolloutItem>,
+    pub(crate) checkpoint_account: Option<CompactionCheckpointAccount>,
+    pub(crate) history_version: u64,
+}
 
 pub(super) fn guardian_history_checkpoint(
     state: &SessionState,
@@ -35,7 +42,12 @@ impl Session {
         Some((self.thread_id, version))
     }
 
+    #[cfg(test)]
     pub(crate) async fn guardian_fork_history(&self) -> Vec<RolloutItem> {
+        self.guardian_fork_history_with_account().await.items
+    }
+
+    pub(crate) async fn guardian_fork_history_with_account(&self) -> GuardianForkHistory {
         let state = self.state.lock().await;
         let history = &state.history;
         let window_ids = state.auto_compact_window_ids();
@@ -65,7 +77,26 @@ impl Session {
                 rate_limits: None,
             },
         )));
-        items
+        GuardianForkHistory {
+            items,
+            checkpoint_account: history.compaction_checkpoint_account.clone(),
+            history_version: history.history_version(),
+        }
+    }
+
+    /// Only an in-memory reviewer start can supply already validated producer evidence.
+    pub(crate) async fn restore_guardian_checkpoint_account(
+        &self,
+        proof: CompactionCheckpointAccount,
+    ) {
+        let mut state = self.state.lock().await;
+        let history = &mut state.history;
+        if codex_history::CompactionCheckpoint::latest(history.annotated_items())
+            .is_some_and(|checkpoint| checkpoint.item == proof.item.as_ref())
+            && proof.credential.is_current(&proof.provider)
+        {
+            history.compaction_checkpoint_account = Some(proof);
+        }
     }
 }
 

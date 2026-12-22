@@ -22,7 +22,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::GuardianAssessmentDecisionSource;
 use codex_protocol::protocol::GuardianAssessmentEvent;
 use codex_protocol::protocol::GuardianAssessmentStatus;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 use crate::GuardianRejectionCircuitBreaker;
 use crate::GuardianRejectionCircuitBreakerAction;
@@ -172,12 +172,23 @@ impl ReviewDenials {
 
     pub async fn clear_turn(store: &ExtensionData, turn_id: &str) {
         if let Some(state) = store.get::<Self>() {
-            state.0.lock().await.clear_turn(turn_id);
+            state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_turn(turn_id);
         }
     }
 
     pub async fn record_non_denial(&self, turn_id: &str) {
-        self.0.lock().await.record_non_denial(turn_id);
+        self.record_non_denial_now(turn_id);
+    }
+
+    pub(super) fn record_non_denial_now(&self, turn_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_non_denial(turn_id);
     }
 
     /// Returns a warning exactly once when this turn reaches its denial limit.
@@ -185,7 +196,7 @@ impl ReviewDenials {
         let action = self
             .0
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_denial(turn_id, GuardianRejectionCircuitBreakerPolicy::from(model));
         match action {
             GuardianRejectionCircuitBreakerAction::Continue => None,

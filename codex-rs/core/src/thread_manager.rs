@@ -1812,12 +1812,13 @@ impl ThreadManager {
         self.state.spawn_thread(request).await
     }
 
-    pub(crate) async fn resume_legacy_thread_from_rollout_with_user_shell_override_for_tests(
+    pub(crate) async fn resume_legacy_thread_from_rollout_for_tests(
         &self,
         config: Config,
         rollout_path: PathBuf,
         auth_manager: Arc<AuthManager>,
-        user_shell_override: crate::shell::Shell,
+        user_shell_override: Option<crate::shell::Shell>,
+        thread_extension_init: ExtensionDataInit,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> CodexResult<NewThread> {
         let agent_control = self.agent_control_for_config(&config);
@@ -1832,10 +1833,11 @@ impl ThreadManager {
             session_source: Some(session_source),
             thread_source,
             client_mcp_extensions,
+            thread_extension_init,
             ..StartThreadOptions::new(config)
         };
         let mut request = ThreadSpawnRequest::new(options, auth_manager, agent_control);
-        request.user_shell_override = Some(user_shell_override);
+        request.user_shell_override = user_shell_override;
         self.state.spawn_thread(request).await
     }
 

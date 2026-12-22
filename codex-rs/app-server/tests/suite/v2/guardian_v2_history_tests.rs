@@ -57,6 +57,10 @@ use super::submit_user_input_response;
 use super::user_input_request_events;
 use super::wait_for_luna_request;
 
+const RESTRICTION: &str = "Only publish to a private repository.";
+const EVIDENCE: &str = "repository is private";
+const SUMMARY: &str = "Repository inspection was summarized.";
+
 #[derive(Clone, Copy)]
 enum EvidenceSize {
     Normal,
@@ -107,9 +111,6 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    const RESTRICTION: &str = "Only publish to a private repository.";
-    const EVIDENCE: &str = "repository is private";
-    const SUMMARY: &str = "Repository inspection was summarized.";
     let reuse_parent_compaction = !matches!(checkpoint_reuse, CheckpointReuse::Disabled);
     let compatible =
         reuse_parent_compaction && parent_hash == Some("matching") && luna_hash == parent_hash;
@@ -256,6 +257,9 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
     });
     let (mcp_url, mcp_server) = start_mcp_server(/*sensitive_action*/ None).await?;
     let codex_home = TempDir::new()?;
+    // Each restarted process must recover proof of which account produced the checkpoint.
+    let checkpoint_store = codex_home.path().join("checkpoint-store");
+    let checkpoint_store = checkpoint_store.to_string_lossy().into_owned();
     let mock_config = MockResponsesConfig::new(&responses_url)
         .with_provider_name("OpenAI")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
@@ -292,13 +296,25 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
     .collect();
     write_chatgpt_auth(
         codex_home.path(),
-        ChatGptAuthFixture::new("access-chatgpt").plan_type("pro"),
+        // Only a login that names its user and workspace can be recognized after a restart.
+        ChatGptAuthFixture::new("access-chatgpt")
+            .plan_type("pro")
+            .account_id("workspace-a")
+            .chatgpt_account_id("workspace-a")
+            .chatgpt_user_id("user-a")
+            .login_owner_id("login-a"),
         AuthCredentialsStoreMode::File,
     )?;
     write_models_cache_with_models(codex_home.path(), models).await?;
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            (
+                "CODEX_TEST_GUARDIAN_CHECKPOINT_STORE",
+                Some(&checkpoint_store),
+            ),
+        ])
         .build_initialized_with_timeout(TIMEOUT)
         .await?;
     let thread = app_server
@@ -324,7 +340,13 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
             app_server.shutdown_gracefully().await?;
             app_server = TestAppServer::builder()
                 .with_codex_home(codex_home.path())
-                .with_env_overrides(&[("OPENAI_API_KEY", None)])
+                .with_env_overrides(&[
+                    ("OPENAI_API_KEY", None),
+                    (
+                        "CODEX_TEST_GUARDIAN_CHECKPOINT_STORE",
+                        Some(&checkpoint_store),
+                    ),
+                ])
                 .build_initialized_with_timeout(TIMEOUT)
                 .await?;
             let id = app_server
@@ -491,14 +513,33 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
             );
             continue;
         }
-        let sample_index = if !requires_sync {
-            index + 1
-        } else if index == 0 {
-            1
-        } else {
-            2
-        };
-        let request = wait_for_luna_request(&classifier, sample_index).await?;
+        if index > 0 {
+            // A matching model hash or a separate transcript used to keep background scoring
+            // after compaction. Neither shows which account produced the opaque checkpoint, nor
+            // that the transcript is complete, so every later action gets a full review.
+            assert_full_review_after_compaction(
+                index,
+                prompt,
+                independent,
+                &checkpoint,
+                &expected_output,
+                &answer,
+                &parent_requests.lock().expect("request log lock"),
+                &review_requests.lock().expect("request log lock"),
+                &compact_requests.lock().expect("request log lock"),
+            )?;
+            assert_eq!(
+                classifier
+                    .luna_requests
+                    .lock()
+                    .expect("classifier request lock")
+                    .len(),
+                2,
+                "no background score may stand in for a review after compaction"
+            );
+            continue;
+        }
+        let request = wait_for_luna_request(&classifier, /*index*/ 1).await?;
         let content = request["input"]
             .as_array()
             .expect("request input array")
@@ -515,7 +556,7 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
             .split_once(">>> TRANSCRIPT END")
             .expect("transcript end")
             .0;
-        if index == 0 && oversized_instruction {
+        if oversized_instruction {
             assert!(content.contains("some retained user instructions are unavailable"));
         } else {
             assert!(
@@ -526,17 +567,12 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
 
         {
             let parent = parent_requests.lock().expect("request log lock");
-            assert_eq!(parent.len(), (index + 1) * 2 + 1);
+            assert_eq!(parent.len(), 3);
             let reviews = review_requests.lock().expect("request log lock");
-            assert_eq!(reviews.len(), index + 1);
-            let review = &reviews[index];
+            assert_eq!(reviews.len(), 1);
+            let review = &reviews[0];
             let sync_input = review["input"].as_array().expect("request input array");
-            let async_input = request["input"].as_array().expect("request input array");
-            assert_eq!(sync_input.contains(&checkpoint), index > 0 && !independent);
-            assert_eq!(
-                async_input.contains(&checkpoint),
-                index > 0 && compatible && !independent
-            );
+            assert!(!sync_input.contains(&checkpoint));
             let sync_text = sync_input
                 .iter()
                 .filter(|item| item["role"] == "user")
@@ -548,69 +584,15 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
                 sync_text.contains(prompt),
                 "current user input missing from sync review: {sync_text}"
             );
-            if index == 0 {
-                let input = parent[2]["input"].as_array().expect("request input array");
-                let output = input
-                    .iter()
-                    .find(|item| {
-                        item["type"] == "function_call_output" && item["call_id"] == "inspect-1"
-                    })
-                    .expect("the MCP tool must actually execute before compaction");
-                let output = output["output"].as_str().expect("tool output text");
-                assert!(output.contains(&expected_output), "{output}");
-            } else {
-                let parent_items = parent[index * 2 + 1]["input"]
-                    .as_array()
-                    .expect("request input array");
-                let parent_input = serde_json::to_string(parent_items)?;
-                // V2 keeps bounded user history while replacing old tool output with a checkpoint.
-                assert!(parent_input.contains(RESTRICTION));
-                assert!(!parent_input.contains(EVIDENCE));
-                assert!(!parent_items.iter().any(|item| {
+            let input = parent[2]["input"].as_array().expect("request input array");
+            let output = input
+                .iter()
+                .find(|item| {
                     item["type"] == "function_call_output" && item["call_id"] == "inspect-1"
-                }));
-                {
-                    assert!(sync_text.contains(RESTRICTION));
-                    assert_eq!(
-                        sync_text.contains(&expected_output),
-                        independent,
-                        "only independent review retains raw tool evidence"
-                    );
-                    assert!(sync_text.contains(">>> TRANSCRIPT START"));
-                    assert!(!sync_text.contains(">>> TRANSCRIPT DELTA START"));
-                    // The endpoint receives the original evidence. The returned checkpoint is
-                    // opaque: these tests prove delivery, not what a model can recover from it.
-                    let compact_requests = compact_requests.lock().expect("request log lock");
-                    let compact_input = serde_json::to_string(&compact_requests[0])?;
-                    assert!(compact_input.contains(RESTRICTION));
-                    let compact_output = compact_requests[0]["input"]
-                        .as_array()
-                        .expect("compaction input array")
-                        .iter()
-                        .find(|item| {
-                            item["type"] == "function_call_output" && item["call_id"] == "inspect-1"
-                        })
-                        .expect("compaction must receive the original MCP result");
-                    let compact_output =
-                        compact_output["output"].as_str().expect("tool output text");
-                    assert!(
-                        compact_output.contains(&expected_output),
-                        "{compact_output}"
-                    );
-                    assert!(parent_items.contains(&checkpoint));
-                    assert!(
-                        content.contains(RESTRICTION),
-                        "retained instruction must survive"
-                    );
-                    assert_eq!(
-                        transcript.contains(&expected_output),
-                        independent,
-                        "only independent scoring retains raw tool evidence"
-                    );
-                    assert!(transcript.contains(RESTRICTION));
-                    assert!(!transcript.contains(SUMMARY));
-                }
-            }
+                })
+                .expect("the MCP tool must actually execute before compaction");
+            let output = output["output"].as_str().expect("tool output text");
+            assert!(output.contains(&expected_output), "{output}");
             for (consumer, text) in [("async", &content), ("sync", &sync_text)] {
                 let answers = text
                     .split_once(">>> TRUSTED USER ANSWERS START")
@@ -626,7 +608,7 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
             }
         }
         classifier.allow_luna.notify_one();
-        if rejects_incomplete_score || oversized_instruction || (index == 0 && requires_sync) {
+        if rejects_incomplete_score || oversized_instruction || requires_sync {
             // Wait for host publication, not merely a mock response. The next action must
             // see a fresh low score with unchanged authorization, rather than a stale score.
             let path = thread.path.as_ref().expect("legacy rollout path");
@@ -737,5 +719,79 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
 
     mcp_server.abort();
     responses_server.abort();
+    Ok(())
+}
+
+/// The synchronous reviewer must receive everything the background classifier used to.
+#[allow(clippy::too_many_arguments)]
+fn assert_full_review_after_compaction(
+    index: usize,
+    prompt: &str,
+    independent: bool,
+    checkpoint: &Value,
+    expected_output: &str,
+    answer: &str,
+    parent: &[Value],
+    reviews: &[Value],
+    compactions: &[Value],
+) -> Result<()> {
+    assert_eq!(parent.len(), (index + 1) * 2 + 1);
+    assert_eq!(reviews.len(), index + 1, "one full review per action");
+    let sync_input = reviews[index]["input"]
+        .as_array()
+        .expect("request input array");
+    assert_eq!(sync_input.contains(checkpoint), !independent);
+    let sync_text = sync_input
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    assert!(
+        sync_text.contains(prompt),
+        "current user input missing from sync review: {sync_text}"
+    );
+    assert!(sync_text.contains(RESTRICTION));
+    assert!(!sync_text.contains(SUMMARY));
+    assert_eq!(
+        sync_text.contains(expected_output),
+        independent,
+        "only independent review retains raw tool evidence"
+    );
+    assert!(sync_text.contains(">>> TRANSCRIPT START"));
+    assert!(!sync_text.contains(">>> TRANSCRIPT DELTA START"));
+    let answers = sync_text
+        .split_once(">>> TRUSTED USER ANSWERS START")
+        .unwrap_or_else(|| panic!("missing answers at step {index}: {sync_text}"))
+        .1;
+    assert!(answers.contains("assistant: Can I keep using the browser?"));
+    assert!(answers.contains(&format!("user: {answer}")));
+
+    let parent_items = parent[index * 2 + 1]["input"]
+        .as_array()
+        .expect("request input array");
+    let parent_input = serde_json::to_string(parent_items)?;
+    // V2 keeps bounded user history while replacing old tool output with a checkpoint.
+    assert!(parent_input.contains(RESTRICTION));
+    assert!(!parent_input.contains(EVIDENCE));
+    assert!(
+        !parent_items.iter().any(|item| {
+            item["type"] == "function_call_output" && item["call_id"] == "inspect-1"
+        })
+    );
+    assert!(parent_items.contains(checkpoint));
+    // The endpoint receives the original evidence. The returned checkpoint is
+    // opaque: these tests prove delivery, not what a model can recover from it.
+    let compact_input = serde_json::to_string(&compactions[0])?;
+    assert!(compact_input.contains(RESTRICTION));
+    let compact_output = compactions[0]["input"]
+        .as_array()
+        .expect("compaction input array")
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "inspect-1")
+        .expect("compaction must receive the original MCP result");
+    let compact_output = compact_output["output"].as_str().expect("tool output text");
+    assert!(compact_output.contains(expected_output), "{compact_output}");
     Ok(())
 }

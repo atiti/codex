@@ -9,11 +9,11 @@ use super::super::runtime::ReviewRuntime;
 use super::super::runtime::validate;
 use super::*;
 use crate::codex_thread::GuardianAuthorizationVersion;
-use crate::guardian_review::AttachedReviewer;
 use crate::guardian_review::ReviewPreparationError;
 use attached::AttachedApproval;
 use codex_config::config_toml::CircuitBreakAction;
 use codex_guardian_context::CachedApprovalContext;
+use codex_guardian_reviewer::CachedApprovalState;
 use codex_guardian_reviewer::ReviewDeadline;
 use codex_guardian_reviewer::ReviewHost;
 use codex_protocol::approvals::GuardianReviewReason;
@@ -45,14 +45,28 @@ pub(in crate::guardian) struct PreparedApproval {
     root_history: Option<RootHistory>,
     formatted_action: Option<String>,
     attached: Option<AttachedApproval>,
+    reviewer_unavailable: Option<&'static str>,
     reviewer_profiles: Option<tokio::sync::Mutex<ReviewerProfiles>>,
 }
 
-pub(in crate::guardian) struct ApprovalEvidence {
+pub(in crate::guardian) struct RecordedApprovalEvidence {
     store: Arc<GuardianReviewEvidence>,
     authorization_version: GuardianAuthorizationVersion,
     review_context_revision: u64,
     root_versions: Option<(GuardianAuthorizationVersion, u64)>,
+}
+
+pub(in crate::guardian) struct ApprovalEvidence {
+    record: Option<RecordedApprovalEvidence>,
+    boundary: Arc<std::sync::OnceLock<ReviewApprovalBoundary>>,
+}
+
+/// Keep the accepted evidence and reviewer identity through delivery of the verdict.
+pub(in crate::guardian) struct ReviewApprovalBoundary {
+    pub(in crate::guardian) fence: ReviewEvidenceFence,
+    pub(in crate::guardian) client: crate::client::ModelClient,
+    pub(in crate::guardian) reviewer_owner: Option<codex_login::AuthOwner>,
+    pub(in crate::guardian) reviewer_cancel: CancellationToken,
 }
 
 /// Authorization captured before an attempt, checked while the reviewer is still reserved.
@@ -63,6 +77,7 @@ pub(in crate::guardian) struct ReviewAuthorization {
     root_authorization_version: Option<GuardianAuthorizationVersion>,
     root_review_context_revision: Option<u64>,
     reviewer: Option<ReviewerIdentity>,
+    pub(in crate::guardian) approval_boundary: Arc<std::sync::OnceLock<ReviewApprovalBoundary>>,
     history_reset: CancellationToken,
 }
 
@@ -73,7 +88,92 @@ pub(in crate::guardian) struct ReviewInvalidation {
     pub(in crate::guardian) context_changed: bool,
 }
 
+/// Snapshots local evidence change sequences before asynchronous final checks.
+pub(crate) struct ReviewEvidenceFence {
+    local: std::sync::Arc<GuardianReviewEvidence>,
+    local_sequence: u64,
+    root: Option<tokio::sync::watch::Receiver<u64>>,
+}
+
+impl ReviewEvidenceFence {
+    pub(crate) async fn capture(
+        session: &Session,
+        needs_root: bool,
+        bridge_bound: bool,
+    ) -> Result<Self, codex_guardian_reviewer::GuardianReviewSessionOutcome> {
+        use codex_guardian_reviewer::GuardianReviewSessionOutcome;
+        let local = session
+            .services
+            .thread_extension_data
+            .get_or_init(GuardianReviewEvidence::default);
+        let local_sequence = local.changes.sequence();
+        let root = if needs_root {
+            if session.host_guardian_context().is_some() {
+                if bridge_bound {
+                    return Err(GuardianReviewSessionOutcome::ReviewerUnavailable {
+                        reason: "the remote Guardian root cannot provide a freshness fence",
+                    });
+                }
+                None
+            } else {
+                let thread = session
+                    .services
+                    .local_agent_runtime
+                    .guardian_root_thread()
+                    .await;
+                match thread {
+                    Some(thread) => Some(thread.subscribe_guardian_evidence_changes()),
+                    None if bridge_bound => {
+                        return Err(GuardianReviewSessionOutcome::ReviewerUnavailable {
+                            reason: "the local Guardian root is unavailable for freshness validation",
+                        });
+                    }
+                    None => None,
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            local,
+            local_sequence,
+            root,
+        })
+    }
+
+    pub(crate) async fn verify(
+        &self,
+        client: &crate::client::ModelClient,
+        deadline: ReviewDeadline,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), codex_guardian_reviewer::GuardianReviewSessionOutcome> {
+        use codex_guardian_reviewer::GuardianReviewSessionOutcome;
+        let result = client
+            .verify_bridge_review_binding(deadline, cancellation)
+            .await;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(GuardianReviewSessionOutcome::Aborted);
+        }
+        if !self.is_current() {
+            return Err(GuardianReviewSessionOutcome::StaleAuthorization);
+        }
+        result
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.local.changes.sequence() == self.local_sequence
+            && self
+                .root
+                .as_ref()
+                .is_none_or(|root| root.has_changed().is_ok_and(|changed| !changed))
+    }
+}
+
 impl ReviewAuthorization {
+    pub(in crate::guardian) fn needs_root(&self) -> bool {
+        self.root_authorization_version.is_some() || self.root_history.is_some()
+    }
+
     pub(in crate::guardian) async fn invalidation(
         &self,
         session: &Session,
@@ -84,6 +184,7 @@ impl ReviewAuthorization {
 
         let stopped = || {
             self.history_reset.is_cancelled()
+                || !context.model_provider_owner_is_current()
                 || cancellation.is_some_and(CancellationToken::is_cancelled)
                 || self
                     .reviewer
@@ -160,7 +261,9 @@ impl ReviewRuntime {
         cancellation: &CancellationToken,
     ) -> Result<PreparedApproval, ReviewDecision> {
         let session = &self.session;
-        let (root_history, attached) = if let Some(provider) = &self.attached_reviewer {
+        let (root_history, attached, reviewer_unavailable) = if let Some(provider) =
+            &self.attached_reviewer
+        {
             let root_history = attached::root_history_version(session, provider.as_ref())
                 .await
                 .map_err(|error| ReviewDecision::denied(error.to_string()))?;
@@ -184,7 +287,7 @@ impl ReviewRuntime {
             )
             .await;
             let result = if cancellation.is_cancelled() {
-                Err(ReviewPreparationError::Cancelled)
+                Err(ReviewPreparationError::Cancelled.into())
             } else {
                 result
             };
@@ -195,22 +298,34 @@ impl ReviewRuntime {
                 preparation_ms = started.elapsed().as_millis() as u64,
                 "Guardian V3 review preparation finished"
             );
-            let prepared = result.map_err(|error| match error {
-                ReviewPreparationError::Cancelled => ReviewDecision::Abort,
-                _ => ReviewDecision::denied(format!(
-                    "Guardian V3 could not prepare the evidence for this action: {error}"
-                )),
-            })?;
-            (root_history, Some(prepared))
+            match result {
+                Ok(prepared) => (root_history, Some(prepared), None),
+                Err(error) => {
+                    let Some(reason) =
+                        super::super::review_session::reviewer_unavailability_reason(&error)
+                    else {
+                        return Err(
+                            if error.downcast_ref() == Some(&ReviewPreparationError::Cancelled) {
+                                ReviewDecision::Abort
+                            } else {
+                                ReviewDecision::denied(format!(
+                                    "Guardian V3 could not prepare the evidence for this action: {error}"
+                                ))
+                            },
+                        );
+                    };
+                    (root_history, None, Some(reason))
+                }
+            }
         } else {
             let root = session
                 .guardian_root_snapshot()
                 .await
                 .map_err(|error| ReviewDecision::denied(error.to_string()))?;
-            (root.as_ref().map(root_history_key), None)
+            (root.as_ref().map(root_history_key), None, None)
         };
         context.review_id = Some(review_id.to_owned());
-        let reviewer_profiles = if attached.is_none() {
+        let reviewer_profiles = if attached.is_none() && reviewer_unavailable.is_none() {
             ReviewerProfiles::capture(&context).map(tokio::sync::Mutex::new)
         } else {
             None
@@ -222,14 +337,90 @@ impl ReviewRuntime {
             root_history,
             formatted_action: None,
             attached,
+            reviewer_unavailable,
             reviewer_profiles,
         })
     }
 }
 
 impl ReviewHost for ReviewRuntime {
+    fn guardian_provider_binding(&self) -> Option<&codex_extension_api::GuardianProviderBinding> {
+        self.provider_binding.as_ref()
+    }
+
     type Prepared = PreparedApproval;
     type Evidence = ApprovalEvidence;
+
+    async fn capture_cached_approval_freshness(
+        &self,
+    ) -> Option<codex_guardian_reviewer::CachedApprovalFreshness> {
+        let invalid = || {
+            Some(Box::new(|| CachedApprovalState::Changed)
+                as codex_guardian_reviewer::CachedApprovalFreshness)
+        };
+        let session = &self.session;
+        let policy = session.guardian_approval_policy().await;
+        if policy.revision != self.guardian_policy_revision {
+            return invalid();
+        }
+        let needs_root = session.host_guardian_context().is_some()
+            || (session.session_id() != codex_protocol::SessionId::from(session.thread_id)
+                && session
+                    .multi_agent_version()
+                    .is_some_and(codex_protocol::protocol::MultiAgentVersion::uses_v2_runtime));
+        let Ok(fence) =
+            ReviewEvidenceFence::capture(session, needs_root, /*bridge_bound*/ true).await
+        else {
+            return invalid();
+        };
+        let permissions = self.permissions();
+        let environments = session.services.turn_environments.selections();
+        let model = session
+            .services
+            .thread_extension_data
+            .get::<codex_protocol::openai_models::ModelInfo>();
+        if let Some(assessment) = &self.context.serving_assessment
+            && !assessment.requires_review
+        {
+            let Some(permissions) = permissions.as_ref() else {
+                return invalid();
+            };
+            if &assessment.authorization.permissions != permissions
+                || !super::super::ScoreAuthorization::for_session(session, permissions)
+                    .await
+                    .is_ok_and(|current| current == assessment.authorization)
+            {
+                return invalid();
+            }
+        }
+        let host = self.clone();
+        Some(Box::new(move || {
+            let session = &host.session;
+            let Some(current_policy) = session.try_guardian_approval_policy() else {
+                return CachedApprovalState::Busy;
+            };
+            let is_current = current_policy == policy
+                && session.services.turn_environments.selections() == environments
+                && session
+                    .services
+                    .thread_extension_data
+                    .get::<codex_protocol::openai_models::ModelInfo>()
+                    == model
+                && host.permissions() == permissions
+                && !host.history_reset.is_cancelled()
+                && host.context.model_provider_owner_is_current()
+                && fence.is_current();
+            if is_current {
+                CachedApprovalState::Current
+            } else {
+                CachedApprovalState::Changed
+            }
+        }))
+    }
+
+    fn allows_late_cached_approval(&self) -> bool {
+        false
+    }
 
     fn permissions(&self) -> Option<codex_guardian_context::PermissionContext> {
         let request = self.request.request.as_ref().ok()?;
@@ -339,9 +530,19 @@ impl ReviewHost for ReviewRuntime {
         GuardianReviewAnalyticsResult,
         Option<ApprovalEvidence>,
     ) {
-        if self.history_reset.is_cancelled() || cancellation.is_cancelled() {
+        if self.history_reset.is_cancelled()
+            || cancellation.is_cancelled()
+            || !prepared.context.model_provider_owner_is_current()
+        {
             return (
                 GuardianReviewOutcome::Error(GuardianReviewError::Cancelled),
+                GuardianReviewAnalyticsResult::without_session(),
+                None,
+            );
+        }
+        if let Some(reason) = prepared.reviewer_unavailable {
+            return (
+                GuardianReviewOutcome::Error(GuardianReviewError::ReviewerUnavailable { reason }),
                 GuardianReviewAnalyticsResult::without_session(),
                 None,
             );
@@ -349,16 +550,6 @@ impl ReviewHost for ReviewRuntime {
         let session = &self.session;
         let extensions = &session.services.thread_extension_data;
         let store = extensions.get::<GuardianReviewEvidence>();
-        // Only the thread's live reviewer publishes previous reviews. An
-        // observer or a session without a store needs just the reset checks.
-        if let Some(attached) = &prepared.attached
-            && (store.is_none() || extensions.get::<Arc<dyn AttachedReviewer>>().is_none())
-        {
-            let (outcome, analytics) = attached
-                .attempt(session, prepared, &self.reasons, deadline, cancellation)
-                .await;
-            return (outcome, analytics, None);
-        }
         // Attribute the verdict to the history versions at the start of this attempt.
         let root_snapshot = match session.guardian_root_snapshot().await {
             Ok(snapshot) => snapshot,
@@ -379,37 +570,47 @@ impl ReviewHost for ReviewRuntime {
                 None,
             );
         }
+        let root_snapshot_key = root_snapshot.as_ref().map(root_history_key);
         let root_versions = root_snapshot.map(root_versions);
         let (root_authorization_version, root_review_context_revision) = root_versions.unzip();
         // Keep the authorization revision even when no cacheable review evidence exists.
         let history = session.conversation_history_snapshot().await;
         let user_message_revision = history.user_message_revision();
         let review_context_revision = history.guardian_review_context_revision();
-        let review_evidence = store.map(|store| ApprovalEvidence {
+        let record = store.map(|store| RecordedApprovalEvidence {
             authorization_version: store.authorization_version(history.as_ref()),
             review_context_revision,
             store,
             root_versions,
         });
         drop(history);
+        let reviewer = match &prepared.reviewer_profiles {
+            Some(profiles) => Some(profiles.lock().await.active()),
+            None => None,
+        };
+        let boundary = Arc::new(std::sync::OnceLock::new());
+        let authorization = ReviewAuthorization {
+            user_message_revision,
+            review_context_revision,
+            root_history: root_snapshot_key,
+            root_authorization_version,
+            root_review_context_revision,
+            reviewer: reviewer.clone(),
+            approval_boundary: Arc::clone(&boundary),
+            history_reset: self.history_reset.clone(),
+        };
         let (outcome, analytics) = if let Some(attached) = &prepared.attached {
             attached
-                .attempt(session, prepared, &self.reasons, deadline, cancellation)
+                .attempt(
+                    session,
+                    prepared,
+                    &self.reasons,
+                    deadline,
+                    cancellation,
+                    &authorization,
+                )
                 .await
         } else {
-            let reviewer = match &prepared.reviewer_profiles {
-                Some(profiles) => Some(profiles.lock().await.active()),
-                None => None,
-            };
-            let authorization = ReviewAuthorization {
-                user_message_revision,
-                review_context_revision,
-                root_history: prepared.root_history,
-                root_authorization_version,
-                root_review_context_revision,
-                reviewer: reviewer.clone(),
-                history_reset: self.history_reset.clone(),
-            };
             run_guardian_review_session_before_deadline(
                 Arc::clone(&self.session),
                 prepared.context.clone(),
@@ -427,7 +628,7 @@ impl ReviewHost for ReviewRuntime {
         };
 
         let review_evidence = match &outcome {
-            GuardianReviewOutcome::Completed(_) => review_evidence,
+            GuardianReviewOutcome::Completed(_) => Some(ApprovalEvidence { record, boundary }),
             GuardianReviewOutcome::CachedApproval | GuardianReviewOutcome::Error(_) => None,
         };
         if matches!(
@@ -476,6 +677,10 @@ impl ReviewHost for ReviewRuntime {
         if self.history_reset.is_cancelled()
             || self.validate_action().is_err()
             || prepared.root_history != root.as_ref().map(root_history_key)
+            || self
+                .context
+                .guardian_provider_binding(&self.session)
+                .is_none()
         {
             return None;
         }
@@ -498,19 +703,101 @@ impl ReviewHost for ReviewRuntime {
         self.session.send_event(self.context.turn(), event).await;
     }
 
+    fn publish_approval(
+        &self,
+        warning: Option<&str>,
+        event: Option<&codex_protocol::protocol::GuardianAssessmentEvent>,
+    ) -> bool {
+        // These are transient events. Queue them with the same sender the action
+        // uses so the confirmed assessment reaches the client before tool output.
+        let turn = self.context.turn();
+        let trace = &self.session.services.rollout_thread_trace;
+        let tx = self.session.get_tx_event();
+        let messages = warning
+            .map(|message| {
+                EventMsg::GuardianWarning(WarningEvent {
+                    message: message.to_owned(),
+                })
+            })
+            .into_iter()
+            .chain(event.cloned().map(EventMsg::GuardianAssessment));
+        for msg in messages {
+            trace.record_codex_turn_event(&turn.sub_id, &msg);
+            trace.record_tool_call_event(turn.sub_id.clone(), &msg);
+            trace.record_protocol_event(&msg);
+            if let Err(error) = tx.try_send(codex_protocol::protocol::Event {
+                id: turn.sub_id.clone(),
+                msg,
+            }) {
+                tracing::debug!("dropping Guardian event because channel is closed: {error}");
+            }
+        }
+        true
+    }
+
+    async fn finalize_approval(
+        &self,
+        prepared: &Self::Prepared,
+        evidence: Option<&ApprovalEvidence>,
+        deadline: ReviewDeadline,
+        cancellation: &CancellationToken,
+    ) -> Result<(), GuardianReviewError> {
+        use codex_guardian_reviewer::GuardianReviewSessionOutcome;
+
+        let boundary = evidence
+            .and_then(|evidence| evidence.boundary.get())
+            .ok_or(GuardianReviewError::Cancelled)?;
+        let accounts_are_current = || {
+            !self.history_reset.is_cancelled()
+                && !cancellation.is_cancelled()
+                && prepared.context.model_provider_owner_is_current()
+                && boundary.client.static_guardian_credential_is_current()
+                && boundary
+                    .reviewer_owner
+                    .as_ref()
+                    .is_none_or(codex_login::AuthOwner::is_current)
+        };
+        let verification = boundary
+            .fence
+            .verify(&boundary.client, deadline, Some(cancellation))
+            .await;
+        let result = if accounts_are_current() {
+            verification
+        } else {
+            Err(GuardianReviewSessionOutcome::Aborted)
+        };
+        result.map_err(|outcome| {
+            boundary.reviewer_cancel.cancel();
+            outcome
+                .into_assessment()
+                .expect_err("failed verification has no assessment")
+        })
+    }
+
     async fn record_evidence(
         &self,
-        prepared: &PreparedApproval,
+        prepared: &Self::Prepared,
         evidence: ApprovalEvidence,
         event: &codex_protocol::protocol::GuardianAssessmentEvent,
     ) {
-        if let Some(action) = &prepared.formatted_action {
-            evidence.store.record(
+        self.record_approved_evidence(prepared, evidence, event);
+    }
+
+    fn record_approved_evidence(
+        &self,
+        prepared: &Self::Prepared,
+        evidence: ApprovalEvidence,
+        event: &codex_protocol::protocol::GuardianAssessmentEvent,
+    ) {
+        if let Some(action) = &prepared.formatted_action
+            && let Some(record) = evidence.record
+        {
+            record.store.record(
                 event,
                 action,
-                evidence.authorization_version,
-                evidence.review_context_revision,
-                evidence.root_versions,
+                record.authorization_version,
+                record.review_context_revision,
+                record.root_versions,
                 &self.session.context_ids,
             );
         }

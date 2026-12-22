@@ -39,9 +39,11 @@ jobs:
       CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        id: checkout
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci
+        id: setup_ci
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |
@@ -90,11 +92,91 @@ jobs:
             -p codex-cli --bin codex \
             -p codex-app-server --bin codex-app-server \
             -p codex-code-mode-host --bin codex-code-mode-host
+      # Manual runs on an explicit branch can supply an isolated candidate
+      # without treating a PR merge-ref build as the branch's exact head.
+      - name: Prepare manual macOS candidate
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
+        run: |
+          candidate="$RUNNER_TEMP/agentroute-native-candidate"
+          mkdir -p "$candidate"
+          for binary in codex codex-app-server codex-code-mode-host; do
+            cp "$CARGO_TARGET_DIR/${{ matrix.target }}/debug/$binary" "$candidate/"
+          done
+          git rev-parse HEAD > "$candidate/source-commit.txt"
+          (cd "$candidate" && shasum -a 256 codex codex-app-server codex-code-mode-host > SHA256SUMS)
+          tar -C "$candidate" -cf "$RUNNER_TEMP/agentroute-native-candidate.tar" .
+      - name: Upload manual macOS candidate
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: agentroute-native-candidate-aarch64-apple-darwin
+          path: ${{ runner.temp }}/agentroute-native-candidate.tar
+          if-no-files-found: error
+          retention-days: 1
       - name: Run focused goal, thread-store, and protocol tests
         run: |
           just test --locked --target '${{ matrix.target }}' \
             -p codex-goal-extension -p codex-thread-store \
             -p codex-protocol -p codex-code-mode-protocol -p codex-utils-cli
+      - name: Run Guardian account and provider regressions
+        run: |
+          export CARGO_BIN_EXE_codex_code_mode_host="$CARGO_TARGET_DIR/${{ matrix.target }}/debug/codex-code-mode-host"
+          filter='package(codex-guardian-v2) | package(codex-guardian-reviewer) |
+            package(codex-extension-api) | package(codex-model-provider) |
+            test(guardian_review_sends_private_headers_only_to_the_bound_bridge) |
+            test(guardian_review_sends_configured_reviewer_to_routed_provider) |
+            test(delayed_tool_review_keeps_the_issuing_response) |
+            test(review_uses_the_owning_calls_account) |
+            test(reviewer_transport_preserves_its_captured_account) |
+            test(reviewer_transport_pins_direct_azure_credentials) |
+            test(header_auth_owns_only_the_current_credential_snapshot) |
+            test(housekeeper_uses_the_current_command_credential_for_each_batch) |
+            test(managed_guardian_dispatch_waits_for_the_issuing_bridge_receipt) |
+            test(unauthenticated_managed_route_has_no_request_owner) |
+            test(static_guardian_credential_checks_resolved_and_attached_auth) |
+            test(managed_checkpoint_requires_authorization_applied_by_its_provider) |
+            test(managed_checkpoint_transport_rejects_an_account_scope_added_after_capture) |
+            test(committed_guardian_snapshot_keeps_its_checkpoint_account_in_forks_and_rollback) |
+            test(managed_checkpoint_transport_rejects_scoped_replay) |
+            test(guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend) |
+            test(unnamed_js_preflight_uses_the_running_calls_reviewer) |
+            test(fixed_guardian_reviewer_does_not_reuse_history_across_issuing_accounts) |
+            test(ordinary_static_responses_can_follow_same_origin_redirect_without_proof) |
+            test(parent_manager_account_change_invalidates_cached_reviewer_owner) |
+            test(parent_routing_affinity_requires_the_same_current_account) |
+            test(run_review_preserves_evidence_during_parent_compaction) |
+            test(reviewer_account_change_after_inference_discards_verdict_and_checkpoint) |
+            test(guardian_verifies_the_account_of_a_live_compaction) |
+            test(guardian_rejects_opaque_parent_checkpoints_without_account_provenance) |
+            test(parent_checkpoint_without_owner_never_starts_review) |
+            test(unverifiable_reviewer_respects_guardian_policy) |
+            test(admitted_provider_change_retires_guardian_scores_even_after_switching_back) |
+            test(reviewer_preparation_rejects_an_owner_retired_after_route_selection) |
+            test(bridge_actors_cannot_inherit_the_managed_reviewers_async_binding) |
+            test(held_bridge_verification_rejects_changed_parent_evidence) |
+            test(restarted_session_reviews_only_its_own_verified_checkpoint) |
+            test(older_and_forked_checkpoints_are_never_attributed_to_the_current_account) |
+            test(durable_identity) |
+            test(a_configured_key_can_prewarm_its_reviewer) |
+            test(only_a_local_provider_can_score_without_a_credential) |
+            test(openai_classifier_ignores_the_catalog_approval_reviewer) |
+            test(a_model_policy_can_enable_scoring_without_the_legacy_feature) |
+            test(non_utf8_cwd_preserves_approval_routing)'
+          just test --locked --target '${{ matrix.target }}' \
+            -p codex-core -p codex-guardian-v2 -p codex-guardian-reviewer \
+            -p codex-extension-api -p codex-model-provider -p codex-login -p codex-guardian-v3 \
+            --lib --test-threads 2 -E "$filter"
+          just test --locked --target '${{ matrix.target }}' -p codex-extension-api --test registry
+          core_filter='test(queued_user_prompt_provider_route_replaces_active_client_session) |
+            test(resumed_provider_switch_compacts_to_portable_plaintext_summary) |
+            test(guardian_review_recovers_after_compaction) |
+            test(explicit_guardian_provider_is_separate) |
+            test(required_model_bypasses_extension_approval_when_guardian_v2_is_disabled) |
+            test(guardian_saves_each_completed_review_before_releasing_its_action)'
+          just test --locked --target '${{ matrix.target }}' -p codex-core --test all \
+            --test-threads 2 -E "$core_filter"
+          just test --locked --target '${{ matrix.target }}' -p codex-app-server --test all \
+            --test-threads 2 -E 'test(/suite::v2::guardian/) - test(reviews_sequential_batches_without_execution)'
       - name: Verify AgentRoute launcher override startup
         run: |
           just test --locked --target '${{ matrix.target }}' \
@@ -103,6 +185,41 @@ jobs:
         run: |
           just test --locked --target '${{ matrix.target }}' \
             -p codex-core -E 'test(staged_recovery) | test(staged_compaction) | test(oversized_compaction) | test(oversized_remote_compaction) | test(progress_reviewer_runs_for_an_ordinary_active_turn) | test(automatic_compaction_follows_compact_prompt) | test(auto_compaction_is_portable) | test(live_progress_review_routes_followup) | test(provider_switch_rejects_destination) | test(same_provider_route_keeps) | test(persistent_mode) | test(reasoning_effort_override) | test(persistent_effort) | test(persistent_history_is_filtered_for_terra_and_restored_for_astra) | test(configuration_updates_follow_destination_effort_support) | test(reasoning_update_filter_handles_unknown_custom_and_ultra_efforts) | test(litellm_context_overflow) | test(transcript_tail)'
+      - name: Set up Bazel for manual lock verification
+        id: setup_bazel_lock
+        if: always() && !cancelled() && runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && steps.checkout.outcome == 'success' && steps.setup_ci.outcome == 'success'
+        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+        with:
+          bazelisk-version: 1.30.0
+      - name: Update and verify Bazel lock on manual runs
+        id: bazel_lock
+        if: always() && !cancelled() && runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && steps.setup_bazel_lock.outcome == 'success'
+        working-directory: .
+        run: |
+          just bazel-lock-update
+          git diff --exit-code -- MODULE.bazel.lock
+      - name: Check whether Bazel lock changed
+        id: bazel_lock_drift
+        if: always() && !cancelled() && runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && steps.bazel_lock.outcome == 'failure'
+        working-directory: .
+        run: |
+          set +e
+          git diff --quiet -- MODULE.bazel.lock
+          status=$?
+          set -e
+          case "$status" in
+            0) ;;
+            1) echo 'changed=true' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+      - name: Retain a changed Bazel lock for inspection
+        if: always() && !cancelled() && runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && steps.bazel_lock_drift.outputs.changed == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: agentroute-bazel-lock-inspection
+          path: MODULE.bazel.lock
+          if-no-files-found: error
+          retention-days: 1
       # Explicit saves run even when a build/test failed, retaining useful work.
       # Run/attempt suffixes allow warmed caches to advance without overwriting keys.
       - name: Save Cargo registry and Git sources

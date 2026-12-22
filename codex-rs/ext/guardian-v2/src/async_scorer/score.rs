@@ -65,6 +65,7 @@ impl PendingScore {
 
 #[derive(Default)]
 struct ScoreState {
+    retired: bool,
     score: Option<SecurityRiskScore>,
     score_index: usize,
     latest_scored_tool_call: usize,
@@ -80,6 +81,16 @@ pub(super) struct ActionState {
     oversized_tool_calls: BTreeSet<String>,
     js_executions: usize,
     updates: tokio::sync::watch::Sender<()>,
+}
+
+impl ActionState {
+    /// Setup/reset calls must not consume the first JS execution allowance.
+    pub(super) fn observe_js_execution(actions: &Mutex<Self>) {
+        let mut state = actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.js_executions = state.js_executions.saturating_add(/*rhs*/ 1);
+    }
 }
 
 /// A consistent view of the published score and the observations it covers.
@@ -124,15 +135,6 @@ impl GuardianV2ScoreProgress {
         index
     }
 
-    pub(super) fn observe_js_execution(&self) {
-        // Setup/reset calls must not consume the first JS execution allowance.
-        let mut state = self
-            .actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.js_executions = state.js_executions.saturating_add(/*rhs*/ 1);
-    }
-
     pub(super) fn invalidate(&self, index: usize) {
         let mut state = self
             .actions
@@ -171,6 +173,9 @@ impl GuardianV2ScoreProgress {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.retired {
+            return false;
+        }
         let accepted = state
             .score
             .as_ref()
@@ -206,6 +211,18 @@ impl GuardianV2ScoreProgress {
         {
             state.score = Some(score);
         }
+        self.updates.send_replace(());
+    }
+
+    /// Permanently fence late classifier publications under the same lock as publish.
+    pub(super) fn retire(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retired = true;
+        state.score = None;
+        state.authorization = None;
         self.updates.send_replace(());
     }
 

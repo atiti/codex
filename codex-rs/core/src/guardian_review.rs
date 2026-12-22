@@ -1,6 +1,7 @@
 //! Host adapter types and assessment results for synchronous Guardian review.
 //! The extension supplies agent startup and owns the reviewer pool and its lifecycle.
 
+pub use crate::guardian::GuardianReviewHistoryFork;
 pub use crate::guardian::GuardianReviewSession;
 pub use crate::guardian::GuardianReviewState;
 pub use crate::guardian::PreparedGuardianContext;

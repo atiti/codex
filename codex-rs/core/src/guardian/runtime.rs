@@ -83,6 +83,8 @@ pub(super) fn validate<'a>(
 
 #[derive(Clone)]
 pub(super) struct ReviewRuntime {
+    pub(super) provider_binding: Option<codex_extension_api::GuardianProviderBinding>,
+    pub(super) guardian_policy_revision: u64,
     pub(super) attached_reviewer: Option<Arc<dyn crate::guardian_review::AttachedReviewer>>,
     pub(super) session: Arc<Session>,
     pub(super) history_reset: CancellationToken,

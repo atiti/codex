@@ -120,6 +120,8 @@ with urllib.request.urlopen(request, timeout=30) as response:
     let analytics_server = responses::start_mock_server().await;
     mount_analytics_capture(&analytics_server, codex_home.path()).await?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")

@@ -189,6 +189,57 @@ pub mod tests {
         }
     }
 
+    /// Keeps entries in a directory so that separate test processes can share them.
+    #[derive(Clone, Debug)]
+    pub struct FileKeyringStore(std::path::PathBuf);
+
+    impl FileKeyringStore {
+        pub fn new(directory: std::path::PathBuf) -> Self {
+            Self(directory)
+        }
+
+        fn entry(&self, service: &str, account: &str) -> std::path::PathBuf {
+            let name = format!("{service}|{account}");
+            self.0
+                .join(name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+        }
+    }
+
+    fn found<T>(result: std::io::Result<T>) -> Result<Option<T>, CredentialStoreError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(CredentialStoreError::new(KeyringError::PlatformFailure(
+                Box::new(error),
+            ))),
+        }
+    }
+
+    impl KeyringStore for FileKeyringStore {
+        fn load(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> Result<Option<String>, CredentialStoreError> {
+            found(std::fs::read_to_string(self.entry(service, account)))
+        }
+
+        fn save(
+            &self,
+            service: &str,
+            account: &str,
+            value: &str,
+        ) -> Result<(), CredentialStoreError> {
+            found(std::fs::create_dir_all(&self.0))?;
+            found(std::fs::write(self.entry(service, account), value))?;
+            Ok(())
+        }
+
+        fn delete(&self, service: &str, account: &str) -> Result<bool, CredentialStoreError> {
+            Ok(found(std::fs::remove_file(self.entry(service, account)))?.is_some())
+        }
+    }
+
     impl KeyringStore for MockKeyringStore {
         fn load(
             &self,

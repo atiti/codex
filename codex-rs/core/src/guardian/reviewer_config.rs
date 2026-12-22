@@ -15,6 +15,7 @@ use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_model_provider::ModelProvider;
 use codex_model_provider::ProviderAuthContext;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::manager::ModelsManager;
 use codex_models_manager::manager::RefreshStrategy;
@@ -121,7 +122,7 @@ pub(crate) async fn resolve_review_model(
     session: &crate::session::session::Session,
     context: &super::GuardianReviewContext,
 ) -> anyhow::Result<(codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>)> {
-    let provider = context.turn().model_provider();
+    let provider = Arc::clone(context.model_provider());
     resolve_review_model_with_provider(session, context, provider.as_ref()).await
 }
 
@@ -191,9 +192,9 @@ async fn resolve_review_model_from_catalog(
     let (review_model, model_info) = resolve_catalog_review_model(
         session.services.models_manager.as_ref(),
         &turn.config,
-        &context.model_info,
+        &review_parent_model(&context.model_info, provider.info()),
         context.reasoning_effort.as_ref(),
-        provider.approval_review_preferred_model(),
+        default_review_model_id(&context.model_info, provider),
     )
     .await;
     (
@@ -223,12 +224,51 @@ pub async fn guardian_policy_model(
     let (_, model_info) = resolve_catalog_review_model(
         thread.session.services.models_manager.as_ref(),
         config,
-        &parent_model,
+        &review_parent_model(&parent_model, provider.info()),
         config.model_reasoning_effort.as_ref(),
-        provider.approval_review_preferred_model(),
+        default_review_model_id(&parent_model, provider.as_ref()),
     )
     .await;
     Ok(model_info.map_or(parent_model, |model| model.model))
+}
+
+fn uses_provider_reviewer(provider: &ModelProviderInfo) -> bool {
+    provider.is_openai() || provider.is_gcp() || provider.is_amazon_bedrock()
+}
+
+/// Built-in providers name their own reviewer. Routed providers fall back to the
+/// parent model, which they can serve, when no reviewer is configured.
+fn default_review_model_id<'a>(
+    parent_model: &'a ModelInfo,
+    provider: &dyn ModelProvider,
+) -> &'a str {
+    if uses_provider_reviewer(provider.info()) {
+        provider.approval_review_preferred_model()
+    } else {
+        parent_model.slug.as_str()
+    }
+}
+
+/// Applies a routed provider's configured reviewer only when the admitted model
+/// does not name one. An explicit reviewer remains binding across selection paths.
+fn review_parent_model<'a>(
+    parent_model: &'a ModelInfo,
+    provider: &ModelProviderInfo,
+) -> Cow<'a, ModelInfo> {
+    if uses_provider_reviewer(provider) || parent_model.auto_review_model_override.is_some() {
+        return Cow::Borrowed(parent_model);
+    }
+    let Some(reviewer) = provider
+        .approval_review_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|reviewer| !reviewer.is_empty())
+    else {
+        return Cow::Borrowed(parent_model);
+    };
+    let mut bound = parent_model.clone();
+    bound.auto_review_model_override = Some(reviewer.to_owned());
+    Cow::Owned(bound)
 }
 
 async fn resolve_explicit_guardian_reviewer(
@@ -342,3 +382,7 @@ async fn eligible_review_models(
     });
     catalog
 }
+
+#[cfg(test)]
+#[path = "reviewer_config_tests.rs"]
+mod tests;

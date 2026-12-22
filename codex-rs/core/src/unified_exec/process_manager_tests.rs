@@ -514,11 +514,13 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
         .resolve_env(/*target*/ None)
         .expect("remote environment");
 
+    let turn = Arc::new(turn);
+    let mut step_context = crate::session::step_context::StepContext::for_test(turn);
+    Arc::make_mut(&mut step_context).environments = environments.clone();
     for register_shared_listener in [false, true] {
         let approval = begin_network_approval(
             &session,
-            &turn,
-            &environments,
+            &step_context,
             /*managed_network_active*/ true,
             Some(NetworkApprovalSpec {
                 network: None,

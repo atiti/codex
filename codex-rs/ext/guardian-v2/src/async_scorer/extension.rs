@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::Weak;
 
+use codex_core::GuardianAsyncRoute;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
 use codex_core::context::GuardianReviewEvidence;
@@ -49,6 +50,12 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                 return;
             }
 
+            input
+                .thread_store
+                .insert(super::startup::ClassifierStartup {
+                    session_source: input.session_source.clone(),
+                    metrics: input.extension_metrics.clone(),
+                });
             let has_explicit_guardian_provider = input.config.guardian_model_provider.is_some();
             let model = if has_explicit_guardian_provider {
                 None
@@ -71,7 +78,26 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                 model.as_deref(),
                 input.config.config_layer_stack.requirements(),
             );
-            let scoring_enabled = policy.scoring_enabled();
+            // A host that cannot bind the sampler to a verified provider/account
+            // must not prewarm or enable asynchronous scoring.
+            let binding = input
+                .thread_store
+                .get::<codex_extension_api::GuardianProviderBinding>();
+            let route = input
+                .thread_store
+                .get::<GuardianAsyncRoute>()
+                .filter(|route| {
+                    // In-process fixture calls may supply another transport.
+                    !cfg!(test)
+                        || input.config.guardian_model_provider.is_some()
+                        || input.config.model_provider == *route.reviewer_provider().info()
+                });
+            let reviewer_owner = route
+                .as_ref()
+                .and_then(|route| route.reviewer_owner().cloned());
+            let scoring_enabled = policy.scoring_enabled()
+                && (route.is_some() || cfg!(test))
+                && binding.as_ref().is_some_and(|binding| binding.is_current());
             let should_start_scoring = scoring_enabled
                 && background_scoring_allowed(input.config.approvals_reviewer, || {
                     has_full_access(
@@ -83,17 +109,18 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                             .map(|environment| &environment.config),
                     )
                 });
-            let sampler_config = match super::startup::sampler_config(&input).await {
-                Ok(config) => config,
-                Err(error) => {
-                    self.event_sink.emit_warning(ExtensionWarning {
-                        thread_id,
-                        turn_id: None,
-                        message: format!("Guardian inference setup failed: {error}"),
-                    });
-                    return;
-                }
-            };
+            let sampler_config =
+                match super::startup::sampler_config(&input, route.as_deref()).await {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.event_sink.emit_warning(ExtensionWarning {
+                            thread_id,
+                            turn_id: None,
+                            message: format!("Guardian inference setup failed: {error}"),
+                        });
+                        return;
+                    }
+                };
 
             if scoring_enabled && guardian_config.transcript.include_images {
                 input
@@ -104,7 +131,7 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
             input.thread_store.remove::<LunaSampler>();
             let sampler = input
                 .thread_store
-                .get_or_init(|| LunaSampler::new(sampler_config));
+                .get_or_init(|| LunaSampler::with_expected_owner(sampler_config, reviewer_owner));
             if should_start_scoring {
                 sampler.ensure_catalog_initialized().await;
             }
@@ -114,6 +141,7 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
                     Arc::clone(&sampler),
                     input.config.guardian_policy_revision,
                     input.extension_metrics.clone(),
+                    binding,
                 ),
             );
             input
@@ -184,7 +212,15 @@ impl SkillInvocationContributor for GuardianV2Extension {
 
 impl ToolLifecycleContributor for GuardianV2Extension {
     fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
-        Box::pin(self.score_tool(input))
+        self.on_tool_start_bound(input, /*binding*/ None)
+    }
+
+    fn on_tool_start_bound<'a>(
+        &'a self,
+        input: ToolStartInput<'a>,
+        binding: Option<&'a codex_extension_api::GuardianProviderBinding>,
+    ) -> ToolLifecycleFuture<'a> {
+        Box::pin(self.score_tool(input, binding))
     }
 
     fn on_tool_finish<'a>(&'a self, input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {

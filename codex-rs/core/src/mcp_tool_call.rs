@@ -1485,7 +1485,7 @@ pub(crate) fn capture_environment_permissions(
 
 impl Session {
     #[expect(clippy::too_many_arguments)]
-    fn register_mcp_tool_approval_metadata(
+    pub(crate) fn register_mcp_tool_approval_metadata(
         &self,
         call_id: &str,
         server_key: &McpServerKey,
@@ -1532,6 +1532,23 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(server.clone(), call_id.to_string()))
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// The only tool call running on a server, for a request that does not name its call.
+    /// Returns `None` when no call or several calls could have raised it.
+    pub(crate) fn sole_mcp_tool_approval_metadata(
+        &self,
+        server: &McpServerKey,
+    ) -> Option<Arc<McpToolApprovalContext>> {
+        let registry = self
+            .mcp_tool_approval_metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut running = registry
+            .iter()
+            .filter(|((key, _), _)| key == server)
+            .filter_map(|(_, entry)| entry.upgrade());
+        running.next().filter(|_| running.next().is_none())
     }
 }
 

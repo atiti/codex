@@ -80,6 +80,8 @@ async fn computer_use_scoring_follows_model_review_requirement(
         start_mcp_server_with_tools(&["js"], /*sensitive_action*/ None).await?;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")

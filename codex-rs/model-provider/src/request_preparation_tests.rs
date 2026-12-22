@@ -63,4 +63,14 @@ async fn explicit_provider_token_survives_a_workspace_switch_during_setup() {
         headers[http::header::AUTHORIZATION],
         "Bearer provider-token"
     );
+
+    let setup = crate::resolve_request(
+        provider.as_ref(),
+        /*scope*/ None,
+        /*routing*/ None,
+        manager.http_client_factory().clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((setup.auth_owner, setup.auth_revision), (None, None));
 }

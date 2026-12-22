@@ -671,9 +671,11 @@ async fn pending_mcp_action_uses_the_configured_reviewer(
                 };
                 assert_eq!(first.input(), second.input());
             } else {
+                // The user's goal changes while this verdict is held, which voids it once.
+                let goal_changed_while_sampling = call_id == PENDING_CALL;
                 assert_eq!(
                     assessments.len(),
-                    1,
+                    1 + usize::from(goal_changed_while_sampling),
                     "unexpected verdict retry for {call_id}"
                 );
             }

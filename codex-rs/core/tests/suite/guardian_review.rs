@@ -8,6 +8,7 @@ use anyhow::Result;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_config::types::McpServerConfig;
 use codex_config::types::OtelExporterKind;
 use codex_core::SleepFuture;
@@ -656,7 +657,15 @@ async fn guardian_review_recovers_after_compaction(
     let with_parent_checkpoint = matches!(history, ReviewHistory::ParentCheckpoint);
     let with_child_reply = !with_parent_checkpoint && compaction_errors.is_empty();
     let store = Arc::new(codex_thread_store::InMemoryThreadStore::default());
-    let mut builder = test_codex()
+    let mut builder = test_codex();
+    if with_parent_checkpoint {
+        builder = builder.with_cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                r#"allowed_approvals_reviewers = ["guardian_subagent"]"#,
+            ),
+        );
+    }
+    let mut builder = builder
         .with_thread_store(store.clone())
         .with_history_mode(codex_protocol::protocol::ThreadHistoryMode::Legacy)
         .with_model_info_override("gpt-5.5", move |model| {
@@ -697,13 +706,17 @@ async fn guardian_review_recovers_after_compaction(
             config.model_context_window = Some(100_000);
             config.model_auto_compact_token_limit = Some(50_000);
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             if with_parent_checkpoint {
+                config
+                    .features
+                    .enable(Feature::GuardianReuseParentCompaction)
+                    .expect("exercise reviewer installation of the checkpoint");
                 config
                     .features
                     .disable(Feature::TokenBudget)
                     .expect("disable token-budget resets");
             } else {
+                config.approvals_reviewer = ApprovalsReviewer::AutoReview;
                 config
                     .features
                     .enable(Feature::TokenBudget)
@@ -712,6 +725,19 @@ async fn guardian_review_recovers_after_compaction(
         });
     let test = builder.build_with_auto_env(&server).await?;
     if with_parent_checkpoint {
+        assert_eq!(
+            test.session_configured.approvals_reviewer,
+            ApprovalsReviewer::AutoReview
+        );
+        assert!(
+            test.config
+                .config_layer_stack
+                .requirements()
+                .approvals_reviewer
+                .can_set(&ApprovalsReviewer::User)
+                .is_err(),
+            "checkpoint recovery must run under a mandatory Guardian policy"
+        );
         mount_sse_sequence(&server, vec![
             sse(vec![ev_assistant_message("old-evidence", "PRE_CHECKPOINT_DIAGNOSTIC"), ev_completed("initial")]),
             sse(vec![json!({

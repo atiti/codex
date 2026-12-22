@@ -81,6 +81,7 @@ pub struct AutoCompactionDisabled;
 /// `Session::replace_compacted_history` assigns missing item IDs before constructing the persisted
 /// `CompactedItem`, ensuring the live and persisted histories remain identical.
 pub(crate) struct CompactedHistoryMetadata {
+    pub(crate) checkpoint_account: Option<crate::context_manager::CompactionCheckpointAccount>,
     pub(crate) input_goal_ids: HashSet<ResponseItemId>,
     pub(crate) message: String,
     pub(crate) window_number: u64,
@@ -581,6 +582,7 @@ async fn run_compact_task_inner_impl(
             .await;
     }
     let metadata = CompactedHistoryMetadata {
+        checkpoint_account: None,
         input_goal_ids,
         message: summary_text,
         window_number,

@@ -305,6 +305,9 @@ impl StepContext {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            issuing_response: None,
+            issuing_bridge_endpoint: None,
+            static_guardian_credential: None,
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -315,6 +318,9 @@ impl StepContext {
                 turn.configured_token_budget.as_ref(),
                 turn.use_model_token_budget_defaults,
                 settings.model_info.as_ref(),
+            ),
+            model_provider_owner: codex_model_provider::request_auth_owner(
+                turn.model_provider().as_ref(),
             ),
             model_provider: turn.model_provider(),
             model_provider_id: turn.model_provider_id(),
@@ -6096,6 +6102,7 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
             WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryMetadata {
+                checkpoint_account: None,
                 input_goal_ids: Default::default(),
                 message: "summary".to_string(),
                 window_number,
@@ -6364,6 +6371,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryInstallation::Complete(
                 CompactedHistoryMetadata {
+                    checkpoint_account: None,
                     input_goal_ids,
                     message: String::new(),
                     window_number,
@@ -9570,8 +9578,22 @@ pub(crate) async fn make_session_and_context_with_rx() -> (
     make_session_and_context_with_dynamic_tools_and_rx(Vec::new()).await
 }
 
+/// Manual test sessions need the same history listener as Session::new for freshness tests.
+pub(crate) async fn attach_review_evidence_listener_for_test(session: &Session) {
+    let evidence = session
+        .services
+        .thread_extension_data
+        .get_or_init(crate::context::GuardianReviewEvidence::default);
+    session
+        .state
+        .lock()
+        .await
+        .history
+        .attach_guardian_evidence_changes(Arc::downgrade(&evidence));
+}
+
 // Wrap an existing session without starting a submission loop, so tests control its queue.
-pub(super) async fn make_thread_for_session(
+pub(crate) async fn make_thread_for_session(
     session: Arc<Session>,
     turn_context: &TurnContext,
     rx_event: async_channel::Receiver<Event>,
@@ -9855,6 +9877,125 @@ async fn refreshed_mcp_binding_captures_current_approval_authority() {
         new_turn.config.permissions.approval_policy.value(),
         AskForApproval::Never
     );
+}
+
+#[tokio::test]
+async fn unnamed_js_preflight_uses_the_running_calls_reviewer() {
+    use crate::guardian::GuardianReviewContext;
+    use crate::mcp_tool_call::McpToolApprovalMetadata;
+    use codex_protocol::protocol::McpInvocation;
+
+    let guardian_server = start_mock_server().await;
+    let review = mount_sse_once(
+        &guardian_server,
+        sse(vec![
+            ev_response_created("guardian-review"),
+            ev_assistant_message("guardian-review", r#"{"outcome":"deny"}"#),
+            ev_completed("guardian-review"),
+        ]),
+    )
+    .await;
+    let (session, turn, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.model_provider.base_url = Some(format!("{}/v1", guardian_server.uri()));
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.permissions.approval_policy =
+                codex_config::Constrained::allow_any(AskForApproval::OnRequest);
+            config
+                .mcp_servers
+                .set(
+                    serde_json::from_value(json!({
+                        "cua_repl": { "command": "missing-test-mcp-server" }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        },
+    )
+    .await;
+    session
+        .spawn_task(
+            Arc::clone(&turn),
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
+    session.refresh_mcp_if_dirty().await;
+    let step = session
+        .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
+        .await
+        .expect("capture issuing step");
+    let owner = GuardianReviewContext::from(&step);
+    assert_eq!(owner.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    let server_key = McpServerKey::unscoped("cua_repl");
+    let register = |call_id| {
+        session.register_mcp_tool_approval_metadata(
+            call_id,
+            &server_key,
+            &McpInvocation {
+                server: "cua_repl".to_owned(),
+                environment_id: None,
+                tool: "js".to_owned(),
+                arguments: None,
+            },
+            McpToolApprovalMetadata::default(),
+            owner.clone(),
+            /*environment_permissions*/ None,
+            ApprovalsReviewer::AutoReview,
+        )
+    };
+    let issuing_call = register("issuing-call");
+    let other_call = register("other-call");
+    assert_eq!(
+        session
+            .apply_turn_settings(
+                &turn.sub_id,
+                codex_protocol::protocol::TurnSettingsUpdate {
+                    approvals_reviewer: Some(ApprovalsReviewer::User),
+                    ..Default::default()
+                },
+            )
+            .await,
+        codex_protocol::protocol::TurnSettingsUpdateOutcome::Applied
+    );
+    let request = codex_mcp::ElicitationReviewRequest {
+        server_name: "cua_repl".to_owned(),
+        server_key: server_key.clone(),
+        request_id: rmcp::model::NumberOrString::Number(7),
+        traceparent: None,
+        elicitation: codex_rmcp_client::Elicitation::Mcp(
+            rmcp::model::ElicitRequestParams::FormElicitationParams {
+                meta: Some(rmcp::model::RequestMetaObject::from(
+                    serde_json::Map::from_iter([
+                        ("codex_approval_kind".to_owned(), json!("mcp_tool_call")),
+                        ("codex_request_type".to_owned(), json!("approval_request")),
+                        ("connector_id".to_owned(), json!("node_repl")),
+                        ("tool_name".to_owned(), json!("js")),
+                    ]),
+                )),
+                message: "Allow computer-use execution?".to_owned(),
+                requested_schema: rmcp::model::ElicitationSchema::builder().build().unwrap(),
+            },
+        ),
+    };
+    let reviewer = session.mcp_elicitation_reviewer();
+    assert_eq!(reviewer.review(request.clone()).await.unwrap(), None);
+    drop(other_call);
+    let response = reviewer
+        .review(request)
+        .await
+        .unwrap()
+        .expect("owning call gets Guardian review");
+    assert_eq!(response.action, ElicitationAction::Decline);
+    review.single_request();
+    drop(issuing_call);
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
 #[test_case(false; "legacy thread reviewer")]
@@ -12031,9 +12172,9 @@ async fn recv_terminal_event(
 }
 
 #[derive(Clone, Copy)]
-struct NeverEndingTask {
-    kind: TaskKind,
-    listen_to_cancellation_token: bool,
+pub(crate) struct NeverEndingTask {
+    pub(crate) kind: TaskKind,
+    pub(crate) listen_to_cancellation_token: bool,
 }
 
 impl SessionTask for NeverEndingTask {

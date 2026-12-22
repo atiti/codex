@@ -214,24 +214,23 @@ pub async fn start_thread_with_user_shell_override(
         .await
 }
 
-pub async fn resume_legacy_thread_from_rollout_with_user_shell_override(
+pub async fn resume_legacy_thread_from_rollout(
     thread_manager: &ThreadManager,
     config: Config,
     rollout_path: PathBuf,
     auth_manager: Arc<AuthManager>,
-    user_shell_override: crate::shell::Shell,
-    supports_openai_form_elicitation: bool,
+    user_shell_override: Option<crate::shell::Shell>,
+    thread_extension_init: codex_extension_api::ExtensionDataInit,
+    client_mcp_extensions: ClientMcpExtensions,
 ) -> codex_protocol::error::Result<crate::NewThread> {
     thread_manager
-        .resume_legacy_thread_from_rollout_with_user_shell_override_for_tests(
+        .resume_legacy_thread_from_rollout_for_tests(
             config,
             rollout_path,
             auth_manager,
             user_shell_override,
-            ClientMcpExtensions::new(
-                supports_openai_form_elicitation
-                    .then(|| (OPENAI_FORM_EXTENSION_ID.to_string(), serde_json::json!({}))),
-            ),
+            thread_extension_init,
+            client_mcp_extensions,
         )
         .await
 }

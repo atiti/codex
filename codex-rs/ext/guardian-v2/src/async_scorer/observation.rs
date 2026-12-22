@@ -29,13 +29,13 @@ use super::authorization::ScoreAuthorization;
 use super::classification::Classification;
 use super::config::GuardianV2Config;
 use super::conversation::ConversationBackend;
+use super::conversation::ThreadActions;
 use super::coverage::background_scoring_allowed;
 use super::coverage::scores_tool;
 use super::extension::GuardianV2Extension;
 use super::metrics::record_classification;
-use super::parent_compaction::ParentCompactionError;
-use super::parent_compaction::select_parent_compaction;
-use super::sampler::LunaSampler;
+use super::parent_compaction::requires_synchronous_review;
+use super::score::ActionState;
 use codex_protocol::openai_models::GuardianUnscoredAction as UnscoredAction;
 
 impl GuardianV2Extension {
@@ -51,24 +51,19 @@ impl GuardianV2Extension {
             tool_call_index = tracing::field::Empty,
         )
     )]
-    pub(super) async fn score_tool(&self, input: ToolStartInput<'_>) {
+    pub(super) async fn score_tool(
+        &self,
+        input: ToolStartInput<'_>,
+        binding: Option<&codex_extension_api::GuardianProviderBinding>,
+    ) {
         // Polling a code cell does not introduce another action or age its score.
         if input.tool_name.is_default_namespace() && input.tool_name.name == "wait" {
             return;
         }
         let classification_started_at = Instant::now();
-        let Some(sampler) = input.thread_store.get::<LunaSampler>() else {
-            return;
-        };
         let Some(guardian_config) = input.thread_store.get::<GuardianV2Config>() else {
             return;
         };
-        let Some(conversation) =
-            ConversationBackend::for_turn(input.thread_store, input.turn_store)
-        else {
-            return;
-        };
-        let score_progress = Arc::clone(&conversation.progress);
         let is_js_execution = input.mcp_tool.is_some_and(|tool| {
             let info = tool.tool_info();
             is_node_repl_backed_connector(info.server_name(), info.connector_id.as_deref())
@@ -85,10 +80,33 @@ impl GuardianV2Extension {
                     info.tool.name == "js"
                 }
         });
-        // Count execution attempts even when policy disables background scoring.
-        if is_js_execution {
-            score_progress.observe_js_execution();
+        // Count execution attempts even when policy disables background scoring or no route can
+        // score them. Every attempt uses up the first-call allowance.
+        if is_js_execution && let Some(actions) = input.thread_store.get::<ThreadActions>() {
+            ActionState::observe_js_execution(&actions.0);
         }
+        let existing = ConversationBackend::for_turn(input.thread_store, input.turn_store);
+        let conversation =
+            if let Some(cache) = existing.filter(|cache| cache.accepts_binding(binding)) {
+                cache
+            } else if let Some(binding) = binding {
+                let Some(cache) = super::startup::rebind_classifier(
+                    input.session_store,
+                    input.thread_store,
+                    input.turn_store,
+                    binding,
+                )
+                .await
+                else {
+                    return;
+                };
+                cache
+            } else {
+                // An action emitted before a switch cannot retire the new route.
+                return;
+            };
+        let sampler = Arc::clone(&conversation.sampler);
+        let score_progress = Arc::clone(&conversation.progress);
         let Some(config) = input.turn_store.get::<codex_core::config::Config>() else {
             score_progress.clear_score();
             return;
@@ -142,21 +160,24 @@ impl GuardianV2Extension {
         } else {
             None
         };
-        let guardian_classifier_model =
-            match GuardianV2Config::explicit_guardian_classifier_model(&config, input.thread_store)
-                .await
-            {
-                Ok(model) => model,
-                Err(error) => {
-                    score_progress.clear_score();
-                    self.event_sink.emit_warning(ExtensionWarning {
-                        thread_id: input.thread_store.level_id().to_owned(),
-                        turn_id: Some(input.turn_id.to_owned()),
-                        message: error,
-                    });
-                    return;
-                }
-            };
+        let guardian_classifier_model = match GuardianV2Config::explicit_guardian_classifier_model(
+            &config,
+            input.thread_store,
+            sampler.model(),
+        )
+        .await
+        {
+            Ok(model) => model,
+            Err(error) => {
+                score_progress.clear_score();
+                self.event_sink.emit_warning(ExtensionWarning {
+                    thread_id: input.thread_store.level_id().to_owned(),
+                    turn_id: Some(input.turn_id.to_owned()),
+                    message: error,
+                });
+                return;
+            }
+        };
         // Hosted Guardian always provides its own classifier metadata or fails;
         // only ordinary Codex uses the parent model's Guardian V2 defaults.
         let scoring_config_model = guardian_classifier_model
@@ -262,10 +283,15 @@ impl GuardianV2Extension {
             .turn_store
             .get::<CyberAccessProgram>()
             .map(|program| *program);
-        let parent_response_id = input
-            .turn_store
-            .get::<codex_api::ResponseId>()
-            .map(|id| id.0.clone());
+        // An explicitly selected reviewer does not own the actor's response ID.
+        let parent_response_id = if has_explicit_guardian_provider || sampler.has_bridge_receipt() {
+            None
+        } else {
+            input
+                .turn_store
+                .get::<codex_api::ResponseId>()
+                .map(|id| id.0.clone())
+        };
         let thread_context = match early_thread_context {
             Some(context) => context,
             None => lookup_thread().await,
@@ -361,46 +387,19 @@ impl GuardianV2Extension {
             ),
             None => sampler.max_input_tokens(),
         };
-        let selected_compaction = match select_parent_compaction(
-            context_mode,
-            &guardian_config,
-            input.conversation_history.as_ref(),
-            &sampler,
-            parent_model
-                .as_ref()
-                .and_then(|model| model.comp_hash.as_deref()),
-        ) {
-            Ok(compaction) => compaction,
-            Err(error) => {
-                let (outcome, failure_reason) = match error {
-                    ParentCompactionError::RequiresSync => {
-                        score_progress.invalidate(tool_call_index);
-                        ("skipped", None)
-                    }
-                    ParentCompactionError::Serialization => {
-                        ("failure", Some("parent_compaction_serialization"))
-                    }
-                    ParentCompactionError::Oversized => {
-                        ("failure", Some("parent_compaction_oversized"))
-                    }
-                    ParentCompactionError::Unusable => {
-                        ("failure", Some("parent_compaction_unusable"))
-                    }
-                };
-                score_progress.fail_closed(sampled_at, tool_call_index);
-                record_classification(
-                    metrics.as_deref(),
-                    probe_comparison.as_ref(),
-                    context_mode,
-                    classification_started_at.elapsed(),
-                    outcome,
-                    /*classification_risk*/ None,
-                    failure_reason,
-                );
-                return;
-            }
-        };
-        let parent_compaction = selected_compaction.item;
+        if requires_synchronous_review(input.conversation_history.as_ref()) {
+            score_progress.fail_closed(sampled_at, tool_call_index);
+            record_classification(
+                metrics.as_deref(),
+                probe_comparison.as_ref(),
+                context_mode,
+                classification_started_at.elapsed(),
+                "failure",
+                /*classification_risk*/ None,
+                Some("parent_compaction_unattributed"),
+            );
+            return;
+        }
         let call_id = input.call_id.to_owned();
         let mcp_tool = input.mcp_tool.cloned();
         let action = GuardianAction {
@@ -508,6 +507,19 @@ impl GuardianV2Extension {
             root_review_context_revision: None,
             model: parent_model.clone(),
         };
+        let config = match input.thread_store.get::<codex_core::GuardianAsyncRoute>() {
+            Some(route)
+                if config.guardian_model_provider.is_none()
+                    && binding.is_some_and(|binding| route.binding().is_compatible(binding))
+                    && config.model_provider_id != route.reviewer_provider_id() =>
+            {
+                let mut routed = (*config).clone();
+                routed.model_provider_id = route.reviewer_provider_id().to_owned();
+                routed.model_provider = route.reviewer_provider().info().clone();
+                Arc::new(routed)
+            }
+            _ => config,
+        };
         let classification = Classification {
             probe_comparison,
             reservation,
@@ -532,7 +544,6 @@ impl GuardianV2Extension {
             thread,
             config,
             context_mode,
-            parent_compaction,
             max_input_tokens,
             call_id,
             mcp_tool,

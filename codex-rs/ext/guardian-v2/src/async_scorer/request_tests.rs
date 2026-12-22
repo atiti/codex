@@ -361,17 +361,12 @@ fn elastic_fits_ids_without_resetting_committed_history() {
 
 #[test_case::test_case(ContextBudgeting::Fixed; "fixed")]
 #[test_case::test_case(ContextBudgeting::Elastic; "elastic")]
-fn complete_budget_counts_setup_checkpoint_images_and_trusted_evidence(mode: ContextBudgeting) {
+fn complete_budget_counts_setup_images_and_trusted_evidence(mode: ContextBudgeting) {
     let history = History {
         items: vec![responses::user_message_item("Inspect README.md.")],
         version: 1,
     };
-    let mut config = sample_request("parent");
-    config.parent_compaction = Some(ResponseItem::ContextCompaction {
-        id: Some(ResponseItemId::from_server("cmp_parent".to_owned())),
-        encrypted_content: Some("opaque checkpoint".repeat(/*n*/ 100)),
-        internal_chat_message_metadata_passthrough: None,
-    });
+    let config = sample_request("parent");
     let images = [ContentItem::InputImage {
         image: ImageReference::Inline {
             image_url: "data:image/png;base64,aGVsbG8=".to_owned(),
@@ -383,11 +378,6 @@ fn complete_budget_counts_setup_checkpoint_images_and_trusted_evidence(mode: Con
     let request = config
         .prepare_retained(&evidence, &mut state, INPUT_BUDGET)
         .unwrap();
-    assert_eq!(
-        Some(&request.input[2].item),
-        config.parent_compaction.as_ref()
-    );
-    assert!(request.input_tokens > 10_000);
     let maximum = request.input_tokens - 1;
     let smaller = config.prepare_retained(&evidence, &mut state, maximum + INPUT_TOKEN_MARGIN);
     match mode {
@@ -408,12 +398,6 @@ fn complete_budget_counts_setup_checkpoint_images_and_trusted_evidence(mode: Con
         ContextBudgeting::Elastic => {
             let smaller = smaller.expect("Elastic can shed optional evidence");
             assert!(smaller.input_tokens <= maximum);
-            assert!(
-                smaller
-                    .input
-                    .iter()
-                    .any(|item| Some(&item.item) == config.parent_compaction.as_ref())
-            );
         }
     }
 }

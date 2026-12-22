@@ -52,6 +52,7 @@ use super::LunaSampler;
 use super::LunaSamplerConfig;
 use super::LunaSamplerError;
 use super::LunaSamplingRequest;
+use super::MODEL;
 
 #[path = "request_tests.rs"]
 mod request;
@@ -243,6 +244,9 @@ pub(in crate::async_scorer) async fn proxy_websocket_servers_with_http(
 
 pub(in crate::async_scorer) fn sampler_config(base_url: String) -> LunaSamplerConfig {
     LunaSamplerConfig {
+        classifier_model: MODEL.to_owned(),
+        static_credential: None,
+        bridge: None,
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -264,7 +268,6 @@ pub(in crate::async_scorer) fn sampler_config(base_url: String) -> LunaSamplerCo
 
         service_tier: None,
         guardian_catalog: None,
-        luna_compaction_hash: None,
         max_input_tokens: codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS,
         metrics: None,
     }
@@ -318,7 +321,6 @@ pub(in crate::async_scorer) fn sample_request(parent_turn_id: &str) -> LunaSampl
         input: vec![responses::user_message_item(
             "The user requested a README summary.",
         )],
-        parent_compaction: None,
         reasoning_effort: ReasoningEffort::None,
         parent_turn_id: parent_turn_id.to_owned(),
         root_turn_id: None,
@@ -664,6 +666,9 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
     );
 
     let sampler = connect_sampler(LunaSamplerConfig {
+        classifier_model: MODEL.to_owned(),
+        static_credential: None,
+        bridge: None,
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -680,7 +685,6 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
 
         service_tier: None,
         guardian_catalog: None,
-        luna_compaction_hash: None,
         max_input_tokens: codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS,
         metrics: None,
     })
@@ -734,7 +738,6 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
             }],
-            parent_compaction: None,
             reasoning_effort: ReasoningEffort::None,
             parent_turn_id: "turn-1".to_owned(),
             root_turn_id: Some("turn-1".to_owned()),
@@ -770,7 +773,6 @@ async fn preconnected_sampler_reuses_authenticated_websocket_for_classifications
             input: vec![responses::user_message_item(
                 "The user requested a source review.",
             )],
-            parent_compaction: None,
             reasoning_effort: ReasoningEffort::Medium,
             parent_turn_id: "turn-2".to_owned(),
             root_turn_id: Some("root-2".to_owned()),
@@ -853,6 +855,9 @@ async fn sampler_returns_classification_token_before_terminal_response_events() 
         ))),
     );
     let sampler = connect_sampler(LunaSamplerConfig {
+        classifier_model: MODEL.to_owned(),
+        static_credential: None,
+        bridge: None,
         quote_guardian_replies: false,
         api_key_cyber_access_programs: ApiKeyCyberAccessPrograms::Disabled,
         inherit_parent_cyber_access_program: true,
@@ -869,7 +874,6 @@ async fn sampler_returns_classification_token_before_terminal_response_events() 
 
         service_tier: None,
         guardian_catalog: None,
-        luna_compaction_hash: None,
         max_input_tokens: codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS,
         metrics: None,
     })

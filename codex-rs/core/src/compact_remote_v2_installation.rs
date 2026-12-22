@@ -194,6 +194,7 @@ async fn build_and_install_compaction(
         (attempt, compaction_step_context, None)
     };
     let RemoteCompactV2Attempt {
+        checkpoint_account,
         rejected_audio_file_ids,
         input_goal_ids,
         trace_input_history,
@@ -255,6 +256,7 @@ async fn build_and_install_compaction(
                     .collect(),
                 model_info: &model_info,
                 compaction_response_id,
+                checkpoint_account,
                 reviewer_compaction_hash,
                 model_provider: Arc::clone(&compaction_step_context.model_provider),
                 model_provider_id: compaction_step_context.model_provider_id.clone(),
@@ -275,6 +277,7 @@ async fn build_and_install_compaction(
         crate::image_request_budget::validate_envelopes(&new_history, image_limit)?;
         let (window_number, window_ids) = sess.advance_auto_compact_window().await;
         let installation = CompactedHistoryMetadata {
+            checkpoint_account,
             input_goal_ids,
             message: String::new(),
             window_number,

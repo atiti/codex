@@ -66,6 +66,7 @@ pub(super) enum RequestMode {
 }
 
 pub(super) struct ConnectionPool {
+    expected_owner: Option<AuthOwner>,
     config: Arc<LunaSamplerConfig>,
     pub(super) idle_connections: Mutex<Vec<PooledConnection>>,
     classifications: Arc<Semaphore>,
@@ -113,6 +114,7 @@ struct ClientSetup {
 enum Connection {
     Websocket(PooledConnection),
     Http(ResponsesClient<ReqwestTransport>),
+    Bridge(ResponsesClient<ReqwestTransport>, HeaderMap),
 }
 
 pub(super) struct ConnectionLease {
@@ -125,8 +127,12 @@ pub(super) struct ConnectionLease {
 }
 
 impl ConnectionPool {
-    pub(super) fn new(config: Arc<LunaSamplerConfig>) -> Arc<Self> {
+    pub(super) fn new(
+        config: Arc<LunaSamplerConfig>,
+        expected_owner: Option<AuthOwner>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            expected_owner,
             config,
             idle_connections: Mutex::new(Vec::new()),
             classifications: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
@@ -161,7 +167,13 @@ impl ConnectionPool {
 
     fn start_refill(self: &Arc<Self>, guard: OwnedMutexGuard<()>) -> Option<JoinHandle<()>> {
         // Runtime sources must be reauthenticated when a classification is admitted.
-        if self.config.provider.runtime_auth().is_some() {
+        if self.config.provider.runtime_auth().is_some()
+            || self
+                .config
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.reviews_on_bridge())
+        {
             return None;
         }
         let mut retry_after = self
@@ -230,6 +242,27 @@ impl ConnectionPool {
             .acquire_owned()
             .await
             .map_err(|error| LunaSamplerError::Api(ApiError::Stream(error.to_string())))?;
+        if let Some(bridge) = self
+            .config
+            .bridge
+            .as_ref()
+            .filter(|bridge| bridge.reviews_on_bridge())
+        {
+            let Some((client, headers)) = bridge.classifier_client(
+                self.config.provider.as_ref(),
+                &self.config.http_client_factory,
+            ) else {
+                return Err(LunaSamplerError::Superseded);
+            };
+            return Ok(ConnectionLease {
+                thread_id: ThreadId::new().to_string(),
+                request_kind: RequestMode::Regular,
+                auth_owner: None,
+                connection: Connection::Bridge(client, headers),
+                pool: Arc::clone(self),
+                _permit: permit,
+            });
+        }
         let admitted = Instant::now();
         let setup = self.client_setup().await?;
         let fresh_connection = self.runtime_connection(&setup).await?;
@@ -293,7 +326,9 @@ impl ConnectionPool {
                 // Sampling owns the retry budget across both transports.
                 provider.retry.max_attempts = 0;
                 let url = provider.url_for_path("/responses");
-                let redirect_policy = if provider.headers.contains_key(ACCOUNT_ROUTING_HEADER) {
+                let redirect_policy = if self.config.bridge.is_some()
+                    || provider.headers.contains_key(ACCOUNT_ROUTING_HEADER)
+                {
                     ClientRedirectPolicy::Reject
                 } else {
                     redirect_policy
@@ -358,7 +393,7 @@ impl ConnectionPool {
         if let Some(metrics) = self.config.metrics.as_deref() {
             let transport = match &connection {
                 Connection::Websocket(_) => "websocket",
-                Connection::Http(_) => "http",
+                Connection::Http(_) | Connection::Bridge(..) => "http",
             };
             for (stage, duration) in [
                 ("admission", admitted.duration_since(started)),
@@ -383,7 +418,14 @@ impl ConnectionPool {
     }
 
     async fn client_setup(&self) -> Result<ClientSetup, LunaSamplerError> {
-        let setup = codex_model_provider::resolve_request(
+        if self
+            .expected_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_current())
+        {
+            return Err(LunaSamplerError::Superseded);
+        }
+        let mut setup = codex_model_provider::resolve_request(
             self.config.provider.as_ref(),
             Some(ProviderAuthScope {
                 agent_identity_policy: self.config.agent_identity_policy,
@@ -395,6 +437,18 @@ impl ConnectionPool {
         )
         .await
         .map_err(LunaSamplerError::Provider)?;
+        if self
+            .expected_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_current() || setup.auth_owner.as_ref() != Some(owner))
+        {
+            return Err(LunaSamplerError::Superseded);
+        }
+        if let Some(credential) = &self.config.static_credential {
+            setup
+                .require_static_guardian_credential(self.config.provider.as_ref(), credential)
+                .map_err(LunaSamplerError::Provider)?;
+        }
         let mut auth_changes = setup.auth_owner.as_ref().map(AuthOwner::changes);
         if auth_changes
             .as_mut()
@@ -639,7 +693,14 @@ impl ConnectionLease {
                     )
                     .await
             }
-            Connection::Http(client) => {
+            Connection::Http(client) | Connection::Bridge(client, _) => {
+                let mut headers = self
+                    .pool
+                    .headers(&self.thread_id, self.request_kind)
+                    .map_err(|error| ApiError::Stream(error.to_string()))?;
+                if let Connection::Bridge(_, receipt) = &self.connection {
+                    headers.extend(receipt.clone());
+                }
                 // The SSE idle timeout starts after headers arrive. Bound that wait too.
                 tokio::time::timeout(
                     self.pool.config.provider.info().stream_idle_timeout(),
@@ -648,10 +709,7 @@ impl ConnectionLease {
                         ResponsesOptions {
                             session_id: Some(self.pool.config.session_id.clone()),
                             thread_id: Some(self.thread_id.clone()),
-                            extra_headers: self
-                                .pool
-                                .headers(&self.thread_id, self.request_kind)
-                                .map_err(|error| ApiError::Stream(error.to_string()))?,
+                            extra_headers: headers,
                             ..Default::default()
                         },
                     ),

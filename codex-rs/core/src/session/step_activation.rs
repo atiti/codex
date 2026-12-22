@@ -669,6 +669,15 @@ impl Session {
         if let Some((provider_id, _, provider)) = requested_provider {
             task.turn_context.set_model_provider(provider_id, provider);
         }
+        let (provider_id, provider) = task.turn_context.model_provider_route();
+        let settings = task.turn_context.next_step_settings.load();
+        crate::GuardianAsyncRoute::reconcile(
+            &task.turn_context.config,
+            &provider_id,
+            &provider,
+            Some(&settings.model_info),
+            &self.services.thread_extension_data,
+        );
         TurnSettingsUpdateOutcome::Applied
     }
 

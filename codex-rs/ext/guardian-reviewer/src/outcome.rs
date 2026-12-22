@@ -17,6 +17,9 @@ pub enum GuardianReviewOutcome {
 #[derive(Debug)]
 pub enum GuardianReviewError {
     InputBudgetExceeded,
+    ReviewerUnavailable {
+        reason: &'static str,
+    },
     PromptBuild {
         message: String,
     },
@@ -73,7 +76,8 @@ impl GuardianReviewError {
             Self::PromptBuild { .. } => GuardianReviewFailureReason::PromptBuildError,
             Self::Session { .. }
             | Self::ReviewerFallbackReady { .. }
-            | Self::InputBudgetExceeded => GuardianReviewFailureReason::SessionError,
+            | Self::InputBudgetExceeded
+            | Self::ReviewerUnavailable { .. } => GuardianReviewFailureReason::SessionError,
             Self::Parse { .. } => GuardianReviewFailureReason::ParseError,
             Self::Timeout => GuardianReviewFailureReason::Timeout,
             Self::Cancelled => GuardianReviewFailureReason::Cancelled,
@@ -87,6 +91,9 @@ pub enum GuardianReviewSessionOutcome {
     Completed(anyhow::Result<Option<GuardianReviewResponse>>),
     PromptBuildFailed(anyhow::Error),
     InputBudgetExceeded,
+    ReviewerUnavailable {
+        reason: &'static str,
+    },
     SessionFailed {
         error: anyhow::Error,
         error_info: Option<CodexErrorInfo>,
@@ -162,6 +169,9 @@ impl GuardianReviewSessionOutcome {
             Self::Completed(Err(error)) => Err(GuardianReviewError::session(error)),
             Self::PromptBuildFailed(error) => Err(GuardianReviewError::prompt_build(error)),
             Self::InputBudgetExceeded => Err(GuardianReviewError::InputBudgetExceeded),
+            Self::ReviewerUnavailable { reason } => {
+                Err(GuardianReviewError::ReviewerUnavailable { reason })
+            }
             Self::SessionFailed {
                 error,
                 error_info,

@@ -93,3 +93,40 @@ async fn bridge_actors_cannot_inherit_the_managed_reviewers_async_binding() {
         );
     }
 }
+
+#[tokio::test]
+async fn only_a_local_provider_can_score_without_a_credential() {
+    let (session, turn, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("unrelated-login"),
+        Vec::new(),
+        |_| {},
+    )
+    .await;
+    let mut config = turn.config.as_ref().clone();
+    config.features.enable(Feature::GuardianV2).unwrap();
+    config.model_provider_id = "local".to_owned();
+    let store = &session.services.thread_extension_data;
+    let mut parent = turn.model_info().as_ref().clone();
+    parent.slug = "local-model".to_owned();
+
+    for (base_url, header, routed) in [
+        ("http://127.0.0.1:12345/v1", None, true),
+        ("https://models.example.invalid/v1", None, false),
+        // An unrecognized header could carry a key that nothing here can track.
+        ("http://127.0.0.1:12345/v1", Some("x-team-key"), false),
+    ] {
+        let info = ModelProviderInfo {
+            base_url: Some(base_url.to_owned()),
+            http_headers: header.map(|name| [(name.to_owned(), "secret".into())].into()),
+            ..Default::default()
+        };
+        let actor = create_model_provider(info, /*auth_manager*/ None);
+        GuardianAsyncRoute::reconcile(&config, "local", &actor, Some(&parent), store);
+        let route = store.get::<GuardianAsyncRoute>();
+        assert_eq!(route.is_some(), routed, "{base_url} {header:?}");
+        if let Some(route) = route {
+            assert_eq!(route.reviewer_model(), Some("local-model"));
+            assert!(route.reviewer_owner().is_none());
+        }
+    }
+}

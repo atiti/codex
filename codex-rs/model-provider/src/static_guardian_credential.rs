@@ -1,5 +1,6 @@
 //! Process-local proof for a configured, directly authenticated provider request.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -55,6 +56,11 @@ impl StaticGuardianCredential {
     }
 
     fn configured(info: &ModelProviderInfo) -> Option<Self> {
+        let (provider, headers) = Self::configured_headers(info)?;
+        Self::from_headers(info, &provider, &headers)
+    }
+
+    fn configured_headers(info: &ModelProviderInfo) -> Option<(Provider, HeaderMap)> {
         let provider = info.to_api_provider(/*auth_mode*/ None).ok()?;
         let mut headers = provider.headers.clone();
         if let Some(bearer) = bearer_auth_for_provider(info).ok()? {
@@ -64,7 +70,7 @@ impl StaticGuardianCredential {
             }
             bearer.add_auth_headers(&mut headers).ok()?;
         }
-        Self::from_headers(info, &provider, &headers)
+        Some((provider, headers))
     }
 
     pub(crate) fn from_resolved(
@@ -82,6 +88,29 @@ impl StaticGuardianCredential {
         provider: &Provider,
         headers: &HeaderMap,
     ) -> Option<Self> {
+        static PROCESS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        let key = PROCESS_KEY.get_or_init(rand::random);
+        let material = Self::material(info, provider, headers)?;
+        Some(Self(blake3::keyed_hash(key, &material)))
+    }
+
+    /// The raw credential and destination this proof covers, for a keyed digest that outlives
+    /// the process. It contains the configured keys, so never store or log it.
+    pub(crate) fn durable_material(&self, provider: &dyn ModelProvider) -> Option<Vec<u8>> {
+        if !provider.supports_static_guardian_credentials() {
+            return None;
+        }
+        let info = provider.info();
+        let (api_provider, headers) = Self::configured_headers(info)?;
+        (Self::from_headers(info, &api_provider, &headers).as_ref() == Some(self))
+            .then(|| Self::material(info, &api_provider, &headers))?
+    }
+
+    fn material(
+        info: &ModelProviderInfo,
+        provider: &Provider,
+        headers: &HeaderMap,
+    ) -> Option<Vec<u8>> {
         if info.requires_openai_auth
             || info.auth.is_some()
             || info.gateway_oauth.is_some()
@@ -98,12 +127,8 @@ impl StaticGuardianCredential {
             return None;
         }
         let base_url = Url::parse(info.base_url.as_deref()?).ok()?;
-        let loopback = match base_url.host()? {
-            Host::Ipv4(address) => address.is_loopback(),
-            Host::Ipv6(address) => address.is_loopback(),
-            Host::Domain(_) => false,
-        };
-        if (base_url.scheme() != "https" && !(base_url.scheme() == "http" && loopback))
+        if (base_url.scheme() != "https"
+            && !(base_url.scheme() == "http" && is_loopback(&base_url)))
             || !base_url.username().is_empty()
             || base_url.password().is_some()
             || base_url.query().is_some()
@@ -113,26 +138,60 @@ impl StaticGuardianCredential {
             return None;
         }
 
-        static PROCESS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-        let mut hash = blake3::Hasher::new_keyed(PROCESS_KEY.get_or_init(rand::random));
-        hash_field(&mut hash, base_url.as_str().as_bytes());
+        let mut material = Vec::new();
+        push_field(&mut material, base_url.as_str().as_bytes());
         let mut query = provider.query_params.iter().flatten().collect::<Vec<_>>();
         query.sort_unstable();
-        hash.update(&(query.len() as u64).to_le_bytes());
+        material.extend_from_slice(&(query.len() as u64).to_le_bytes());
         for (name, value) in query {
-            hash_field(&mut hash, name.as_bytes());
-            hash_field(&mut hash, value.as_bytes());
+            push_field(&mut material, name.as_bytes());
+            push_field(&mut material, value.as_bytes());
         }
         let tracked_headers = credential_header_names(info)?;
         for name in tracked_headers {
-            hash_field(&mut hash, name.as_str().as_bytes());
+            push_field(&mut material, name.as_str().as_bytes());
             let values = headers.get_all(name);
-            hash.update(&(values.iter().count() as u64).to_le_bytes());
+            material.extend_from_slice(&(values.iter().count() as u64).to_le_bytes());
             for value in values.iter() {
-                hash_field(&mut hash, value.as_bytes());
+                push_field(&mut material, value.as_bytes());
             }
         }
-        Some(Self(hash.finalize()))
+        Some(material)
+    }
+}
+
+/// Whether this is a local destination with nothing configured that could identify an account.
+///
+/// Such a route has no credential that could rotate. Anything that might carry one, including
+/// custom headers, query parameters or a remote destination, does not qualify.
+pub fn is_credential_free_loopback_route(provider: &dyn ModelProvider) -> bool {
+    let info = provider.info();
+    provider.supports_static_guardian_credentials()
+        && !info.requires_openai_auth
+        && info.env_key.is_none()
+        && info.experimental_bearer_token.is_none()
+        && info.auth.is_none()
+        && info.gateway_oauth.is_none()
+        && info.aws.is_none()
+        && !info.is_amazon_bedrock()
+        && !info.is_gcp()
+        && info.query_params.as_ref().is_none_or(HashMap::is_empty)
+        && info.http_headers.as_ref().is_none_or(HashMap::is_empty)
+        && info.env_http_headers.as_ref().is_none_or(HashMap::is_empty)
+        && info
+            .base_url
+            .as_deref()
+            .and_then(|url| Url::parse(url).ok())
+            .is_some_and(|url| {
+                is_loopback(&url) && url.username().is_empty() && url.password().is_none()
+            })
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(_)) | None => false,
     }
 }
 
@@ -158,9 +217,10 @@ fn credential_header_names(info: &ModelProviderInfo) -> Option<Vec<HeaderName>> 
     Some(names)
 }
 
-fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
-    hash.update(&(bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
+/// Length prefixes keep adjacent fields from being read as one another.
+pub(crate) fn push_field(material: &mut Vec<u8>, bytes: &[u8]) {
+    material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    material.extend_from_slice(bytes);
 }
 
 /// Validate actual merged headers at auth application, including retries and handshakes.

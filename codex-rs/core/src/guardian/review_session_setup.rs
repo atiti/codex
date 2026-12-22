@@ -225,7 +225,14 @@ impl PreparedGuardianContext {
             !requires_account_bound_evidence || key.shares_parent_provider_owner(&context),
             "Guardian review needs portable parent evidence after a provider or account change"
         );
-        if key.reviewer_owner.is_none() && key.reviewer_static_credential.is_none() {
+        let reviewer_provider = inference
+            .as_ref()
+            .map_or_else(|| context.model_provider(), |selected| &selected.provider);
+        // A local route with no credential has no account that could change between reviews.
+        if key.reviewer_owner.is_none()
+            && key.reviewer_static_credential.is_none()
+            && !codex_model_provider::is_credential_free_loopback_route(reviewer_provider.as_ref())
+        {
             static NEXT_UNVERIFIED_REVIEW: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
             key.unverified_owner_nonce =
@@ -878,7 +885,13 @@ pub(super) fn prepare_prewarm(
     retrieval: ReviewRetrieval,
 ) -> BoxFuture<'static, anyhow::Result<PreparedGuardianContext>> {
     Box::pin(async move {
-        let context = GuardianReviewContext::from(turn);
+        let mut context = GuardianReviewContext::from(turn);
+        // Prewarm has no issuing response. Pin the key configured now, as a managed login pins its
+        // current owner; a later review with another key gets a different reuse key.
+        context.static_guardian_credential =
+            codex_model_provider::StaticGuardianCredential::capture(
+                context.model_provider().as_ref(),
+            );
         let uses_root_evidence = matches!(retrieval, ReviewRetrieval::ConversationHistory);
         let config =
             guardian_review_session_config(&parent, &context, retrieval, /*reviewer*/ None).await?;

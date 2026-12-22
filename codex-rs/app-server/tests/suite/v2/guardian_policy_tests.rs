@@ -58,6 +58,8 @@ async fn model_guardian_policy_controls_cua(
     .await?;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_provider_name("OpenAI")
+        .disable_feature(Feature::EnableRequestCompression)
         .with_model(MODEL)
         .with_provider_config("supports_websockets = false")
         .with_approval_policy("on-request")

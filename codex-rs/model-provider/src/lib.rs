@@ -78,3 +78,4 @@ pub use runtime_auth::validate_runtime_destination;
 pub use runtime_auth::validate_runtime_environment;
 pub use runtime_auth::validate_runtime_selectors;
 pub use static_guardian_credential::StaticGuardianCredential;
+pub use static_guardian_credential::is_credential_free_loopback_route;

@@ -130,3 +130,50 @@ fn static_guardian_credential_fails_closed_for_anonymous_or_unresolved_env_auth(
     );
     assert!(StaticGuardianCredential::capture(missing_key.as_ref()).is_none());
 }
+
+#[test]
+fn only_a_bare_loopback_route_is_credential_free() {
+    let bare = ModelProviderInfo {
+        name: "local".into(),
+        base_url: Some("http://127.0.0.1:8080/v1".into()),
+        ..Default::default()
+    };
+    let is_free = |info: ModelProviderInfo| {
+        is_credential_free_loopback_route(
+            create_model_provider(info, /*auth_manager*/ None).as_ref(),
+        )
+    };
+    assert!(is_free(bare.clone()));
+    for info in [
+        ModelProviderInfo {
+            base_url: Some("https://models.example.invalid/v1".into()),
+            ..bare.clone()
+        },
+        ModelProviderInfo {
+            base_url: Some("http://user:secret@127.0.0.1:8080/v1".into()),
+            ..bare.clone()
+        },
+        ModelProviderInfo {
+            env_key: Some("CODEX_TEST_MISSING_STATIC_GUARDIAN_CREDENTIAL".into()),
+            ..bare.clone()
+        },
+        ModelProviderInfo {
+            experimental_bearer_token: Some("token".into()),
+            ..bare.clone()
+        },
+        ModelProviderInfo {
+            http_headers: Some([("x-team-key".into(), "secret".into())].into()),
+            ..bare.clone()
+        },
+        ModelProviderInfo {
+            query_params: Some([("key".into(), "secret".into())].into()),
+            ..bare.clone()
+        },
+        ModelProviderInfo {
+            requires_openai_auth: true,
+            ..bare.clone()
+        },
+    ] {
+        assert!(!is_free(info.clone()), "{info:?}");
+    }
+}

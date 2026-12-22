@@ -9,6 +9,7 @@ use codex_features::Feature;
 use codex_login::AuthOwner;
 use codex_model_provider::SharedModelProvider;
 use codex_model_provider::StaticGuardianCredential;
+use codex_model_provider::is_credential_free_loopback_route;
 use codex_model_provider::provider_uses_first_party_auth_path;
 use codex_model_provider::request_auth_owner;
 use codex_protocol::openai_models::ModelInfo;
@@ -219,7 +220,11 @@ impl GuardianAsyncRoute {
             actor_factory: config.http_client_factory_for_provider(actor.info()),
             reviews_on_bridge,
         });
-        if (!reviews_on_bridge && reviewer_owner.is_none() && reviewer_static.is_none())
+        // A local route with no credential has no account to prove, as in synchronous review.
+        if (!reviews_on_bridge
+            && reviewer_owner.is_none()
+            && reviewer_static.is_none()
+            && !is_credential_free_loopback_route(reviewer_provider.as_ref()))
             || reviewer_model.as_ref().is_some_and(String::is_empty)
         {
             return None;

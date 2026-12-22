@@ -187,6 +187,9 @@ impl PreparedGuardianContext {
         key.root_evidence = context.root_evidence.clone();
         key.root_review_version = root_review_version;
         key.parent_reset_version = history.reset_version;
+        key.issuer_provider_id = Some(context.model_provider_id().to_owned());
+        key.issuer_owner = context.model_provider_owner.clone();
+        key.issuer_static_credential = context.static_guardian_credential().cloned();
         key.reviewer_owner = reviewer_owner;
         key.reviewer_static_credential = reviewer_static_credential;
         key.bridge_binding = bridge_binding;
@@ -229,10 +232,15 @@ impl PreparedGuardianContext {
             .as_ref()
             .map_or_else(|| context.model_provider(), |selected| &selected.provider);
         // A local route with no credential has no account that could change between reviews.
-        if key.reviewer_owner.is_none()
+        let unverified_reviewer = key.reviewer_owner.is_none()
             && key.reviewer_static_credential.is_none()
-            && !codex_model_provider::is_credential_free_loopback_route(reviewer_provider.as_ref())
-        {
+            && !codex_model_provider::is_credential_free_loopback_route(reviewer_provider.as_ref());
+        let unverified_issuer = key.issuer_owner.is_none()
+            && key.issuer_static_credential.is_none()
+            && !codex_model_provider::is_credential_free_loopback_route(
+                context.model_provider().as_ref(),
+            );
+        if unverified_issuer || unverified_reviewer {
             static NEXT_UNVERIFIED_REVIEW: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
             key.unverified_owner_nonce =

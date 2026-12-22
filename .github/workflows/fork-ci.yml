@@ -138,6 +138,9 @@ jobs:
             test(managed_checkpoint_transport_rejects_an_account_scope_added_after_capture) |
             test(committed_guardian_snapshot_keeps_its_checkpoint_account_in_forks_and_rollback) |
             test(managed_checkpoint_transport_rejects_scoped_replay) |
+            test(guardian_checkpoint_replay_rechecks_the_resolved_workspace_backend) |
+            test(unnamed_js_preflight_uses_the_running_calls_reviewer) |
+            test(fixed_guardian_reviewer_does_not_reuse_history_across_issuing_accounts) |
             test(ordinary_static_responses_can_follow_same_origin_redirect_without_proof) |
             test(parent_manager_account_change_invalidates_cached_reviewer_owner) |
             test(parent_routing_affinity_requires_the_same_current_account) |

@@ -494,6 +494,9 @@ async fn committed_guardian_snapshot_keeps_its_checkpoint_account_in_forks_and_r
         provider_id: turn.model_provider_id().to_owned(),
         provider: turn.model_provider(),
         credential: crate::context_manager::CompactionCredential::Managed(owner.clone()),
+        destination: codex_model_provider::CheckpointDestination::from_resolved(
+            &turn.model_provider().api_provider().await?,
+        ),
     };
     saved_items.push(saved_item);
 
@@ -1962,4 +1965,43 @@ async fn guardian_review_reuse_key_tracks_reviewer_and_provider() {
     let mut changed_provider_config = reviewer_config;
     changed_provider_config.model_provider.approval_review_model = Some("reviewer-b".to_string());
     assert_ne!(baseline, key(changed_provider_config));
+}
+
+#[tokio::test]
+async fn fixed_guardian_reviewer_does_not_reuse_history_across_issuing_accounts() {
+    let reviewer = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("fixed-reviewer"),
+    ));
+    let issuer_a = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("issuer-a"),
+    ));
+    let issuer_b = codex_login::test_support::auth_manager_from_optional_auth(Some(
+        codex_login::CodexAuth::from_api_key("issuer-b"),
+    ));
+    let params = test_review_params().await;
+    let mut keys = Vec::new();
+    for issuer in [&issuer_a, &issuer_a, &issuer_b] {
+        let mut context = params.parent_context.clone();
+        let info = context.model_provider().info().clone();
+        context.model_provider =
+            codex_model_provider::create_model_provider(info, Some(Arc::clone(issuer)));
+        context.model_provider_owner = Some(issuer.auth_owner());
+        let prepared = setup::PreparedGuardianContext::prepare(
+            Arc::clone(&params.parent_session),
+            context,
+            params.spawn_config.clone(),
+            &params.parent_history,
+            &params.node_repl_policy,
+            /*uses_root_evidence*/ false,
+            /*reviewer*/ None,
+            /*routed_auth_manager*/ None,
+            Some(reviewer.auth_owner()),
+            /*reviewer_static_credential*/ None,
+        )
+        .await
+        .expect("prepare review");
+        keys.push(prepared.reuse_key(/*previous*/ None));
+    }
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
 }

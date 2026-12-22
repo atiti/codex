@@ -5421,13 +5421,6 @@ impl Session {
         // Wait for accepted updates to finish persisting, then keep later updates from
         // overtaking the current settings snapshot while its checkpoint is written.
         let _settings_guard = thread_settings::acquire_persistence_lock(self).await;
-        let publication = match self.reserve_guardian_checkpoint_publication().await {
-            Ok(publication) => publication,
-            Err(error) => {
-                tracing::warn!(%error, "could not retire the previous Guardian checkpoint generation");
-                return false;
-            }
-        };
         let observation_clock_floor_ms = match &self.realtime_history {
             Some(history) => history.lock().await.observation_clock.floor_ms(),
             None => None,
@@ -5616,25 +5609,26 @@ impl Session {
             // The prefix is now known to be valid; announce the install before checkpoint I/O.
             self.emit_turn_item_started(turn_context, item).await;
         }
-        let world_state_item = WorldStateItem::full(world_state_baseline.into_object());
-        let pending_checkpoint = match publication.as_ref() {
-            Some(publication) => {
-                self.announce_guardian_checkpoint(&compacted_item, checkpoint_account, publication)
-                    .await
+        let publication = self.guardian_checkpoint_publication().await;
+        if !matches!(
+            publication,
+            guardian_checkpoint_provenance::CheckpointPublication::LiveOnly
+        ) {
+            let pending_checkpoint = self
+                .announce_guardian_checkpoint(&compacted_item, checkpoint_account, &publication)
+                .await;
+            let rollout_items = [
+                RolloutItem::Compacted(Box::new(compacted_item)),
+                RolloutItem::WorldState(WorldStateItem::full(world_state_baseline.into_object())),
+                RolloutItem::TurnContext(reference_context_item),
+                // The frozen turn context must not override current settings in persisted metadata.
+                RolloutItem::EventMsg(thread_settings::applied_event(self).await),
+            ];
+            if self.persist_rollout_items(&rollout_items).await
+                && let Some(pending) = pending_checkpoint
+            {
+                self.confirm_guardian_checkpoint(pending, publication).await;
             }
-            None => None,
-        };
-        let rollout_items = [
-            RolloutItem::Compacted(Box::new(compacted_item)),
-            RolloutItem::WorldState(world_state_item),
-            RolloutItem::TurnContext(reference_context_item),
-            // The frozen turn context must not override current settings in persisted metadata.
-            RolloutItem::EventMsg(thread_settings::applied_event(self).await),
-        ];
-        if self.persist_rollout_items(&rollout_items).await
-            && let (Some(pending), Some(publication)) = (pending_checkpoint, publication)
-        {
-            self.confirm_guardian_checkpoint(pending, publication).await;
         }
         {
             let mut state = self.state.lock().await;

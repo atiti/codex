@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use codex_history::CompactionCheckpoint;
 use codex_keyring_store::CredentialStoreError;
 use codex_keyring_store::KeyringStore;
 use codex_login::CodexAuth;
@@ -25,6 +26,7 @@ struct SavedKeyring {
     /// Stops a commit the way a process exit does, after its checkpoint was published.
     interrupts_commits: Arc<AtomicBool>,
     rejects_anchor_writes: Arc<AtomicBool>,
+    rejects_anchor_deletes: Arc<AtomicBool>,
 }
 
 impl SavedKeyring {
@@ -56,6 +58,12 @@ impl KeyringStore for SavedKeyring {
     }
 
     fn delete(&self, _: &str, account: &str) -> Result<bool, CredentialStoreError> {
+        if self.rejects_anchor_deletes.load(Ordering::SeqCst) {
+            return Err(CredentialStoreError::new(keyring::Error::Invalid(
+                "store".into(),
+                "unavailable".into(),
+            )));
+        }
         Ok(self.entries.lock().unwrap().remove(account).is_some())
     }
 }
@@ -267,6 +275,9 @@ enum Restart {
     ReformattedCheckpoint,
     RolledBack,
     RolledBackAfterFailedAnchor,
+    RejectedPrefix,
+    MarkerIoFailed,
+    MarkerAndSecureStoreFailed,
     LostSecureStore,
 }
 
@@ -282,6 +293,9 @@ enum Restart {
 #[test_case(Restart::ReformattedCheckpoint, false; "equal parsed checkpoint with different saved bytes")]
 #[test_case(Restart::RolledBack, false; "rolled back to an earlier checkpoint")]
 #[test_case(Restart::RolledBackAfterFailedAnchor, false; "rollback after failed anchor write")]
+#[test_case(Restart::RejectedPrefix, false; "rejected prefix preserves the saved receipt")]
+#[test_case(Restart::MarkerIoFailed, false; "marker io failure retires the anchor and saves compaction")]
+#[test_case(Restart::MarkerAndSecureStoreFailed, false; "dual storage failure keeps the accepted compaction live")]
 #[test_case(Restart::LostSecureStore, false; "lost secure store")]
 #[tokio::test]
 async fn restarted_session_reviews_only_its_own_verified_checkpoint(
@@ -300,6 +314,7 @@ async fn restarted_session_reviews_only_its_own_verified_checkpoint(
         keyring: Some(keyring.clone()),
     };
     let running = host.open(InitialHistory::New).await;
+    let before_first = running.session().clone_history().await;
     running.compact(&server, "first").await;
     running.session().flush_rollout().await.unwrap();
     let rollout = running.thread.rollout_path().unwrap();
@@ -321,14 +336,86 @@ async fn restarted_session_reviews_only_its_own_verified_checkpoint(
         }
     };
     let first_anchor = wait_for_new_anchor(Vec::new()).await;
-    if restart == Restart::RolledBackAfterFailedAnchor {
-        keyring.rejects_anchor_writes.store(true, Ordering::SeqCst);
-    }
-    running.compact(&server, "second").await;
-    if restart == Restart::RolledBackAfterFailedAnchor {
-        assert_eq!(keyring.anchors(), first_anchor);
-    } else {
-        wait_for_new_anchor(first_anchor).await;
+    let marker = GuardianCheckpointStore::with_keyring(home.path(), Arc::new(keyring.clone()))
+        .generation_path(running.session().thread_id);
+    let first_generation = std::fs::read(&marker).unwrap();
+    match restart {
+        Restart::RejectedPrefix => {
+            let session = running.session();
+            let turn = session.new_default_turn().await;
+            let provider = turn.model_provider();
+            let installed = session
+                .replace_compacted_history(
+                    Vec::new(),
+                    turn.to_turn_context_item(),
+                    Default::default(),
+                    /*rejected_audio_file_ids*/ Default::default(),
+                    crate::session::CompactedHistoryInstallation::Prefix(
+                        crate::session::PrefixCompactionInstallation {
+                            prefix: crate::session::CompactionPrefix {
+                                generation: before_first.history_version(),
+                                len: before_first.annotated_items().len(),
+                                auth_owner: codex_model_provider::request_auth_owner(
+                                    provider.as_ref(),
+                                ),
+                            },
+                            prefix_context: Vec::new(),
+                            initial_context: Vec::new(),
+                            reset_world_state_sections: Vec::new(),
+                            model_info: turn.model_info(),
+                            compaction_response_id: "stale-prefix".to_owned(),
+                            checkpoint_account: None,
+                            reviewer_compaction_hash: None,
+                            turn_context: &turn,
+                            model_provider: provider,
+                            model_provider_id: turn.model_provider_id(),
+                            started_item: None,
+                            image_limit: None,
+                        },
+                    ),
+                )
+                .await;
+            assert!(!installed);
+            assert_eq!(std::fs::read(&marker).unwrap(), first_generation);
+            assert_eq!(keyring.anchors(), first_anchor);
+        }
+        Restart::MarkerIoFailed | Restart::MarkerAndSecureStoreFailed => {
+            let saved_marker = marker.with_extension("old");
+            std::fs::rename(&marker, &saved_marker).unwrap();
+            // A directory in the target position lets the temporary write succeed and
+            // makes the atomic replacement fail on both Unix and Windows.
+            std::fs::create_dir(&marker).unwrap();
+            keyring.rejects_anchor_deletes.store(
+                restart == Restart::MarkerAndSecureStoreFailed,
+                Ordering::SeqCst,
+            );
+            running.compact(&server, "second").await;
+            let live = running.session().clone_history().await;
+            assert!(
+                matches!(CompactionCheckpoint::latest(live.annotated_items()).unwrap().item,
+                ResponseItem::Compaction { encrypted_content, .. } if encrypted_content == "opaque second")
+            );
+            running.session().flush_rollout().await.unwrap();
+            let saved = std::fs::read_to_string(&rollout).unwrap();
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::rename(saved_marker, &marker).unwrap();
+            if restart == Restart::MarkerIoFailed {
+                assert!(saved.contains("opaque second"));
+                assert!(keyring.anchors().is_empty());
+            } else {
+                assert!(!saved.contains("opaque second"));
+                assert_eq!(keyring.anchors(), first_anchor);
+            }
+        }
+        Restart::RolledBackAfterFailedAnchor => {
+            keyring.rejects_anchor_writes.store(true, Ordering::SeqCst);
+            running.compact(&server, "second").await;
+            assert_eq!(keyring.anchors(), first_anchor);
+        }
+        _ => {
+            running.compact(&server, "second").await;
+            wait_for_new_anchor(first_anchor).await;
+        }
     }
     let rollout = running.close().await;
 
@@ -338,7 +425,10 @@ async fn restarted_session_reviews_only_its_own_verified_checkpoint(
         std::fs::write(&rollout, saved.replace(from, to)).unwrap();
     };
     match restart {
-        Restart::Unchanged => {}
+        Restart::Unchanged
+        | Restart::RejectedPrefix
+        | Restart::MarkerIoFailed
+        | Restart::MarkerAndSecureStoreFailed => {}
         Restart::CrashBeforeCommit => {
             let running = host.resume(&rollout).await;
             keyring.interrupts_commits.store(true, Ordering::SeqCst);
@@ -356,25 +446,38 @@ async fn restarted_session_reviews_only_its_own_verified_checkpoint(
             r#""type":"compacted","payload":{"message":"#,
             r#""type":"compacted","payload":{ "message":"#,
         ),
-        Restart::RolledBack => std::fs::write(&rollout, after_first).unwrap(),
+        Restart::RolledBack => std::fs::write(&rollout, &after_first).unwrap(),
         Restart::RolledBackAfterFailedAnchor => {
             assert!(
                 std::fs::read_to_string(&rollout)
                     .unwrap()
                     .contains("opaque second")
             );
-            std::fs::write(&rollout, after_first).unwrap();
+            std::fs::write(&rollout, &after_first).unwrap();
             keyring.rejects_anchor_writes.store(false, Ordering::SeqCst);
         }
         Restart::LostSecureStore => host.keyring = Some(SavedKeyring::default()),
     }
 
     let resumed = host.resume(&rollout).await;
-    let verified = matches!(restart, Restart::Unchanged | Restart::CrashBeforeCommit);
+    let verified = matches!(
+        restart,
+        Restart::Unchanged
+            | Restart::CrashBeforeCommit
+            | Restart::RejectedPrefix
+            | Restart::MarkerAndSecureStoreFailed
+    );
     assert_eq!(resumed.has_proof().await, verified);
     let expected = if verified { Ok(()) } else { UNVERIFIED };
     assert_eq!(resumed.prepare_review().await, expected);
     resumed.close().await;
+    if restart == Restart::MarkerIoFailed {
+        // Restoring both the old rollout and old marker still cannot restore the deleted anchor.
+        std::fs::write(&rollout, &after_first).unwrap();
+        let rolled_back = host.resume(&rollout).await;
+        assert_eq!(rolled_back.prepare_review().await, UNVERIFIED);
+        rolled_back.close().await;
+    }
 }
 
 #[tokio::test]

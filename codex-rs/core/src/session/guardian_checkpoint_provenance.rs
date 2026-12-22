@@ -52,9 +52,14 @@ impl CompactionCheckpointAccount {
 
 /// The generation is kept outside the rollout. A keyring failure can leave the old
 /// anchor intact, but publishing another checkpoint must first retire its generation.
-pub(super) struct CheckpointPublication {
-    path: PathBuf,
-    generation: [u8; 16],
+pub(super) enum CheckpointPublication {
+    Anchored {
+        path: PathBuf,
+        generation: [u8; 16],
+    },
+    Unanchored,
+    /// Both ways to retire the previous receipt failed. Keep the durable checkpoint intact.
+    LiveOnly,
 }
 
 fn write_generation(path: &Path, generation: &[u8; 16]) -> io::Result<()> {
@@ -114,13 +119,11 @@ impl Session {
             .get_or_init(|| GuardianCheckpointStore::platform(&codex_home))
     }
 
-    /// Advance the generation before installing or publishing any local checkpoint, including
-    /// ones with no producer proof. The thread writer serializes publication across processes.
-    pub(super) async fn reserve_guardian_checkpoint_publication(
-        &self,
-    ) -> io::Result<Option<CheckpointPublication>> {
+    /// Only accepted installations retire the prior receipt. The settings persistence lock
+    /// serializes this with the append of the replacement checkpoint.
+    pub(super) async fn guardian_checkpoint_publication(&self) -> CheckpointPublication {
         let Some(live) = self.live_thread() else {
-            return Ok(None);
+            return CheckpointPublication::Unanchored;
         };
         if self
             .state
@@ -129,21 +132,37 @@ impl Session {
             .session_configuration
             .trusted_guardian_reviewer
         {
-            return Ok(None);
+            return CheckpointPublication::Unanchored;
         }
         let store = self.guardian_checkpoint_store().await;
-        let marker = store.generation_path(self.thread_id);
-        if !(self.enabled(Feature::GuardianApproval) && store.has_backend())
-            && !tokio::fs::try_exists(&marker).await?
-        {
-            return Ok(None);
-        }
-        let Some(path) = live.local_rollout_path().await.map_err(io::Error::other)? else {
-            return Ok(None);
+        let reserve = async {
+            let marker = store.generation_path(self.thread_id);
+            if !(self.enabled(Feature::GuardianApproval) && store.has_backend())
+                && !tokio::fs::try_exists(&marker).await?
+            {
+                return Ok(CheckpointPublication::Unanchored);
+            }
+            let Some(path) = live.local_rollout_path().await.map_err(io::Error::other)? else {
+                return Ok(CheckpointPublication::Unanchored);
+            };
+            let generation = *Uuid::new_v4().as_bytes();
+            tokio::task::spawn_blocking(move || write_generation(&marker, &generation)).await??;
+            Ok::<_, io::Error>(CheckpointPublication::Anchored { path, generation })
         };
-        let generation = *Uuid::new_v4().as_bytes();
-        tokio::task::spawn_blocking(move || write_generation(&marker, &generation)).await??;
-        Ok(Some(CheckpointPublication { path, generation }))
+        match reserve.await {
+            Ok(publication) => publication,
+            Err(error) => {
+                tracing::warn!(%error, "could not retire the previous Guardian checkpoint generation");
+                if store.invalidate_anchor(self.thread_id).await {
+                    CheckpointPublication::Unanchored
+                } else {
+                    tracing::warn!(
+                        "keeping compaction in memory because the previous Guardian checkpoint receipt could not be retired"
+                    );
+                    CheckpointPublication::LiveOnly
+                }
+            }
+        }
     }
 
     pub(super) async fn announce_guardian_checkpoint(
@@ -155,13 +174,12 @@ impl Session {
         if !self.enabled(Feature::GuardianApproval) {
             return None;
         }
+        let CheckpointPublication::Anchored { generation, .. } = publication else {
+            return None;
+        };
         let producer = proof?.durable_producer()?;
         let payload = serde_json::to_vec(record).ok()?;
-        let claim = CheckpointClaim::new(
-            self.thread_id.to_string(),
-            &publication.generation,
-            &payload,
-        );
+        let claim = CheckpointClaim::new(self.thread_id.to_string(), generation, &payload);
         self.guardian_checkpoint_store()
             .await
             .begin(&claim, producer)
@@ -174,20 +192,22 @@ impl Session {
         pending: PendingCheckpoint,
         publication: CheckpointPublication,
     ) {
+        let CheckpointPublication::Anchored { path, generation } = publication else {
+            return;
+        };
         let store = self.guardian_checkpoint_store().await;
         let thread_store = Arc::clone(&self.services.thread_store);
         let thread_id = self.thread_id;
         self.services.runtime_handle.spawn(async move {
             let saved = async {
                 thread_store.flush_thread(thread_id).await.ok()?;
-                let payload =
-                    tokio::task::spawn_blocking(move || read_checkpoint_payload(&publication.path))
-                        .await
-                        .ok()?
-                        .ok()??;
+                let payload = tokio::task::spawn_blocking(move || read_checkpoint_payload(&path))
+                    .await
+                    .ok()?
+                    .ok()??;
                 Some(CheckpointClaim::new(
                     thread_id.to_string(),
-                    &publication.generation,
+                    &generation,
                     payload.get().as_bytes(),
                 ))
             }

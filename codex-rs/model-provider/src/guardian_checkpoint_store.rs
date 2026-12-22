@@ -314,6 +314,22 @@ impl GuardianCheckpointStore {
         .unwrap_or(false)
     }
 
+    /// Retire the secure anchor if the rollout writer could not advance its generation.
+    /// An unavailable store or uncertain deletion must not authorize publication.
+    pub async fn invalidate_anchor(&self, thread_id: ThreadId) -> bool {
+        let _access = self.access.lock().await;
+        self.run(move |store| {
+            let account = store.anchor_account(&thread_id.to_string());
+            store
+                .keyring
+                .delete(SERVICE, &account)
+                .map_err(|_| StoreUnavailable)?;
+            Ok(store.load(&account)?.is_none())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Drop the generations and anchors of deleted threads.
     pub async fn forget(&self, thread_ids: Vec<String>) {
         let _access = self.access.lock().await;

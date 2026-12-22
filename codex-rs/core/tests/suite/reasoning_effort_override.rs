@@ -708,7 +708,19 @@ async fn reasoning_effort_override_persistent_transitions(
         } else {
             (ReasoningEffort::Persistent, high, disabled)
         };
-    let test = override_builder().build_with_auto_env(&server).await?;
+    let test = override_builder()
+        .with_model_info_override("gpt-5.4", |model| {
+            model.use_responses_lite = true;
+            model.supports_reasoning_effort_updates = true;
+            model
+                .supported_reasoning_levels
+                .push(ReasoningEffortPreset {
+                    effort: ReasoningEffort::Persistent,
+                    description: String::new(),
+                });
+        })
+        .build_with_auto_env(&server)
+        .await?;
     for effort in [
         initial_effort.clone(),
         changed_effort.clone(),
@@ -1782,6 +1794,92 @@ async fn reasoning_effort_override_compaction_fallback_uses_each_models_effort()
             ],
             vec![],
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_history_is_filtered_for_terra_and_restored_for_astra() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let test = override_builder()
+        .with_model_info_override("gpt-6.3-astra", |model| {
+            model.comp_hash = None;
+            model.use_responses_lite = true;
+            model.supports_reasoning_effort_updates = true;
+            model.supported_reasoning_levels = vec![
+                ReasoningEffortPreset {
+                    effort: ReasoningEffort::Persistent,
+                    description: String::new(),
+                },
+                ReasoningEffortPreset {
+                    effort: ReasoningEffort::High,
+                    description: String::new(),
+                },
+            ];
+        })
+        .with_model_info_override("gpt-6.1-terra", |model| {
+            model.comp_hash = None;
+            model.use_responses_lite = true;
+            model.supports_reasoning_effort_updates = true;
+            model.supported_reasoning_levels = vec![ReasoningEffortPreset {
+                effort: ReasoningEffort::High,
+                description: String::new(),
+            }];
+        })
+        .with_model("gpt-6.3-astra")
+        .build_with_auto_env(&server)
+        .await?;
+    let turns = [
+        (
+            "gpt-6.3-astra",
+            ReasoningEffort::Persistent,
+            "Persistent work.",
+        ),
+        (
+            "gpt-6.1-terra",
+            ReasoningEffort::Persistent,
+            "Continue on Terra.",
+        ),
+        ("gpt-6.3-astra", ReasoningEffort::High, "Return to Astra."),
+    ];
+    let mut requests = Vec::new();
+    for (index, (model, effort, prompt)) in turns.iter().enumerate() {
+        let mock = responses::mount_sse_once(
+            &server,
+            responses::sse(vec![
+                responses::ev_assistant_message(&format!("answer-{index}"), "Ready."),
+                responses::ev_completed(&format!("response-{index}")),
+            ]),
+        )
+        .await;
+        submit_thread_settings(
+            &test.codex,
+            ThreadSettingsOverrides {
+                model: Some((*model).to_string()),
+                effort: Some(Some(effort.clone())),
+                ..Default::default()
+            },
+        )
+        .await?;
+        test.submit_text_turn(prompt).await?;
+        requests.push(mock.single_request());
+    }
+    let disabled = effort_update(ReasoningEffort::Custom("disabled".to_string()));
+    assert!(effort_updates(&requests[0]).contains(&disabled));
+    assert!(!effort_updates(&requests[1]).contains(&disabled));
+    assert_eq!(requests[1].body_json()["reasoning"]["effort"], "high");
+    assert!(effort_updates(&requests[2]).contains(&disabled));
+    assert_eq!(
+        requests[2]
+            .message_input_texts("user")
+            .into_iter()
+            .filter(|text| { turns.iter().any(|(_, _, prompt)| text.as_str() == *prompt) })
+            .collect::<Vec<_>>(),
+        turns
+            .iter()
+            .map(|(_, _, prompt)| prompt.to_string())
+            .collect::<Vec<_>>()
     );
     Ok(())
 }

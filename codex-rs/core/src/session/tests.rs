@@ -9879,6 +9879,125 @@ async fn refreshed_mcp_binding_captures_current_approval_authority() {
     );
 }
 
+#[tokio::test]
+async fn unnamed_js_preflight_uses_the_running_calls_reviewer() {
+    use crate::guardian::GuardianReviewContext;
+    use crate::mcp_tool_call::McpToolApprovalMetadata;
+    use codex_protocol::protocol::McpInvocation;
+
+    let guardian_server = start_mock_server().await;
+    let review = mount_sse_once(
+        &guardian_server,
+        sse(vec![
+            ev_response_created("guardian-review"),
+            ev_assistant_message("guardian-review", r#"{"outcome":"deny"}"#),
+            ev_completed("guardian-review"),
+        ]),
+    )
+    .await;
+    let (session, turn, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.model_provider.base_url = Some(format!("{}/v1", guardian_server.uri()));
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.permissions.approval_policy =
+                codex_config::Constrained::allow_any(AskForApproval::OnRequest);
+            config
+                .mcp_servers
+                .set(
+                    serde_json::from_value(json!({
+                        "cua_repl": { "command": "missing-test-mcp-server" }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        },
+    )
+    .await;
+    session
+        .spawn_task(
+            Arc::clone(&turn),
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
+    session.refresh_mcp_if_dirty().await;
+    let step = session
+        .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
+        .await
+        .expect("capture issuing step");
+    let owner = GuardianReviewContext::from(&step);
+    assert_eq!(owner.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    let server_key = McpServerKey::unscoped("cua_repl");
+    let register = |call_id| {
+        session.register_mcp_tool_approval_metadata(
+            call_id,
+            &server_key,
+            &McpInvocation {
+                server: "cua_repl".to_owned(),
+                environment_id: None,
+                tool: "js".to_owned(),
+                arguments: None,
+            },
+            McpToolApprovalMetadata::default(),
+            owner.clone(),
+            /*environment_permissions*/ None,
+            ApprovalsReviewer::AutoReview,
+        )
+    };
+    let issuing_call = register("issuing-call");
+    let other_call = register("other-call");
+    assert_eq!(
+        session
+            .apply_turn_settings(
+                &turn.sub_id,
+                codex_protocol::protocol::TurnSettingsUpdate {
+                    approvals_reviewer: Some(ApprovalsReviewer::User),
+                    ..Default::default()
+                },
+            )
+            .await,
+        codex_protocol::protocol::TurnSettingsUpdateOutcome::Applied
+    );
+    let request = codex_mcp::ElicitationReviewRequest {
+        server_name: "cua_repl".to_owned(),
+        server_key: server_key.clone(),
+        request_id: rmcp::model::NumberOrString::Number(7),
+        traceparent: None,
+        elicitation: codex_rmcp_client::Elicitation::Mcp(
+            rmcp::model::ElicitRequestParams::FormElicitationParams {
+                meta: Some(rmcp::model::RequestMetaObject::from(
+                    serde_json::Map::from_iter([
+                        ("codex_approval_kind".to_owned(), json!("mcp_tool_call")),
+                        ("codex_request_type".to_owned(), json!("approval_request")),
+                        ("connector_id".to_owned(), json!("node_repl")),
+                        ("tool_name".to_owned(), json!("js")),
+                    ]),
+                )),
+                message: "Allow computer-use execution?".to_owned(),
+                requested_schema: rmcp::model::ElicitationSchema::builder().build().unwrap(),
+            },
+        ),
+    };
+    let reviewer = session.mcp_elicitation_reviewer();
+    assert_eq!(reviewer.review(request.clone()).await.unwrap(), None);
+    drop(other_call);
+    let response = reviewer
+        .review(request)
+        .await
+        .unwrap()
+        .expect("owning call gets Guardian review");
+    assert_eq!(response.action, ElicitationAction::Decline);
+    review.single_request();
+    drop(issuing_call);
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
 #[test_case(false; "legacy thread reviewer")]
 #[test_case(true; "explicit live reviewer")]
 #[tokio::test]

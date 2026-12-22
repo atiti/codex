@@ -1028,8 +1028,10 @@ async fn review_guardian_mcp_elicitation(
             _ => meta.get("callId"),
         })
         .and_then(Value::as_str);
-    let approval_context = call_id
-        .and_then(|call_id| session.mcp_tool_approval_metadata(&request.server_key, call_id));
+    let approval_context = match call_id {
+        Some(call_id) => session.mcp_tool_approval_metadata(&request.server_key, call_id),
+        None => session.sole_mcp_tool_approval_metadata(&request.server_key),
+    };
     let step_settings = turn_context.next_step_settings.load_full();
     let reviewer = approval_context.as_ref().map_or_else(
         || step_settings.approvals_reviewer(),
@@ -1040,8 +1042,13 @@ async fn review_guardian_mcp_elicitation(
         metadata_str(meta, MCP_ELICITATION_TOOL_NAME_KEY) == Some("js")
             && metadata_str(meta, MCP_ELICITATION_CONNECTOR_ID_KEY) == Some("node_repl")
     });
+    if is_js_preflight && approval_context.is_none() {
+        // Let the elicitation router ask for approval when the preflight cannot be attributed.
+        return Ok(None);
+    }
     // User approval skips ordinary CUA checks, not separate sensitive requests.
-    let user_cua_execution = reviewer == ApprovalsReviewer::User
+    let user_cua_execution = approval_context.is_some()
+        && reviewer == ApprovalsReviewer::User
         && is_node_repl_backed_server(&request.server_name)
         && is_js_preflight
         && request.elicitation.meta().is_some_and(|meta| {
@@ -1124,7 +1131,8 @@ async fn review_guardian_mcp_elicitation(
         )
     };
 
-    let require_synchronous_review = approval_context.is_none()
+    let require_synchronous_review = call_id.is_none()
+        || approval_context.is_none()
         || matches!(
             request
                 .elicitation
@@ -1145,13 +1153,6 @@ async fn review_guardian_mcp_elicitation(
                 /*reviewed_action_root_turn_id*/ None,
             )
         });
-    // A request that names no call borrows the route and account of the one call
-    // running on its server. A named call that is no longer running borrows nothing.
-    if call_id.is_none()
-        && let Some(owner) = session.sole_mcp_tool_approval_metadata(&request.server_key)
-    {
-        review_context.adopt_issuer(owner.review_context.clone());
-    }
     // A live Browser invocation can review a nested action with its own identity.
     // Other hosted connectors must still review their registered outer invocation.
     let review_outer_invocation =

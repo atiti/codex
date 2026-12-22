@@ -283,8 +283,8 @@ impl AttachedApproval {
             GuardianReviewSessionOutcome::Completed(Ok(Some(response))) if response.assessment().is_ok()
         );
         let runtime = model.runtime();
-        let grants_approval = has_assessment && !self.comparison_only;
-        let fence = if grants_approval {
+        let requires_freshness = has_assessment && !self.comparison_only;
+        let fence = if requires_freshness {
             match super::ReviewEvidenceFence::capture(
                 parent,
                 authorization.needs_root() || approval.root_history.is_some(),
@@ -301,7 +301,7 @@ impl AttachedApproval {
         } else {
             None
         };
-        let invalidation = if grants_approval {
+        let invalidation = if requires_freshness {
             authorization
                 .invalidation(parent, &approval.context, Some(cancel))
                 .await
@@ -312,6 +312,10 @@ impl AttachedApproval {
             runtime
                 .verify_review_evidence(fence, deadline, Some(cancel))
                 .await
+        } else if has_assessment {
+            // Shadow comparisons can outlive the parent evidence they sampled, but the
+            // receipt still has to identify the account that produced the verdict.
+            runtime.verify_review_receipt(deadline, Some(cancel)).await
         } else {
             Ok(())
         };

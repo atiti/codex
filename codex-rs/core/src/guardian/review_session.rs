@@ -896,6 +896,18 @@ impl GuardianReviewSession {
             .await
     }
 
+    pub(super) async fn verify_review_receipt(
+        &self,
+        deadline: ReviewDeadline,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), GuardianReviewSessionOutcome> {
+        self.session
+            .services
+            .model_client
+            .verify_bridge_review_binding(deadline, cancellation)
+            .await
+    }
+
     pub(super) fn has_bridge_review_binding(&self) -> bool {
         self.session
             .services

@@ -26,6 +26,9 @@ use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
+#[path = "review_session_restart_tests.rs"]
+mod restart;
+
 #[tokio::test]
 async fn parent_routing_affinity_requires_the_same_current_account() {
     let mut params = test_review_params().await;

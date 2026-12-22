@@ -161,6 +161,8 @@ assert_matches = { workspace = true }
 codex-exec-server-test-support = { workspace = true }
 codex-image-generation-extension = { workspace = true }
 codex-home = { workspace = true }
+codex-keyring-store = { workspace = true }
+keyring = { workspace = true }
 codex-mcp-extension = { workspace = true }
 codex-message-board-mcp = { workspace = true }
 codex-otel = { workspace = true }

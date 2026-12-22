@@ -271,6 +271,7 @@ pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
 mod guardian_checkpoint;
+mod guardian_checkpoint_provenance;
 mod handlers;
 pub(crate) mod inject;
 mod reasoning_effort;
@@ -1750,7 +1751,6 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn codex_home(&self) -> AbsolutePathBuf {
         let state = self.state.lock().await;
         state.session_configuration.codex_home().clone()
@@ -1971,6 +1971,10 @@ impl Session {
                 let previous_turn_settings = self
                     .apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
+                if resumed_history.conversation_id == self.thread_id {
+                    self.restore_durable_guardian_checkpoint(&turn_context, &rollout_items)
+                        .await;
+                }
 
                 // If resuming, warn when the last recorded model differs from the current one.
                 let curr: &str = turn_context.model_info().slug.as_str();
@@ -5400,7 +5404,7 @@ impl Session {
             Some(history) => history.lock().await.observation_clock.floor_ms(),
             None => None,
         };
-        let (compacted_item, world_state_baseline, started_item) = {
+        let (compacted_item, world_state_baseline, started_item, checkpoint_account) = {
             let mut state = self.state.lock().await;
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
@@ -5555,7 +5559,18 @@ impl Session {
                 latest_token_usage_record: state.latest_token_usage_record.clone(),
                 resume_metadata: Some(resume_metadata),
             };
-            (compacted_item, world_state_baseline, started_item)
+            // Later replacements can keep a checkpoint, so read the proof that survived this one.
+            let checkpoint_account = state
+                .history
+                .compaction_checkpoint_account
+                .clone()
+                .filter(|_| !state.session_configuration.trusted_guardian_reviewer);
+            (
+                compacted_item,
+                world_state_baseline,
+                started_item,
+                checkpoint_account,
+            )
         };
 
         // Use the replacement captured under the state lock, including goal edits retained
@@ -5574,6 +5589,9 @@ impl Session {
             self.emit_turn_item_started(turn_context, item).await;
         }
         let world_state_item = WorldStateItem::full(world_state_baseline.into_object());
+        let pending_checkpoint = self
+            .announce_guardian_checkpoint(&compacted_item, checkpoint_account)
+            .await;
         let rollout_items = [
             RolloutItem::Compacted(Box::new(compacted_item)),
             RolloutItem::WorldState(world_state_item),
@@ -5581,7 +5599,11 @@ impl Session {
             // The frozen turn context must not override current settings in persisted metadata.
             RolloutItem::EventMsg(thread_settings::applied_event(self).await),
         ];
-        self.persist_rollout_items(&rollout_items).await;
+        if self.persist_rollout_items(&rollout_items).await
+            && let Some(pending) = pending_checkpoint
+        {
+            self.confirm_guardian_checkpoint(pending).await;
+        }
         {
             let mut state = self.state.lock().await;
             state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);

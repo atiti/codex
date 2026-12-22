@@ -108,6 +108,11 @@ impl ThreadRequestProcessor {
                 .into_iter()
                 .map(|thread_id| thread_id.to_string()),
         );
+        // The secure store can be slow, and a leftover anchor cannot verify a deleted thread.
+        let checkpoints =
+            codex_model_provider::GuardianCheckpointStore::platform(&self.config.codex_home);
+        let forgotten = deleted_thread_ids.clone();
+        tokio::spawn(async move { checkpoints.forget(forgotten).await });
         Ok(ThreadDeleteResponse {})
     }
 

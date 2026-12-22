@@ -371,3 +371,87 @@ async fn captured_credentials_are_revoked_if_account_changes_before_client_const
         ))
     ));
 }
+
+#[tokio::test]
+async fn durable_identity_survives_restart_and_refresh_but_not_a_new_login() {
+    let home = tempfile::tempdir().unwrap();
+    let storage = FileAuthStorage::new(home.path().to_path_buf());
+    let identity = async |user: &str, workspace: &str, token: &str, login: Option<&str>| {
+        let claims = json!({
+            "jti": token,
+            "https://api.openai.com/auth": {
+                "chatgpt_user_id": user,
+                "chatgpt_account_id": workspace,
+            },
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let jwt = format!("header.{payload}.signature");
+        let stored = serde_json::from_value(json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "id_token": jwt,
+                "access_token": jwt,
+                "refresh_token": token,
+                "login_owner_id": login,
+                "account_id": workspace,
+            },
+            "last_refresh": chrono::Utc::now(),
+        }))
+        .unwrap();
+        storage.save(&stored).unwrap();
+        // Each manager starts from storage, as a new process does.
+        let manager = AuthManager::shared(
+            home.path().to_path_buf(),
+            /*enable_codex_api_key_env*/ false,
+            crate::AuthCredentialsStoreMode::File,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            crate::AuthKeyringBackendKind::Direct,
+            crate::test_support::transport_default_auth_route_config(),
+        )
+        .await;
+        manager.auth_owner().durable_identity()
+    };
+
+    let original = identity("user-a", "workspace-a", "token-1", Some("login-1")).await;
+    assert!(original.is_some());
+    assert!(!format!("{original:?}").contains("user-a"));
+    assert_eq!(
+        identity("user-a", "workspace-a", "token-2", Some("login-1")).await,
+        original,
+        "a token refresh keeps the owner"
+    );
+    for (user, workspace, login) in [
+        ("user-b", "workspace-a", Some("login-1")),
+        ("user-a", "workspace-b", Some("login-1")),
+        ("user-a", "workspace-a", Some("login-2")),
+        ("user-a", "workspace-a", None),
+    ] {
+        assert_ne!(identity(user, workspace, "token-3", login).await, original);
+    }
+    assert_eq!(
+        identity("", "workspace-a", "token-4", Some("login-1")).await,
+        None,
+        "incomplete identity"
+    );
+}
+
+#[test]
+fn durable_identity_rejects_retired_and_external_owners() {
+    let manager = AuthManager::from_optional_auth_for_testing(Some(CodexAuth::from_api_key("one")));
+    let owner = manager.auth_owner();
+    let identity = owner.durable_identity();
+    assert!(identity.is_some());
+    assert!(!format!("{identity:?}").contains("one"));
+
+    manager.set_cached_auth(Some(CodexAuth::from_api_key("two")));
+    assert_eq!(owner.durable_identity(), None, "a retired owner");
+    assert_ne!(manager.auth_owner().durable_identity(), identity);
+
+    manager.set_cached_auth(Some(chatgpt_auth("user-a", "workspace-a", "token")));
+    assert_eq!(
+        manager.auth_owner().durable_identity(),
+        None,
+        "host-supplied tokens carry no stored login"
+    );
+}

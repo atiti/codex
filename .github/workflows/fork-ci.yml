@@ -151,6 +151,11 @@ jobs:
             test(reviewer_preparation_rejects_an_owner_retired_after_route_selection) |
             test(bridge_actors_cannot_inherit_the_managed_reviewers_async_binding) |
             test(held_bridge_verification_rejects_changed_parent_evidence) |
+            test(restarted_session_reviews_only_its_own_verified_checkpoint) |
+            test(older_and_forked_checkpoints_are_never_attributed_to_the_current_account) |
+            test(durable_identity) |
+            test(a_configured_key_can_prewarm_its_reviewer) |
+            test(only_a_local_provider_can_score_without_a_credential) |
             test(non_utf8_cwd_preserves_approval_routing)'
           just test --locked --target '${{ matrix.target }}' \
             -p codex-core -p codex-guardian-v2 -p codex-guardian-reviewer \

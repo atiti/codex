@@ -55,6 +55,7 @@ pub struct UserPromptSubmitOutcome {
     pub strip_prompt_prefix_bytes: Option<usize>,
     pub strip_provider_state: bool,
     pub require_applied_route: bool,
+    pub coherent_required_route: bool,
     pub chatgpt_profile_home: Option<String>,
     pub reviewer_profile_name: Option<String>,
     pub reviewer_fallback_profiles: Vec<ReviewerFallbackProfile>,
@@ -119,6 +120,7 @@ pub(crate) async fn run(
             strip_prompt_prefix_bytes: None,
             strip_provider_state: false,
             require_applied_route: false,
+            coherent_required_route: false,
             chatgpt_profile_home: None,
             reviewer_profile_name: None,
             reviewer_fallback_profiles: Vec::new(),
@@ -202,6 +204,7 @@ pub(crate) async fn run(
     let chatgpt_profile_home = results
         .iter()
         .find_map(|result| result.data.chatgpt_profile_home.clone());
+    let coherent_required_route = has_coherent_required_route(&results);
     let reviewer_profile_name = results
         .iter()
         .find_map(|result| result.data.reviewer_profile_name.clone());
@@ -223,10 +226,38 @@ pub(crate) async fn run(
         strip_prompt_prefix_bytes,
         strip_provider_state,
         require_applied_route,
+        coherent_required_route,
         chatgpt_profile_home,
         reviewer_profile_name,
         reviewer_fallback_profiles,
     }
+}
+
+fn has_coherent_required_route(
+    results: &[dispatcher::ParsedHandler<UserPromptSubmitHandlerData>],
+) -> bool {
+    let mut required = results
+        .iter()
+        .filter(|result| result.data.require_applied_route);
+    let Some(required_route) = required.next().map(|result| &result.data) else {
+        return false;
+    };
+    // Guarded turns may not borrow route values from another hook response.
+    required.next().is_none()
+        && required_route.model.is_some()
+        && required_route.model_provider.is_some()
+        && results.iter().all(|result| {
+            let route = &result.data;
+            (route.model.is_none() || route.model == required_route.model)
+                && (route.model_provider.is_none()
+                    || route.model_provider == required_route.model_provider)
+                && (route.reasoning_effort.is_none()
+                    || route.reasoning_effort == required_route.reasoning_effort)
+                && (route.chatgpt_profile_home.is_none()
+                    || route.chatgpt_profile_home == required_route.chatgpt_profile_home)
+                && (route.strip_prompt_prefix_bytes.is_none()
+                    || route.strip_prompt_prefix_bytes == required_route.strip_prompt_prefix_bytes)
+        })
 }
 
 fn parse_completed(
@@ -419,6 +450,7 @@ fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> UserPr
         strip_prompt_prefix_bytes: None,
         strip_provider_state: false,
         require_applied_route: false,
+        coherent_required_route: false,
         chatgpt_profile_home: None,
         reviewer_profile_name: None,
         reviewer_fallback_profiles: Vec::new(),
@@ -438,10 +470,29 @@ mod tests {
 
     use super::ReviewerFallbackProfile;
     use super::UserPromptSubmitHandlerData;
+    use super::has_coherent_required_route;
     use super::parse_completed;
     use crate::engine::ConfiguredHandler;
     use crate::engine::HandlerRunResult;
     use crate::output_spill::AdditionalContext;
+
+    #[test]
+    fn guarded_route_rejects_competing_model_or_split_hook_output() {
+        let parse = |stdout| parse_completed(&handler(), run_result(Some(0), stdout, ""), None);
+        let complete = r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","model":"destination","modelProvider":"provider","reasoningEffort":"high","requireAppliedRoute":true}}"#;
+        let competing =
+            r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","model":"different"}}"#;
+        let require_only = r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","requireAppliedRoute":true}}"#;
+        assert!(has_coherent_required_route(&[parse(complete), parse("{}")]));
+        assert!(!has_coherent_required_route(&[
+            parse(competing),
+            parse(complete)
+        ]));
+        assert!(!has_coherent_required_route(&[
+            parse(competing),
+            parse(require_only)
+        ]));
+    }
 
     #[test]
     fn allowed_feedback_requires_explicit_continue_and_nonblank_reason() {
@@ -465,6 +516,16 @@ mod tests {
                     should_stop: false,
                     stop_reason: None,
                     additional_contexts_for_model: Vec::new(),
+                    model: None,
+                    model_provider: None,
+                    reasoning_effort: None,
+                    route_message: None,
+                    strip_prompt_prefix_bytes: None,
+                    strip_provider_state: false,
+                    require_applied_route: false,
+                    chatgpt_profile_home: None,
+                    reviewer_profile_name: None,
+                    reviewer_fallback_profiles: Vec::new(),
                 }
             );
             assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);

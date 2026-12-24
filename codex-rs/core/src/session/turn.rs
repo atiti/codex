@@ -23,6 +23,7 @@ use crate::context_manager::rejected_audio;
 use crate::cyber_access_program;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::feedback_tags;
+use crate::hook_runtime::GuardedInputRoute;
 use crate::hook_runtime::HookRuntimeOutcome;
 use crate::hook_runtime::drain_async_hook_results;
 use crate::hook_runtime::inspect_pending_input;
@@ -287,18 +288,37 @@ pub(crate) async fn run_turn(
         .await;
         return Ok(None);
     }
-    let quota_continuation = turn_context
-        .turn_metadata_state
-        .current_turn_trigger()
+    let turn_trigger = turn_context.turn_metadata_state.current_turn_trigger();
+    let quota_continuation = turn_trigger
+        .as_deref()
         .is_some_and(|trigger| trigger.starts_with("agentroute_quota_continue:"));
-    let mut hook_outcomes =
-        inspect_input_hooks(&sess, &turn_context, &input, quota_continuation).await;
+    let model_upgrade = turn_trigger
+        .as_deref()
+        .is_some_and(|trigger| trigger.starts_with("agentroute_model_upgrade:"));
+    let guarded_route = if quota_continuation {
+        GuardedInputRoute::QuotaContinuation
+    } else if model_upgrade {
+        GuardedInputRoute::ModelUpgrade
+    } else {
+        GuardedInputRoute::Ordinary
+    };
+    let mut hook_outcomes = inspect_input_hooks(&sess, &turn_context, &input, guarded_route).await;
     if quota_continuation
         && (!hook_outcomes.iter().any(|outcome| outcome.settings_updated)
             || hook_outcomes.iter().any(|outcome| outcome.should_stop))
     {
         return Err(CodexErr::InvalidRequest(
             "quota continuation did not apply a replacement route".to_string(),
+        ));
+    }
+    if model_upgrade
+        && (!hook_outcomes
+            .iter()
+            .any(|outcome| outcome.coherent_required_route && outcome.settings_updated)
+            || hook_outcomes.iter().any(|outcome| outcome.should_stop))
+    {
+        return Err(CodexErr::InvalidRequest(
+            "model upgrade did not apply the requested route".to_string(),
         ));
     }
     let strip_provider_state = refresh_client_session_after_hooks(
@@ -668,7 +688,7 @@ pub(crate) async fn run_turn(
                     &sess,
                     &turn_context,
                     &entry.input,
-                    /*quota_continuation*/ false,
+                    GuardedInputRoute::Ordinary,
                 )
                 .await,
             );
@@ -1488,12 +1508,11 @@ async fn inspect_input_hooks<'a>(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: impl IntoIterator<Item = &'a TurnInput>,
-    quota_continuation: bool,
+    guarded_route: GuardedInputRoute,
 ) -> Vec<HookRuntimeOutcome> {
     let mut outcomes = Vec::new();
     for input_item in input {
-        outcomes
-            .push(inspect_pending_input(sess, turn_context, input_item, quota_continuation).await);
+        outcomes.push(inspect_pending_input(sess, turn_context, input_item, guarded_route).await);
     }
     outcomes
 }
@@ -1628,13 +1647,8 @@ pub(crate) async fn run_hooks_and_record_input_entries_with_outcomes(
         let hook_outcome = match early_outcome {
             Some(outcome) => outcome,
             None => {
-                inspect_pending_input(
-                    sess,
-                    turn_context,
-                    &input_item,
-                    /*quota_continuation*/ false,
-                )
-                .await
+                inspect_pending_input(sess, turn_context, &input_item, GuardedInputRoute::Ordinary)
+                    .await
             }
         };
         let realtime_handoff_id = match input_item.as_ref() {

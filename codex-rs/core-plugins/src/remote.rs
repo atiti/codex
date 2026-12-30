@@ -1312,28 +1312,8 @@ pub fn cached_global_remote_discoverable_plugins(
     codex_home: &Path,
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
-) -> Vec<RemoteDiscoverablePlugin> {
-    catalog_cache::load_cached_directory_plugins(
-        codex_home,
-        config,
-        auth,
-        RemotePluginScope::Global,
-        /*collection*/ None,
-        RemotePluginCatalogCacheMode::PreferCache,
-    )
-    .map(|cached| cached.plugins)
-    .unwrap_or_default()
-    .into_iter()
-    .filter_map(
-        |plugin| match remote_discoverable_plugin_from_directory_item(&plugin) {
-            Ok(plugin) => Some(plugin),
-            Err(err) => {
-                tracing::warn!(error = %err, "ignoring cached remote plugin recommendation entry");
-                None
-            }
-        },
-    )
-    .collect()
+) -> std::sync::Arc<[RemoteDiscoverablePlugin]> {
+    catalog_cache::cached_global_suggestions(codex_home, config, auth)
 }
 
 pub async fn fetch_openai_curated_remote_collection_marketplace(

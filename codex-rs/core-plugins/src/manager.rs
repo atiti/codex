@@ -1587,29 +1587,32 @@ impl PluginsManager {
         )
     }
 
-    pub fn cached_global_remote_discoverable_plugins_for_config(
+    pub async fn cached_global_remote_discoverable_plugins_for_config(
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
-    ) -> Vec<crate::remote::RemoteDiscoverablePlugin> {
+    ) -> Arc<[crate::remote::RemoteDiscoverablePlugin]> {
         if !config.plugins_enabled || !config.remote_plugin_enabled {
-            return Vec::new();
+            return Arc::from([]);
         }
         let Some(auth) = auth.filter(|auth| auth.uses_codex_backend()) else {
-            return Vec::new();
+            return Arc::from([]);
         };
         let Some(account_id) = auth.get_account_id() else {
-            return Vec::new();
+            return Arc::from([]);
         };
         if account_id.is_empty() {
-            return Vec::new();
+            return Arc::from([]);
         }
 
-        crate::remote::cached_global_remote_discoverable_plugins(
-            self.codex_home.as_path(),
-            &self.remote_plugin_service_config(config),
-            auth,
-        )
+        let home = self.codex_home.clone();
+        let config = self.remote_plugin_service_config(config);
+        let auth = auth.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::remote::cached_global_remote_discoverable_plugins(home.as_path(), &config, &auth)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn build_and_cache_remote_installed_plugin_marketplaces(

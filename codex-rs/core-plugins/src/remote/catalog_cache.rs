@@ -1,3 +1,4 @@
+use super::RemoteDiscoverablePlugin;
 use super::RemotePluginCatalogCacheMode;
 use super::RemotePluginDirectoryItem;
 use super::RemotePluginScope;
@@ -14,13 +15,17 @@ use serde::de::IgnoredAny;
 use serde::de::MapAccess;
 use serde::de::SeqAccess;
 use serde::de::Visitor;
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::SystemTime;
 use tracing::warn;
 
 // `plugin/list` and other callers that assume all plugins are available locally will be
@@ -87,6 +92,107 @@ pub(super) enum RemotePluginCatalogCacheFreshness {
 pub(super) struct CachedDirectoryPlugins<T> {
     pub plugins: Vec<T>,
     pub freshness: RemotePluginCatalogCacheFreshness,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CatalogFileIdentity {
+    length: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl CatalogFileIdentity {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.metadata().ok()?;
+        Some(Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+}
+
+struct CachedSuggestions {
+    path: PathBuf,
+    key: RemotePluginCatalogCacheKey,
+    file: CatalogFileIdentity,
+    plugins: Arc<[RemoteDiscoverablePlugin]>,
+}
+
+pub(super) fn cached_global_suggestions(
+    codex_home: &Path,
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+) -> Arc<[RemoteDiscoverablePlugin]> {
+    const MAX_CATALOGS: usize = 4;
+    static CACHE: Mutex<VecDeque<CachedSuggestions>> = Mutex::new(VecDeque::new());
+
+    let Some(key) = RemotePluginCatalogCacheKey::new(config, auth, RemotePluginScope::Global, None)
+    else {
+        return Arc::from([]);
+    };
+    let path = cache_path(codex_home, &key);
+    // Called on a blocking worker. Serialize misses so concurrent model steps
+    // do not all decode the same large catalog.
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(file) = CatalogFileIdentity::read(&path) else {
+        return Arc::from([]);
+    };
+    if let Some(position) = cache
+        .iter()
+        .position(|item| item.path == path && item.key == key && item.file == file)
+        && let Some(item) = cache.remove(position)
+    {
+        let plugins = Arc::clone(&item.plugins);
+        cache.push_back(item);
+        return plugins;
+    }
+    let Some(catalog) = load_cached_directory_plugins(
+        codex_home,
+        config,
+        auth,
+        RemotePluginScope::Global,
+        None,
+        RemotePluginCatalogCacheMode::PreferCache,
+    ) else {
+        return Arc::from([]);
+    };
+    let plugins: Arc<[_]> = catalog
+        .plugins
+        .iter()
+        .filter_map(
+            |plugin| match super::remote_discoverable_plugin_from_directory_item(plugin) {
+                Ok(plugin) => Some(plugin),
+                Err(err) => {
+                    warn!(error = %err, "ignoring cached remote plugin recommendation entry");
+                    None
+                }
+            },
+        )
+        .collect();
+    if CatalogFileIdentity::read(&path).as_ref() == Some(&file) {
+        cache.retain(|item| item.path != path || item.key != key);
+        if cache.len() >= MAX_CATALOGS {
+            cache.pop_front();
+        }
+        cache.push_back(CachedSuggestions {
+            path,
+            key,
+            file,
+            plugins: Arc::clone(&plugins),
+        });
+    }
+    plugins
 }
 
 pub(super) fn has_cached_directory_plugins(

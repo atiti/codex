@@ -8,6 +8,8 @@ use std::time::SystemTime;
 
 /// Registries larger than this are reported as unknown rather than parsed.
 const MAX_REGISTRY_BYTES: usize = 4_000_000;
+const MAX_DISPLAY_INDEX_BYTES: u64 = 256_000;
+const DISPLAY_INDEX_PREFIX: &[u8] = b"{\"version\":1,\"status\":";
 /// The status line and terminal title ask for the wait status on every frame while a
 /// turn runs. Re-check the registry and daemon at most this often per thread.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -169,6 +171,7 @@ fn read_and_classify(
     thread_id: &str,
 ) -> (Option<FileKey>, Classified) {
     use std::io::Read;
+    use std::io::Seek;
     let unknown = (None, Classified::Final(WaitStatus::Unknown));
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -187,6 +190,18 @@ fn read_and_classify(
             return unknown;
         }
     }
+    let expected = FileKey::from_metadata(metadata);
+    if let Some(classified) = read_display_index(&file, thread_id) {
+        let key = file
+            .metadata()
+            .ok()
+            .map(|opened| FileKey::from_metadata(&opened))
+            .filter(|opened| *opened == expected);
+        return (key, classified);
+    }
+    if (&file).rewind().is_err() {
+        return unknown;
+    }
     let mut raw = Vec::new();
     if (&file)
         .take(MAX_REGISTRY_BYTES as u64 + 1)
@@ -195,7 +210,6 @@ fn read_and_classify(
     {
         return unknown;
     }
-    let expected = FileKey::from_metadata(metadata);
     let key = file
         .metadata()
         .ok()
@@ -205,6 +219,28 @@ fn read_and_classify(
         return (key, Classified::Final(WaitStatus::Unknown));
     }
     (key, classify(&raw, thread_id))
+}
+
+fn read_display_index(file: &std::fs::File, thread_id: &str) -> Option<Classified> {
+    use std::io::BufRead;
+    use std::io::Read;
+    let mut reader = std::io::BufReader::new(file);
+    if !reader.fill_buf().ok()?.starts_with(DISPLAY_INDEX_PREFIX) {
+        return None;
+    }
+    let mut line = Vec::new();
+    reader
+        .take(MAX_DISPLAY_INDEX_BYTES)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let bytes = line
+        .strip_prefix(DISPLAY_INDEX_PREFIX)?
+        .strip_suffix(b",\n")?;
+    let index: HashMap<String, Vec<serde_json::Value>> = serde_json::from_slice(bytes).ok()?;
+    Some(classify_items(
+        index.get(thread_id).map(Vec::as_slice).unwrap_or_default(),
+        thread_id,
+    ))
 }
 
 fn classify(raw: &[u8], thread_id: &str) -> Classified {
@@ -218,6 +254,11 @@ fn classify(raw: &[u8], thread_id: &str) -> Classified {
     let Some(items) = data.get("waits").and_then(|v| v.as_array()) else {
         return unknown;
     };
+    classify_items(items, thread_id)
+}
+
+fn classify_items(items: &[serde_json::Value], thread_id: &str) -> Classified {
+    let unknown = Classified::Final(WaitStatus::Unknown);
     if items.iter().any(|w| {
         w.get("thread_id").and_then(|v| v.as_str()) == Some(thread_id)
             && !matches!(
@@ -339,6 +380,30 @@ mod agentroute_wait_status_tests {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use tempfile::tempdir;
+
+    #[test]
+    fn reads_compact_status_even_when_full_registry_exceeds_limit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("waits.json");
+        let row = serde_json::json!({"thread_id":"a","state":"undeliverable"});
+        let index = serde_json::json!({"a":[row]});
+        let full = serde_json::json!({
+            "version":1,"waits":[row],"history":" ".repeat(MAX_REGISTRY_BYTES)
+        });
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"version\":1,\"status\":{index},\n\"waits\":{},\"history\":{}}}",
+                full["waits"], full["history"]
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            wait_status_from_dir(dir.path(), "a"),
+            WaitStatus::Waiting("Wake delivery failed".into())
+        );
+        assert_eq!(wait_status_from_dir(dir.path(), "other"), WaitStatus::None);
+    }
 
     #[test]
     fn shows_wait_and_never_assumes_a_dead_daemon_will_wake_it() {

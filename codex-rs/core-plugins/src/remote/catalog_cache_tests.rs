@@ -4,6 +4,52 @@ use codex_login::AuthHeaders;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn global_suggestions_cache_is_reused_and_invalidated() {
+    let home = tempfile::tempdir().expect("create codex home");
+    let config = RemotePluginServiceConfig::new(
+        "https://chatgpt.com/backend-api".to_string(),
+        crate::test_support::test_http_client_factory(),
+        None,
+    );
+    let account = |id: &'static str| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("chatgpt-account-id", http::HeaderValue::from_static(id));
+        CodexAuth::Headers(AuthHeaders::new(headers))
+    };
+    let auth = account("first");
+    let other = account("second");
+    let write = |auth: &CodexAuth| {
+        write_cached_directory_plugins(
+            home.path(),
+            &config,
+            auth,
+            RemotePluginScope::Global,
+            None,
+            &[],
+        );
+    };
+    write(&auth);
+    let cached = cached_global_suggestions(home.path(), &config, &auth);
+    assert!(Arc::ptr_eq(
+        &cached,
+        &cached_global_suggestions(home.path(), &config, &auth)
+    ));
+    write(&other);
+    assert!(!Arc::ptr_eq(
+        &cached,
+        &cached_global_suggestions(home.path(), &config, &other)
+    ));
+    write(&auth);
+    let replaced = cached_global_suggestions(home.path(), &config, &auth);
+    assert!(!Arc::ptr_eq(&cached, &replaced));
+    remove_cached_directory_plugins(home.path(), &config, &auth, RemotePluginScope::Global, None);
+    assert!(!Arc::ptr_eq(
+        &replaced,
+        &cached_global_suggestions(home.path(), &config, &auth)
+    ));
+}
+
+#[test]
 fn catalog_cache_freshness_honors_ttl() {
     let now = Utc::now();
 

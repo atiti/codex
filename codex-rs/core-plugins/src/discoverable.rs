@@ -158,8 +158,10 @@ impl PluginsManager {
                 .flat_map(|marketplace| marketplace.plugins.iter())
                 .map(|plugin| plugin.remote_plugin_id.clone())
                 .collect::<HashSet<_>>();
-            for plugin in
-                self.cached_global_remote_discoverable_plugins_for_config(&input.plugins, auth)
+            for plugin in self
+                .cached_global_remote_discoverable_plugins_for_config(&input.plugins, auth)
+                .await
+                .iter()
             {
                 let is_configured_plugin = input
                     .configured_plugin_ids
@@ -188,13 +190,13 @@ impl PluginsManager {
                 }
 
                 discoverable_plugins.push(ToolSuggestDiscoverablePlugin {
-                    id: plugin.config_id,
-                    remote_plugin_id: Some(plugin.remote_plugin_id),
-                    name: plugin.name,
-                    description: plugin.description,
+                    id: plugin.config_id.clone(),
+                    remote_plugin_id: Some(plugin.remote_plugin_id.clone()),
+                    name: plugin.name.clone(),
+                    description: plugin.description.clone(),
                     has_skills: plugin.has_skills,
                     mcp_server_names: Vec::new(),
-                    app_connector_ids: plugin.app_ids,
+                    app_connector_ids: plugin.app_ids.clone(),
                 });
             }
         }
